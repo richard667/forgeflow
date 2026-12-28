@@ -867,3 +867,153 @@ func TestSpec003_B11_B12_DualModeAssistantAndCLIAgent(t *testing.T) {
 
 	_ = []struct{ spec string }{{spec: "B11"}, {spec: "B12"}}
 }
+
+// TestSpec003_B5_B8_R13_R14_StaleDraftAndFailOnRejectGate 验证新需求追问后不误定稿旧草案（R13）及独立门禁 fail_on_reject 阻断下游（R14）。
+func TestSpec003_B5_B8_R13_R14_StaleDraftAndFailOnRejectGate(t *testing.T) {
+	harness.ResetDB(t, "")
+	var turnCount int
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		turnCount++
+		w.Header().Set("Content-Type", "application/json")
+		switch turnCount {
+		case 1:
+			// Initial chat turn produces a v1 draft
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{"message": map[string]string{
+					"role":    "assistant",
+					"content": `{"assistant_message":"初版草案","ready_to_complete":true,"draft_spec":"# Old Draft v1"}`,
+				}}},
+			})
+		case 2:
+			// Follow-up turn adds requirement and returns NO draft (ready_to_complete=false)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{"message": map[string]string{
+					"role":    "assistant",
+					"content": `{"assistant_message":"收到补充要求，继续细化","ready_to_complete":false}`,
+				}}},
+			})
+		case 3:
+			// Confirm must invoke LLM full-history summary instead of grabbing stale "# Old Draft v1"!
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{"message": map[string]string{
+					"role":    "assistant",
+					"content": "# Summarized Spec With New Audit Requirement",
+				}}},
+			})
+		default:
+			// Standalone review gate rejects with approved=false -> must fail and block downstream!
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{"message": map[string]string{
+					"role":    "assistant",
+					"content": `{"approved":false,"comments":"missing rollback strategy"}`,
+				}}},
+			})
+		}
+	}))
+	defer mockLLM.Close()
+
+	srv := harness.StartServerWithOptions(t, harness.ServerOptions{
+		Env: []string{"TEST_LLM_KEY=sk-r13-r14"},
+	})
+	token := srv.SignToken(t, "admin")
+
+	def := map[string]any{
+		"schema_version": "v1",
+		"models": map[string]any{
+			"m1": map[string]any{
+				"provider":    "openai_compatible",
+				"model":       "gpt-4o-mini",
+				"base_url":    mockLLM.URL + "/v1",
+				"api_key_env": "TEST_LLM_KEY",
+			},
+		},
+		"steps": []map[string]any{
+			{
+				"key":  "clarify",
+				"name": "Clarify",
+				"type": "chat",
+				"with": map[string]any{
+					"model_ref":     "m1",
+					"system_prompt": "Clarify spec",
+					"output_file":   "artifacts/spec.md",
+				},
+				"outputs": map[string]any{
+					"spec": map[string]any{"from": "file", "path": "artifacts/spec.md"},
+				},
+			},
+			{
+				"key":        "review_gate",
+				"name":       "Standalone Review Gate",
+				"type":       "agent",
+				"depends_on": []string{"clarify"},
+				"with": map[string]any{
+					"model_ref":      "m1",
+					"system_prompt":  "Review spec",
+					"input_files":    []string{"artifacts/spec.md"},
+					"output_format":  "json",
+					"fail_on_reject": true,
+				},
+				"outputs": map[string]any{
+					"approved": map[string]any{"from": "json", "path": "$.approved"},
+					"comments": map[string]any{"from": "json", "path": "$.comments"},
+				},
+			},
+			{
+				"key":        "deploy",
+				"name":       "Deploy",
+				"type":       "command",
+				"depends_on": []string{"review_gate"},
+				"with":       map[string]any{"cmd": "echo must-not-deploy"},
+			},
+		},
+	}
+
+	wfBody, _ := json.Marshal(map[string]any{"name": "R13 R14 WF", "definition": def})
+	st, _, raw := srv.DoJSON(t, http.MethodPost, "/api/v1/workflows", token, wfBody)
+	if st != http.StatusCreated {
+		t.Fatalf("create wf: %d %s", st, string(raw))
+	}
+	var wf apiEnvelope[workflowDTO]
+	harness.MustDecodeJSON(t, raw, &wf)
+	actBody, _ := json.Marshal(map[string]any{"name": "R13 R14 WF", "status": "active", "definition": def})
+	st, _, raw = srv.DoJSON(t, http.MethodPut, fmt.Sprintf("/api/v1/workflows/%d", wf.Data.ID), token, actBody)
+	if st != http.StatusOK {
+		t.Fatalf("activate wf: %d %s", st, string(raw))
+	}
+
+	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/workflows/%d/runs", wf.Data.ID), token, []byte(`{}`))
+	if st != http.StatusCreated {
+		t.Fatalf("create run: %d %s", st, string(raw))
+	}
+	var run apiEnvelope[runDTO]
+	harness.MustDecodeJSON(t, raw, &run)
+
+	pollRunStatus(t, srv, token, run.Data.ID, "waiting_input")
+
+	// Send follow-up requirement (turn 2 returns no draft)
+	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/runs/%d/steps/clarify/messages", run.Data.ID), token, []byte(`{"content":"请补充审计日志需求"}`))
+	if st != http.StatusOK {
+		t.Fatalf("send follow-up: %d %s", st, string(raw))
+	}
+
+	// Empty confirm MUST summarize full history (turn 3), NOT write stale "# Old Draft v1"
+	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/runs/%d/steps/clarify/confirm", run.Data.ID), token, []byte(`{}`))
+	if st != http.StatusOK {
+		t.Fatalf("confirm: %d %s", st, string(raw))
+	}
+
+	// R14: review_gate rejects with approved=false -> Run fails and deploy remains pending (blocked!)
+	done := pollRunStatus(t, srv, token, run.Data.ID, "failed")
+	if findStep(t, done, "review_gate").Status != "failed" {
+		t.Fatalf("[R14] expected review_gate failed, got %+v", done.Steps)
+	}
+	if deployStep := findStep(t, done, "deploy"); deployStep.Status != "skipped" || deployStep.Attempt != 0 {
+		t.Fatalf("[R14] expected deploy blocked (skipped, attempt=0), got %+v", deployStep)
+	}
+
+	// R13: Verify written artifact contains summarized spec, NOT stale v1 draft
+	st, _, raw = srv.DoJSON(t, http.MethodGet, fmt.Sprintf("/api/v1/runs/%d/artifacts/artifacts/spec.md", run.Data.ID), token, nil)
+	if st != http.StatusOK || !strings.Contains(string(raw), "New Audit Requirement") || strings.Contains(string(raw), "Old Draft v1") {
+		t.Fatalf("[R13] expected fresh summarized spec, got %d %q", st, string(raw))
+	}
+}

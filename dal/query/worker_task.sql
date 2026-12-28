@@ -43,7 +43,9 @@ SET
     stdout = stdout || $3,
     stderr = stderr || $4,
     updated_at = NOW()
-WHERE id = $1 AND worker_id = $2
+WHERE id = $1
+  AND worker_id = $2
+  AND status IN ('queued', 'running')
 RETURNING id, worker_id, run_id, step_run_id, step_key, task_type, status, payload, stdout, stderr, result, created_at, updated_at;
 
 -- name: CompleteWorkerTask :one

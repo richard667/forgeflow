@@ -43,6 +43,7 @@ SET
     started_at = COALESCE(started_at, $5),
     finished_at = COALESCE($6, finished_at)
 WHERE id = $1
+  AND status NOT IN (4, 5, 6)
 RETURNING id, workflow_id, workflow_version, status, trigger_type, triggered_by, params, started_at, finished_at, created_at, definition_snapshot, workspace_dir, outputs, error_message, worker_id, workspace_mode;
 
 -- name: MarkOrphanStepRunsFailed :exec
@@ -104,6 +105,26 @@ SET
     finished_at = $10
 WHERE run_id = $1 AND step_key = $2
 RETURNING id, run_id, step_key, status, output, error_message, started_at, finished_at, created_at, step_type, revision, attempt, exit_code, cli_session_id;
+
+-- name: UpdateStepRunStateIfActive :one
+UPDATE workflow_step_runs
+SET
+    status = $3,
+    attempt = $5,
+    exit_code = $6,
+    output = $7,
+    error_message = $8,
+    started_at = $9,
+    finished_at = $10
+WHERE workflow_step_runs.run_id = $1
+  AND workflow_step_runs.step_key = $2
+  AND workflow_step_runs.revision = $4
+  AND EXISTS (
+      SELECT 1 FROM workflow_runs r
+      WHERE r.id = workflow_step_runs.run_id
+        AND r.status NOT IN (4, 5, 6)
+  )
+RETURNING workflow_step_runs.id, workflow_step_runs.run_id, workflow_step_runs.step_key, workflow_step_runs.status, workflow_step_runs.output, workflow_step_runs.error_message, workflow_step_runs.started_at, workflow_step_runs.finished_at, workflow_step_runs.created_at, workflow_step_runs.step_type, workflow_step_runs.revision, workflow_step_runs.attempt, workflow_step_runs.exit_code, workflow_step_runs.cli_session_id;
 
 -- name: CompareAndSwapStepStatus :one
 UPDATE workflow_step_runs
@@ -210,6 +231,13 @@ ORDER BY id ASC;
 SELECT draft_spec
 FROM workflow_chat_messages
 WHERE run_id = $1 AND step_key = $2 AND revision = $3 AND draft_spec IS NOT NULL AND draft_spec <> ''
+ORDER BY id DESC
+LIMIT 1;
+
+-- name: GetLatestAssistantChatMessage :one
+SELECT id, run_id, step_key, revision, turn, role, content, ready_to_complete, draft_spec, created_at
+FROM workflow_chat_messages
+WHERE run_id = $1 AND step_key = $2 AND revision = $3 AND role = 'assistant'
 ORDER BY id DESC
 LIMIT 1;
 

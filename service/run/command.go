@@ -51,65 +51,9 @@ func (e *commandExecutor) Execute(ctx context.Context, ec *StepExecContext) Step
 		envList = append(envList, k+"="+rv)
 	}
 
-	// Spec 002 B14: 当 Run 绑定了 Worker 时，将 command 步骤派发至该 Worker 通过长轮询执行。
-	if ec.WorkerID != nil && *ec.WorkerID > 0 && ec.DispatchTask != nil {
-		timeoutSec := 0
-		if ec.Step.TimeoutSec != nil {
-			timeoutSec = *ec.Step.TimeoutSec
-		}
-		comp, dErr := ec.DispatchTask(ctx, *ec.WorkerID, ec.RunID, ec.StepRunID, ec.Step.Key, "command", WorkerTaskPayload{
-			WorkspacePath: ec.WorkspaceDir,
-			WorkspaceMode: ec.WorkspaceMode,
-			Cmd:           renderedCmd,
-			Env:           renderedEnv,
-			TimeoutSec:    timeoutSec,
-		})
-		if dErr != nil {
-			if ctx.Err() != nil {
-				return StepExecResult{Status: consts.StepStatusCancelled}
-			}
-			return StepExecResult{Status: consts.StepStatusFailed, ErrorMessage: dErr.Error()}
-		}
-		if comp.Status == "cancelled" {
-			return StepExecResult{Status: consts.StepStatusCancelled, Stdout: comp.Stdout, Stderr: comp.Stderr}
-		}
-		if comp.Status != "succeeded" {
-			msg := comp.ErrorMessage
-			if msg == "" {
-				msg = "remote worker command failed"
-			}
-			return StepExecResult{
-				Status:       consts.StepStatusFailed,
-				Stdout:       comp.Stdout,
-				Stderr:       comp.Stderr,
-				ExitCode:     comp.ExitCode,
-				ErrorMessage: msg,
-			}
-		}
-		exitZero := int32(0)
-		if comp.ExitCode != nil {
-			exitZero = *comp.ExitCode
-		}
-		outputs, artifacts, outErr := extractStepOutputs(ec.Step, ec.WorkspaceDir, ec.Params, ec.StepOutputs, comp.Stdout, map[string]any{
-			"exit_code": int(exitZero),
-		})
-		if outErr != nil {
-			return StepExecResult{
-				Status:       consts.StepStatusFailed,
-				Stdout:       comp.Stdout,
-				Stderr:       comp.Stderr,
-				ExitCode:     &exitZero,
-				ErrorMessage: outErr.Error(),
-			}
-		}
-		return StepExecResult{
-			Status:    consts.StepStatusSucceeded,
-			Stdout:    comp.Stdout,
-			Stderr:    comp.Stderr,
-			ExitCode:  &exitZero,
-			Artifacts: artifacts,
-			Outputs:   outputs,
-		}
+	declaredOutFiles, fErr := collectDeclaredOutputFiles(ec.Step, ec.Params, ec.StepOutputs)
+	if fErr != nil {
+		return StepExecResult{Status: consts.StepStatusFailed, ErrorMessage: fErr.Error()}
 	}
 
 	maxRetries := 0
@@ -119,12 +63,16 @@ func (e *commandExecutor) Execute(ctx context.Context, ec *StepExecContext) Step
 		retryInterval = time.Duration(ec.Step.Retry.IntervalSec) * time.Second
 	}
 
+	// R11/R18: 固定初始 attempt 编号，并将 Worker 派发与本地执行统一纳入重试循环。
+	baseAttempt := maxInt32(ec.Attempt, 1)
+	isRemote := ec.WorkerID != nil && *ec.WorkerID > 0 && ec.DispatchTask != nil
+	artifactDir := runArtifactRoot(ec.RunID, ec.WorkspaceDir, ec.WorkspaceMode, isRemote)
 	var lastRes StepExecResult
 	for retryIdx := 0; retryIdx <= maxRetries; retryIdx++ {
 		if ctx.Err() != nil {
 			return StepExecResult{Status: consts.StepStatusCancelled}
 		}
-		attemptNum := ec.Attempt + int32(retryIdx)
+		attemptNum := baseAttempt + int32(retryIdx)
 		if retryIdx > 0 {
 			// 更新当前步骤 attempt 计数并等待重试间隔。
 			if retryInterval > 0 {
@@ -137,7 +85,7 @@ func (e *commandExecutor) Execute(ctx context.Context, ec *StepExecContext) Step
 				}
 			}
 			now := time.Now().UTC()
-			_, _ = dal.Get().UpdateStepRunState(context.Background(), gen.UpdateStepRunStateParams{
+			_, _ = dal.Get().UpdateStepRunStateIfActive(context.Background(), gen.UpdateStepRunStateIfActiveParams{
 				RunID:        ec.RunID,
 				StepKey:      ec.Step.Key,
 				Status:       int16(consts.StepStatusRunning),
@@ -152,13 +100,70 @@ func (e *commandExecutor) Execute(ctx context.Context, ec *StepExecContext) Step
 		}
 
 		started := time.Now().UTC()
-		res := runShellCommand(ctx, ec.WorkspaceDir, renderedCmd, envList, ec.Step.TimeoutSec)
-		if ctx.Err() != nil {
-			return StepExecResult{Status: consts.StepStatusCancelled}
+		var res StepExecResult
+		if isRemote {
+			timeoutSec := 0
+			if ec.Step.TimeoutSec != nil {
+				timeoutSec = *ec.Step.TimeoutSec
+			}
+			comp, dErr := ec.DispatchTask(ctx, *ec.WorkerID, ec.RunID, ec.StepRunID, ec.Step.Key, "command", WorkerTaskPayload{
+				WorkspacePath: ec.WorkspaceDir,
+				WorkspaceMode: ec.WorkspaceMode,
+				Cmd:           renderedCmd,
+				Env:           renderedEnv,
+				OutputFiles:   declaredOutFiles,
+				TimeoutSec:    timeoutSec,
+			})
+			if dErr != nil {
+				if ctx.Err() != nil {
+					return StepExecResult{Status: consts.StepStatusCancelled}
+				}
+				res = StepExecResult{Status: consts.StepStatusFailed, ErrorMessage: dErr.Error()}
+			} else if comp.Status == "cancelled" {
+				// R10: 区分用户取消与 Worker 自报取消（非用户取消绝不可标记成功）。
+				if ctx.Err() != nil {
+					return StepExecResult{Status: consts.StepStatusCancelled, Stdout: comp.Stdout, Stderr: comp.Stderr}
+				}
+				return StepExecResult{Status: consts.StepStatusCancelled, Stdout: comp.Stdout, Stderr: comp.Stderr, ErrorMessage: comp.ErrorMessage}
+			} else if comp.Status != "succeeded" {
+				msg := comp.ErrorMessage
+				if msg == "" {
+					msg = "remote worker command failed"
+				}
+				res = StepExecResult{
+					Status:       consts.StepStatusFailed,
+					Stdout:       comp.Stdout,
+					Stderr:       comp.Stderr,
+					ExitCode:     comp.ExitCode,
+					ErrorMessage: msg,
+				}
+			} else if comp.ExitCode != nil && *comp.ExitCode != 0 {
+				// R10: 退出码非零即使状态报 succeeded 也必须判定为失败。
+				res = StepExecResult{
+					Status:       consts.StepStatusFailed,
+					Stdout:       comp.Stdout,
+					Stderr:       comp.Stderr,
+					ExitCode:     comp.ExitCode,
+					ErrorMessage: fmt.Sprintf("worker reported succeeded with non-zero exit code %d", *comp.ExitCode),
+				}
+			} else {
+				exitZero := int32(0)
+				res = StepExecResult{
+					Status:   consts.StepStatusSucceeded,
+					Stdout:   comp.Stdout,
+					Stderr:   comp.Stderr,
+					ExitCode: &exitZero,
+				}
+			}
+		} else {
+			res = runShellCommand(ctx, ec.WorkspaceDir, renderedCmd, envList, ec.Step.TimeoutSec)
+			if ctx.Err() != nil {
+				return StepExecResult{Status: consts.StepStatusCancelled}
+			}
 		}
 
 		if res.Status == consts.StepStatusSucceeded {
-			outputs, artifacts, outErr := extractStepOutputs(ec.Step, ec.WorkspaceDir, ec.Params, ec.StepOutputs, res.Stdout, map[string]any{
+			outputs, artifacts, outErr := extractStepOutputs(ec.Step, artifactDir, ec.Params, ec.StepOutputs, res.Stdout, map[string]any{
 				"exit_code": derefInt32(res.ExitCode, 0),
 			})
 			if outErr != nil {
@@ -171,9 +176,7 @@ func (e *commandExecutor) Execute(ctx context.Context, ec *StepExecContext) Step
 		}
 
 		lastRes = res
-		// 若还会继续重试，先将本次失败 attempt 归档到 workflow_step_attempts 以便日志追溯。
 		if res.Status == consts.StepStatusSucceeded {
-			// 若经过重试才成功，把最新的 attempt 回写进 ec 方便 finishStep 记录。
 			ec.Attempt = attemptNum
 			return res
 		}
@@ -203,6 +206,32 @@ func (e *commandExecutor) Execute(ctx context.Context, ec *StepExecContext) Step
 		ec.Attempt = attemptNum
 	}
 	return lastRes
+}
+
+func collectDeclaredOutputFiles(step *ir.StepDef, params map[string]any, stepOutputs map[string]map[string]any) ([]string, error) {
+	if step == nil || len(step.Outputs) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]bool)
+	files := make([]string, 0, len(step.Outputs))
+	for _, spec := range step.Outputs {
+		if spec.From != "file" {
+			continue
+		}
+		rendered, err := ir.RenderTemplate(spec.Path, params, stepOutputs)
+		if err != nil {
+			return nil, fmt.Errorf("render declared output file %q: %w", spec.Path, err)
+		}
+		cleaned, err := ir.ValidateSafeRelPath(rendered)
+		if err != nil {
+			return nil, fmt.Errorf("invalid declared output file %q: %w", rendered, err)
+		}
+		if !seen[cleaned] {
+			seen[cleaned] = true
+			files = append(files, cleaned)
+		}
+	}
+	return files, nil
 }
 
 func runShellCommand(parentCtx context.Context, workDir, cmdStr string, env []string, timeoutSec *int) StepExecResult {

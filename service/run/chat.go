@@ -32,6 +32,16 @@ func isCLIAgentChat(cw *ir.ChatWith) bool {
 	return strings.TrimSpace(cw.AgentRef) != "" && strings.TrimSpace(cw.ModelRef) == "" && strings.TrimSpace(cw.AssistantRef) == ""
 }
 
+// mergeCancelContexts 合并 HTTP 请求上下文与 Run 控制器上下文，任一取消即立即传播取消信号（R07）。
+func mergeCancelContexts(reqCtx, runCtx context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(reqCtx)
+	stop := context.AfterFunc(runCtx, cancel)
+	return ctx, func() {
+		stop()
+		cancel()
+	}
+}
+
 type chatExecutor struct{}
 
 // Execute 启动 chat 节点：支持 AI 小助手（assistant_ref）、独立 CLI Agent（agent_ref）与传统 model_ref，生成首轮引导消息并进入 waiting_input（Spec 003 B3/B12）。
@@ -172,10 +182,18 @@ func (s *runService) SendChatMessage(ctx context.Context, runID int64, stepKey, 
 	// 临时将 Run 标记为 running（不覆盖 finished_at）。
 	s.setRunRunningBestEffort(runRow)
 
-	// 保证在出错回退时，步骤与 Run 恢复保持 waiting_input，不丢失任何历史状态（Spec 003 B4/E3）。
+	// R07: 合并 HTTP 请求上下文与 Run 控制器上下文，并发 CancelRun 时立即中止同步模型调用。
+	ctrl := s.getOrCreateController(runID)
+	callCtx, callCancel := mergeCancelContexts(ctx, ctrl.ctx)
+	defer callCancel()
+
+	// 保证在出错回退时，若 Run 未进入终态，步骤与 Run 恢复保持 waiting_input，不丢失任何历史状态（Spec 003 B4/E3）。
 	revertToWaiting := func() {
 		bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
+		if cur, gErr := dal.Get().GetRunByID(bgCtx, runID); gErr == nil && consts.RunStatus(cur.Status).IsTerminal() {
+			return
+		}
 		_, _ = dal.Get().CompareAndSwapStepStatus(bgCtx, gen.CompareAndSwapStepStatusParams{
 			RunID:    runID,
 			StepKey:  stepKey,
@@ -218,7 +236,7 @@ func (s *runService) SendChatMessage(ctx context.Context, runID int64, stepKey, 
 		if stepDef.TimeoutSec != nil {
 			timeoutSec = *stepDef.TimeoutSec
 		}
-		comp, dErr := s.dispatchWorkerTask(ctx, *runRow.WorkerID, runID, stepRow.ID, stepKey, "chat_turn", WorkerTaskPayload{
+		comp, dErr := s.dispatchWorkerTask(callCtx, *runRow.WorkerID, runID, stepRow.ID, stepKey, "chat_turn", WorkerTaskPayload{
 			WorkspacePath: runRow.WorkspaceDir,
 			WorkspaceMode: runRow.WorkspaceMode,
 			Prompt:        content,
@@ -228,6 +246,9 @@ func (s *runService) SendChatMessage(ctx context.Context, runID int64, stepKey, 
 			TimeoutSec:    timeoutSec,
 			AgentProfile:  cw.MaterializedAgent,
 		})
+		if ctrl.ctx.Err() != nil {
+			return ChatReplyDetail{}, errcode.Conflict("run was cancelled")
+		}
 		if dErr != nil || comp.Status != "succeeded" {
 			revertToWaiting()
 			msg := "worker chat turn failed"
@@ -253,12 +274,15 @@ func (s *runService) SendChatMessage(ctx context.Context, runID int64, stepKey, 
 		llmMsgs := toLLMMessages(history)
 		llmMsgs = append(llmMsgs, llm.Message{Role: "user", Content: content})
 
-		req, reqErr := resolveLLMRequestForStep(ctx, def, cw.ModelRef, cw.AssistantRef, sysPrompt+chatFormatInstruction, llmMsgs, false)
+		req, reqErr := resolveLLMRequestForStep(callCtx, def, cw.ModelRef, cw.AssistantRef, sysPrompt+chatFormatInstruction, llmMsgs, false)
 		if reqErr != nil {
 			revertToWaiting()
 			return ChatReplyDetail{}, errcode.ServiceUnavailable(reqErr.Error(), nil)
 		}
-		resp, callErr := callLLMWithRetry(ctx, stepDef.TimeoutSec, stepDef.Retry, req)
+		resp, callErr := callLLMWithRetry(callCtx, stepDef.TimeoutSec, stepDef.Retry, req)
+		if ctrl.ctx.Err() != nil {
+			return ChatReplyDetail{}, errcode.Conflict("run was cancelled")
+		}
 		if callErr != nil {
 			revertToWaiting()
 			return ChatReplyDetail{}, mapSyncLLMError(callErr)
@@ -267,19 +291,36 @@ func (s *runService) SendChatMessage(ctx context.Context, runID int64, stepKey, 
 	}
 
 	parsed := parseChatReply(replyRaw)
-	maxTurn, err := dal.Get().GetMaxChatTurn(ctx, gen.GetMaxChatTurnParams{
-		RunID:   runID,
-		StepKey: stepKey,
-	})
-	if err != nil {
-		revertToWaiting()
-		return ChatReplyDetail{}, fmt.Errorf("get max chat turn: %w", err)
-	}
-
-	userTurn := maxTurn + 1
-	assistantTurn := maxTurn + 2
+	var assistantTurn int32
 
 	err = dal.WithTx(ctx, func(q gen.Querier) error {
+		// R07: 事务内先以 UpdateStepRunStateIfActive 校验 Run 未终态且 revision 一致，防止取消后落库新消息。
+		if _, txErr := q.UpdateStepRunStateIfActive(ctx, gen.UpdateStepRunStateIfActiveParams{
+			RunID:        runID,
+			StepKey:      stepKey,
+			Status:       int16(consts.StepStatusWaitingInput),
+			Revision:     stepRow.Revision,
+			Attempt:      maxInt32(stepRow.Attempt, 1),
+			ExitCode:     nil,
+			Output:       stepRow.Output,
+			ErrorMessage: nil,
+			StartedAt:    stepRow.StartedAt,
+			FinishedAt:   nil,
+		}); txErr != nil {
+			if errors.Is(txErr, pgx.ErrNoRows) {
+				return errcode.Conflict("run is already in terminal state or step revision changed")
+			}
+			return fmt.Errorf("restore chat step waiting_input: %w", txErr)
+		}
+		maxTurn, tErr := q.GetMaxChatTurn(ctx, gen.GetMaxChatTurnParams{
+			RunID:   runID,
+			StepKey: stepKey,
+		})
+		if tErr != nil {
+			return fmt.Errorf("get max chat turn: %w", tErr)
+		}
+		userTurn := maxTurn + 1
+		assistantTurn = maxTurn + 2
 		if _, txErr := q.CreateChatMessage(ctx, gen.CreateChatMessageParams{
 			RunID:           runID,
 			StepKey:         stepKey,
@@ -304,23 +345,13 @@ func (s *runService) SendChatMessage(ctx context.Context, runID int64, stepKey, 
 		}); txErr != nil {
 			return fmt.Errorf("insert assistant chat message: %w", txErr)
 		}
-		if _, txErr := q.UpdateStepRunState(ctx, gen.UpdateStepRunStateParams{
-			RunID:        runID,
-			StepKey:      stepKey,
-			Status:       int16(consts.StepStatusWaitingInput),
-			Revision:     stepRow.Revision,
-			Attempt:      maxInt32(stepRow.Attempt, 1),
-			ExitCode:     nil,
-			Output:       stepRow.Output,
-			ErrorMessage: nil,
-			StartedAt:    stepRow.StartedAt,
-			FinishedAt:   nil,
-		}); txErr != nil {
-			return fmt.Errorf("restore chat step waiting_input: %w", txErr)
-		}
 		return nil
 	})
 	if err != nil {
+		var biz *errcode.Error
+		if errors.As(err, &biz) {
+			return ChatReplyDetail{}, err
+		}
 		revertToWaiting()
 		return ChatReplyDetail{}, err
 	}
@@ -361,9 +392,16 @@ func (s *runService) ConfirmChatStep(ctx context.Context, runID int64, stepKey, 
 
 	s.setRunRunningBestEffort(runRow)
 
+	ctrl := s.getOrCreateController(runID)
+	callCtx, callCancel := mergeCancelContexts(ctx, ctrl.ctx)
+	defer callCancel()
+
 	revertToWaiting := func() {
 		bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
+		if cur, gErr := dal.Get().GetRunByID(bgCtx, runID); gErr == nil && consts.RunStatus(cur.Status).IsTerminal() {
+			return
+		}
 		_, _ = dal.Get().CompareAndSwapStepStatus(bgCtx, gen.CompareAndSwapStepStatusParams{
 			RunID:    runID,
 			StepKey:  stepKey,
@@ -377,19 +415,19 @@ func (s *runService) ConfirmChatStep(ctx context.Context, runID int64, stepKey, 
 	params := decodeJSONMap(runRow.Params)
 	stepOutputs := loadStepOutputsMap(ctx, runID)
 
-	// Spec 003 B5 三级优先级：
+	// Spec 003 B5 / R13 三级优先级：
 	// ① 请求体提供非空 spec_content；
-	// ② 当前修订最新轮次已生成 draft_spec；
-	// ③ 调用 with.model_ref 基于完整对话历史汇总生成。
+	// ② 当前修订“最新一轮” AI 回复本身带有非空 draft_spec（不误取更早轮次的过期草案）；
+	// ③ 调用模型基于完整对话历史汇总生成。
 	finalSpec := strings.TrimSpace(specContent)
 	if finalSpec == "" {
-		draftPtr, dErr := dal.Get().GetLatestDraftSpec(ctx, gen.GetLatestDraftSpecParams{
+		latestAI, dErr := dal.Get().GetLatestAssistantChatMessage(ctx, gen.GetLatestAssistantChatMessageParams{
 			RunID:    runID,
 			StepKey:  stepKey,
 			Revision: stepRow.Revision,
 		})
-		if dErr == nil && draftPtr != nil && strings.TrimSpace(*draftPtr) != "" {
-			finalSpec = *draftPtr
+		if dErr == nil && latestAI.DraftSpec != nil && strings.TrimSpace(*latestAI.DraftSpec) != "" {
+			finalSpec = *latestAI.DraftSpec
 		}
 	}
 	if finalSpec == "" {
@@ -417,7 +455,7 @@ func (s *runService) ConfirmChatStep(ctx context.Context, runID int64, stepKey, 
 			for _, m := range history {
 				workerHist = append(workerHist, WorkerChatTurn{Role: m.Role, Content: m.Content})
 			}
-			comp, dErr := s.dispatchWorkerTask(ctx, *runRow.WorkerID, runID, stepRow.ID, stepKey, "chat_turn", WorkerTaskPayload{
+			comp, dErr := s.dispatchWorkerTask(callCtx, *runRow.WorkerID, runID, stepRow.ID, stepKey, "chat_turn", WorkerTaskPayload{
 				WorkspacePath: runRow.WorkspaceDir,
 				WorkspaceMode: runRow.WorkspaceMode,
 				Prompt:        confirmPrompt,
@@ -426,6 +464,9 @@ func (s *runService) ConfirmChatStep(ctx context.Context, runID int64, stepKey, 
 				History:       workerHist,
 				AgentProfile:  cw.MaterializedAgent,
 			})
+			if ctrl.ctx.Err() != nil {
+				return ChatConfirmDetail{}, errcode.Conflict("run was cancelled")
+			}
 			if dErr != nil || comp.Status != "succeeded" {
 				revertToWaiting()
 				return ChatConfirmDetail{}, errcode.ServiceUnavailable("worker confirm summarization failed", nil)
@@ -445,12 +486,15 @@ func (s *runService) ConfirmChatStep(ctx context.Context, runID int64, stepKey, 
 				Role:    "user",
 				Content: confirmPrompt,
 			})
-			req, reqErr := resolveLLMRequestForStep(ctx, def, cw.ModelRef, cw.AssistantRef, sysPrompt, msgs, false)
+			req, reqErr := resolveLLMRequestForStep(callCtx, def, cw.ModelRef, cw.AssistantRef, sysPrompt, msgs, false)
 			if reqErr != nil {
 				revertToWaiting()
 				return ChatConfirmDetail{}, errcode.ServiceUnavailable(reqErr.Error(), nil)
 			}
-			resp, lErr := callLLMWithRetry(ctx, stepDef.TimeoutSec, stepDef.Retry, req)
+			resp, lErr := callLLMWithRetry(callCtx, stepDef.TimeoutSec, stepDef.Retry, req)
+			if ctrl.ctx.Err() != nil {
+				return ChatConfirmDetail{}, errcode.Conflict("run was cancelled")
+			}
 			if lErr != nil {
 				revertToWaiting()
 				return ChatConfirmDetail{}, mapSyncLLMError(lErr)
@@ -464,6 +508,10 @@ func (s *runService) ConfirmChatStep(ctx context.Context, runID int64, stepKey, 
 		}
 	}
 
+	if ctrl.ctx.Err() != nil {
+		return ChatConfirmDetail{}, errcode.Conflict("run was cancelled")
+	}
+
 	renderedOutFile, err := ir.RenderTemplate(cw.OutputFile, params, stepOutputs)
 	if err != nil {
 		revertToWaiting()
@@ -473,6 +521,9 @@ func (s *runService) ConfirmChatStep(ctx context.Context, runID int64, stepKey, 
 	if err != nil {
 		revertToWaiting()
 		return ChatConfirmDetail{}, errcode.InvalidParam(err.Error())
+	}
+	if curRun, gErr := dal.Get().GetRunByID(ctx, runID); gErr == nil && consts.RunStatus(curRun.Status).IsTerminal() {
+		return ChatConfirmDetail{}, errcode.Conflict("run is already in terminal state")
 	}
 	if err := os.MkdirAll(filepath.Dir(fullPath), 0o750); err != nil {
 		revertToWaiting()
@@ -496,7 +547,7 @@ func (s *runService) ConfirmChatStep(ctx context.Context, runID int64, stepKey, 
 	outBytes, _ := json.Marshal(nonNilMap(outputs))
 	artBytes, _ := json.Marshal(nonNilSlice(artifacts))
 
-	if _, err := dal.Get().UpdateStepRunState(ctx, gen.UpdateStepRunStateParams{
+	if _, err := dal.Get().UpdateStepRunStateIfActive(ctx, gen.UpdateStepRunStateIfActiveParams{
 		RunID:        runID,
 		StepKey:      stepKey,
 		Status:       int16(consts.StepStatusSucceeded),
@@ -508,6 +559,9 @@ func (s *runService) ConfirmChatStep(ctx context.Context, runID int64, stepKey, 
 		StartedAt:    stepRow.StartedAt,
 		FinishedAt:   &now,
 	}); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ChatConfirmDetail{}, errcode.Conflict("run is already in terminal state or step revision changed")
+		}
 		return ChatConfirmDetail{}, fmt.Errorf("mark chat step succeeded: %w", err)
 	}
 

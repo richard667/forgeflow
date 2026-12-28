@@ -949,3 +949,251 @@ func TestSpec002_B14_R05_WorkerDeleteAndRevokeGuardrails(t *testing.T) {
 		t.Fatalf("[R05] trigger run on revoked worker expected 400, got %d body=%s", st, string(raw))
 	}
 }
+
+// TestSpec002_B8_B10_R11_MultiRetryAndStandaloneAttemptQuery 验证多次重试 attempt 编号连续无跳号且单传 attempt 生效（R11）。
+func TestSpec002_B8_B10_R11_MultiRetryAndStandaloneAttemptQuery(t *testing.T) {
+	harness.ResetDB(t, "")
+	srv := harness.StartServer(t, "")
+	token := srv.SignToken(t, "admin")
+
+	counterFile := filepath.Join(t.TempDir(), "retry.cnt")
+	cmdScript := fmt.Sprintf(`n=$(cat %s 2>/dev/null || echo 0); n=$((n+1)); echo $n > %s; echo "try-$n"; if [ $n -lt 3 ]; then exit 1; fi; echo "ok-3"`, counterFile, counterFile)
+
+	wfBody, _ := json.Marshal(map[string]any{
+		"name": "R11 Multi Retry WF",
+		"definition": map[string]any{
+			"schema_version": "v1",
+			"steps": []map[string]any{
+				{
+					"key":   "flaky",
+					"name":  "Flaky Step",
+					"type":  "command",
+					"retry": map[string]any{"limit": 2, "interval_sec": 0},
+					"with":  map[string]any{"cmd": cmdScript},
+				},
+			},
+		},
+	})
+	st, _, raw := srv.DoJSON(t, http.MethodPost, "/api/v1/workflows", token, wfBody)
+	if st != http.StatusCreated {
+		t.Fatalf("create wf: %d %s", st, string(raw))
+	}
+	var wf apiEnvelope[workflowDTO]
+	harness.MustDecodeJSON(t, raw, &wf)
+	actBody, _ := json.Marshal(map[string]any{
+		"name":   "R11 Multi Retry WF",
+		"status": "active",
+		"definition": map[string]any{
+			"schema_version": "v1",
+			"steps": []map[string]any{
+				{
+					"key":   "flaky",
+					"name":  "Flaky Step",
+					"type":  "command",
+					"retry": map[string]any{"limit": 2, "interval_sec": 0},
+					"with":  map[string]any{"cmd": cmdScript},
+				},
+			},
+		},
+	})
+	st, _, raw = srv.DoJSON(t, http.MethodPut, fmt.Sprintf("/api/v1/workflows/%d", wf.Data.ID), token, actBody)
+	if st != http.StatusOK {
+		t.Fatalf("activate wf: %d %s", st, string(raw))
+	}
+
+	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/workflows/%d/runs", wf.Data.ID), token, []byte(`{}`))
+	if st != http.StatusCreated {
+		t.Fatalf("create run: %d %s", st, string(raw))
+	}
+	var run apiEnvelope[runDTO]
+	harness.MustDecodeJSON(t, raw, &run)
+
+	done := pollRunStatus(t, srv, token, run.Data.ID, "succeeded")
+	flaky := findStep(t, done, "flaky")
+	if flaky.Attempt != 3 {
+		t.Fatalf("[R11] expected final attempt=3 (no gap to 4), got %d", flaky.Attempt)
+	}
+
+	// Query standalone ?attempt=1, ?attempt=2, ?attempt=3 without revision -> all must return 200 with exact stdout!
+	for _, wantAttempt := range []int{1, 2, 3} {
+		st, _, raw = srv.DoJSON(t, http.MethodGet, fmt.Sprintf("/api/v1/runs/%d/steps/flaky/logs?attempt=%d", run.Data.ID, wantAttempt), token, nil)
+		if st != http.StatusOK {
+			t.Fatalf("[R11] standalone ?attempt=%d expected 200, got %d body=%s", wantAttempt, st, string(raw))
+		}
+		wantText := fmt.Sprintf("try-%d", wantAttempt)
+		if !strings.Contains(string(raw), wantText) {
+			t.Fatalf("[R11] ?attempt=%d expected stdout containing %q, got %s", wantAttempt, wantText, string(raw))
+		}
+	}
+}
+
+// TestSpec002_B3_B11_R12_ApprovalOutputAlias 验证审批节点自定义输出别名并正确渲染到顶层 Run outputs（R12）。
+func TestSpec002_B3_B11_R12_ApprovalOutputAlias(t *testing.T) {
+	harness.ResetDB(t, "")
+	srv := harness.StartServer(t, "")
+	token := srv.SignToken(t, "admin")
+
+	def := map[string]any{
+		"schema_version": "v1",
+		"steps": []map[string]any{
+			{
+				"key":  "gate",
+				"name": "Approval Gate",
+				"type": "approval",
+				"with": map[string]any{"message": "please approve"},
+				"outputs": map[string]any{
+					"accepted": map[string]any{"from": "json", "path": "$.approved"},
+				},
+			},
+		},
+		"outputs": map[string]any{
+			"verdict": "${steps.gate.outputs.accepted}",
+		},
+	}
+	wfBody, _ := json.Marshal(map[string]any{"name": "R12 Alias WF", "definition": def})
+	st, _, raw := srv.DoJSON(t, http.MethodPost, "/api/v1/workflows", token, wfBody)
+	if st != http.StatusCreated {
+		t.Fatalf("create wf: %d %s", st, string(raw))
+	}
+	var wf apiEnvelope[workflowDTO]
+	harness.MustDecodeJSON(t, raw, &wf)
+	actBody, _ := json.Marshal(map[string]any{"name": "R12 Alias WF", "status": "active", "definition": def})
+	st, _, raw = srv.DoJSON(t, http.MethodPut, fmt.Sprintf("/api/v1/workflows/%d", wf.Data.ID), token, actBody)
+	if st != http.StatusOK {
+		t.Fatalf("activate wf: %d %s", st, string(raw))
+	}
+
+	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/workflows/%d/runs", wf.Data.ID), token, []byte(`{}`))
+	if st != http.StatusCreated {
+		t.Fatalf("create run: %d %s", st, string(raw))
+	}
+	var run apiEnvelope[runDTO]
+	harness.MustDecodeJSON(t, raw, &run)
+
+	pollRunStatus(t, srv, token, run.Data.ID, "waiting_approval")
+	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/runs/%d/steps/gate/approve", run.Data.ID), token, []byte(`{"approved":true,"comment":"ship"}`))
+	if st != http.StatusOK {
+		t.Fatalf("approve: %d %s", st, string(raw))
+	}
+	done := pollRunStatus(t, srv, token, run.Data.ID, "succeeded")
+	if got := fmt.Sprint(done.Outputs["verdict"]); got != "true" {
+		t.Fatalf("[R12] expected top output verdict='true', got %q (outputs=%+v)", got, done.Outputs)
+	}
+}
+
+// TestSpec002_B14_R10_R17_NonZeroExitCancelledAndLateLogsRejected 验证非零退出码、取消任务绝不标记成功，且终态后迟到日志被拒绝（R10/R17）。
+func TestSpec002_B14_R10_R17_NonZeroExitCancelledAndLateLogsRejected(t *testing.T) {
+	harness.ResetDB(t, "")
+	srv := harness.StartServer(t, "")
+	token := srv.SignToken(t, "admin")
+
+	st, _, raw := srv.DoJSON(t, http.MethodPost, "/api/v1/workers/enroll-tokens", token, []byte(`{"note":"r10"}`))
+	if st != http.StatusCreated {
+		t.Fatalf("enroll token: %d %s", st, string(raw))
+	}
+	var et struct {
+		Data struct {
+			Token string `json:"token"`
+		} `json:"data"`
+	}
+	harness.MustDecodeJSON(t, raw, &et)
+	enrollBody, _ := json.Marshal(map[string]any{
+		"enroll_token": et.Data.Token,
+		"name":         "r10-worker",
+		"runtimes":     []map[string]any{},
+	})
+	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workers/enroll", "", enrollBody)
+	if st != http.StatusCreated {
+		t.Fatalf("enroll: %d %s", st, string(raw))
+	}
+	var enrolled struct {
+		Data struct {
+			WorkerID    int64  `json:"worker_id"`
+			WorkerToken string `json:"worker_token"`
+		} `json:"data"`
+	}
+	harness.MustDecodeJSON(t, raw, &enrolled)
+
+	def := map[string]any{
+		"schema_version": "v1",
+		"steps": []map[string]any{
+			{"key": "cmd1", "name": "Cmd", "type": "command", "with": map[string]any{"cmd": "echo test"}},
+		},
+	}
+	wfBody, _ := json.Marshal(map[string]any{"name": "R10 WF", "worker_id": enrolled.Data.WorkerID, "definition": def})
+	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workflows", token, wfBody)
+	if st != http.StatusCreated {
+		t.Fatalf("create wf: %d %s", st, string(raw))
+	}
+	var wf apiEnvelope[workflowDTO]
+	harness.MustDecodeJSON(t, raw, &wf)
+	actBody, _ := json.Marshal(map[string]any{"name": "R10 WF", "status": "active", "worker_id": enrolled.Data.WorkerID, "definition": def})
+	st, _, raw = srv.DoJSON(t, http.MethodPut, fmt.Sprintf("/api/v1/workflows/%d", wf.Data.ID), token, actBody)
+	if st != http.StatusOK {
+		t.Fatalf("activate wf: %d %s", st, string(raw))
+	}
+
+	// Case 1: Worker reports succeeded with non-zero exit_code=5 -> Run MUST fail, AND late logs MUST return 409!
+	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/workflows/%d/runs", wf.Data.ID), token, []byte(`{}`))
+	if st != http.StatusCreated {
+		t.Fatalf("run1: %d %s", st, string(raw))
+	}
+	var run1 apiEnvelope[runDTO]
+	harness.MustDecodeJSON(t, raw, &run1)
+
+	pollPath := fmt.Sprintf("/api/v1/workers/%d/poll", enrolled.Data.WorkerID)
+	st, _, raw = srv.DoJSON(t, http.MethodPost, pollPath, enrolled.Data.WorkerToken, []byte(`{"timeout_sec":5}`))
+	if st != http.StatusOK {
+		t.Fatalf("poll1: %d %s", st, string(raw))
+	}
+	var p1 struct {
+		Data struct {
+			Task *struct {
+				ID int64 `json:"id"`
+			} `json:"task"`
+		} `json:"data"`
+	}
+	harness.MustDecodeJSON(t, raw, &p1)
+	task1 := p1.Data.Task.ID
+
+	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/workers/%d/tasks/%d/complete", enrolled.Data.WorkerID, task1), enrolled.Data.WorkerToken, []byte(`{"status":"succeeded","exit_code":5,"stdout":"first"}`))
+	if st != http.StatusOK {
+		t.Fatalf("complete1: %d %s", st, string(raw))
+	}
+	pollRunStatus(t, srv, token, run1.Data.ID, "failed")
+
+	// R17: Late log upload on terminal task must return 409 and preserve original stdout="first" & exit_code=5
+	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/workers/%d/tasks/%d/logs", enrolled.Data.WorkerID, task1), enrolled.Data.WorkerToken, []byte(`{"stdout":"late","stderr":""}`))
+	if st != http.StatusConflict {
+		t.Fatalf("[R17] late log upload expected 409, got %d body=%s", st, string(raw))
+	}
+	st, _, raw = srv.DoJSON(t, http.MethodGet, fmt.Sprintf("/api/v1/runs/%d/steps/cmd1/logs", run1.Data.ID), token, nil)
+	if st != http.StatusOK || !strings.Contains(string(raw), `"stdout":"first"`) || strings.Contains(string(raw), "late") {
+		t.Fatalf("[R17] expected final stdout='first' preserved, got %d %s", st, string(raw))
+	}
+
+	// Case 2: Worker reports cancelled -> Run MUST be cancelled (NOT succeeded)
+	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/workflows/%d/runs", wf.Data.ID), token, []byte(`{}`))
+	if st != http.StatusCreated {
+		t.Fatalf("run2: %d %s", st, string(raw))
+	}
+	var run2 apiEnvelope[runDTO]
+	harness.MustDecodeJSON(t, raw, &run2)
+	st, _, raw = srv.DoJSON(t, http.MethodPost, pollPath, enrolled.Data.WorkerToken, []byte(`{"timeout_sec":5}`))
+	if st != http.StatusOK {
+		t.Fatalf("poll2: %d %s", st, string(raw))
+	}
+	var p2 struct {
+		Data struct {
+			Task *struct {
+				ID int64 `json:"id"`
+			} `json:"task"`
+		} `json:"data"`
+	}
+	harness.MustDecodeJSON(t, raw, &p2)
+	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/workers/%d/tasks/%d/complete", enrolled.Data.WorkerID, p2.Data.Task.ID), enrolled.Data.WorkerToken, []byte(`{"status":"cancelled"}`))
+	if st != http.StatusOK {
+		t.Fatalf("complete2: %d %s", st, string(raw))
+	}
+	pollRunStatus(t, srv, token, run2.Data.ID, "cancelled")
+}

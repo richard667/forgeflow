@@ -79,3 +79,81 @@ func TestProxy_AnthropicToHuggingFaceBridgeAndSecretIsolation(t *testing.T) {
 		t.Fatalf("expected bridged ok in response, got %s", string(raw))
 	}
 }
+
+func TestProxy_R21_ToolCallsBidirectionalAndStreamRejection(t *testing.T) {
+	// 1. Anthropic client -> OpenAI upstream with tool_use & tool_result
+	oaUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		tools, _ := body["tools"].([]any)
+		if len(tools) != 1 {
+			t.Errorf("expected 1 bridged OpenAI tool, got %+v", body["tools"])
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":    "chatcmpl-tool",
+			"model": "gpt-4o-mini",
+			"choices": []map[string]any{
+				{
+					"message": map[string]any{
+						"role":    "assistant",
+						"content": "",
+						"tool_calls": []map[string]any{
+							{
+								"id":   "call_1",
+								"type": "function",
+								"function": map[string]any{
+									"name":      "read_file",
+									"arguments": `{"path":"README.md"}`,
+								},
+							},
+						},
+					},
+				},
+			},
+		})
+	}))
+	defer oaUpstream.Close()
+
+	ps, err := Start(UpstreamConfig{
+		Provider: "openai_compatible",
+		Model:    "gpt-4o-mini",
+		BaseURL:  oaUpstream.URL + "/v1",
+		APIKey:   "sk-real-tool-key",
+	})
+	if err != nil {
+		t.Fatalf("start proxy: %v", err)
+	}
+	defer ps.Close()
+
+	// Stream=true on cross-protocol bridge must explicitly fail with 400
+	streamReq, _ := http.NewRequest(http.MethodPost, ps.BaseURL+"/v1/messages", bytes.NewBufferString(`{"model":"claude","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+	streamReq.Header.Set("Content-Type", "application/json")
+	streamReq.Header.Set("x-api-key", ps.Placeholder)
+	sResp, err := http.DefaultClient.Do(streamReq)
+	if err != nil {
+		t.Fatalf("stream req: %v", err)
+	}
+	_ = sResp.Body.Close()
+	if sResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("[R21] expected 400 on unsupported cross-protocol stream, got %d", sResp.StatusCode)
+	}
+
+	// Tool call bridge returns Anthropic tool_use block & stop_reason="tool_use"
+	toolReqBody := `{"model":"claude","max_tokens":100,"tools":[{"name":"read_file","description":"read","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"read README"}]}`
+	req, _ := http.NewRequest(http.MethodPost, ps.BaseURL+"/v1/messages", bytes.NewBufferString(toolReqBody))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("x-api-key", ps.Placeholder)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("tool req: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	raw, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("[R21] expected 200, got %d: %s", resp.StatusCode, string(raw))
+	}
+	if !strings.Contains(string(raw), `"stop_reason":"tool_use"`) || !strings.Contains(string(raw), `"name":"read_file"`) {
+		t.Fatalf("[R21] expected Anthropic tool_use response, got %s", string(raw))
+	}
+}

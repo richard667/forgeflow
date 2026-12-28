@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -95,7 +96,12 @@ func main() {
 		WorkRoot:    *workRoot,
 		CustomSpecs: customSpecs,
 	}
-	go runner.RunPollLoop(ctx)
+	var pollWG sync.WaitGroup
+	pollWG.Add(1)
+	go func() {
+		defer pollWG.Done()
+		runner.RunPollLoop(ctx)
+	}()
 
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -104,7 +110,8 @@ func main() {
 	for {
 		select {
 		case <-ctx.Done():
-			log.Printf("worker shutting down")
+			log.Printf("worker shutting down, waiting for active task cleanup...")
+			pollWG.Wait()
 			return
 		case <-ticker.C:
 			latest := discovery.Discover(ctx, customSpecs)

@@ -42,6 +42,7 @@ type WorkerTaskPayload struct {
 	InputFiles    []string                     `json:"input_files,omitempty"`
 	WritePaths    []string                     `json:"write_paths,omitempty"`
 	OutputFile    string                       `json:"output_file,omitempty"`
+	OutputFiles   []string                     `json:"output_files,omitempty"`
 	OutputFormat  string                       `json:"output_format,omitempty"`
 	SessionID     string                       `json:"session_id,omitempty"`
 	History       []WorkerChatTurn             `json:"history,omitempty"`
@@ -67,6 +68,7 @@ type WorkerTaskDTO struct {
 	InputFiles    []string                     `json:"input_files,omitempty"`
 	WritePaths    []string                     `json:"write_paths,omitempty"`
 	OutputFile    string                       `json:"output_file,omitempty"`
+	OutputFiles   []string                     `json:"output_files,omitempty"`
 	OutputFormat  string                       `json:"output_format,omitempty"`
 	SessionID     string                       `json:"session_id,omitempty"`
 	History       []WorkerChatTurn             `json:"history,omitempty"`
@@ -304,7 +306,7 @@ func (s *runService) PollWorkerTask(ctx context.Context, workerID int64, timeout
 	}
 }
 
-// AppendWorkerTaskLogs 接收 Worker 分批上传的日志并实时同步到 step_attempts 供前端和日志接口可读（Spec 002 B14）。
+// AppendWorkerTaskLogs 接收 Worker 分批上传的日志并实时同步到 step_attempts 供前端和日志接口可读（R17 / Spec 002 B14）。
 func (s *runService) AppendWorkerTaskLogs(ctx context.Context, workerID, taskID int64, stdout, stderr string) error {
 	row, err := dal.Get().AppendWorkerTaskLogs(ctx, gen.AppendWorkerTaskLogsParams{
 		ID:       taskID,
@@ -314,7 +316,7 @@ func (s *runService) AppendWorkerTaskLogs(ctx context.Context, workerID, taskID 
 	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return errcode.NotFound("worker task not found")
+			return errcode.Conflict("worker task not found or already terminal")
 		}
 		return fmt.Errorf("append worker task logs: %w", err)
 	}
@@ -401,14 +403,24 @@ func (s *runService) CompleteWorkerTask(ctx context.Context, workerID, taskID in
 		comp.Stderr = row.Stderr + comp.Stderr
 	}
 
-	// 若 Worker 回传了产物文件，安全落盘至 Server 侧 Run 工作区，确保 GET /runs/:id/artifacts/*path 可直接读取。
+	// R15: 若 Worker 回传了产物文件，按工作区模式安全落盘（非 in_place 写入独立 Run 归档目录，不污染源仓库；写入失败返回错误）。
 	if len(comp.Artifacts) > 0 {
-		if runRow, rErr := dal.Get().GetRunByID(ctx, row.RunID); rErr == nil && runRow.WorkspaceDir != "" {
+		runRow, rErr := dal.Get().GetRunByID(ctx, row.RunID)
+		if rErr != nil {
+			return fmt.Errorf("load run for worker artifacts: %w", rErr)
+		}
+		targetRoot := runArtifactRoot(runRow.ID, runRow.WorkspaceDir, runRow.WorkspaceMode, runRow.WorkerID != nil)
+		if targetRoot != "" {
 			for _, art := range comp.Artifacts {
-				if fullPath, _, pErr := ir.ResolveWorkspacePath(runRow.WorkspaceDir, art.Path); pErr == nil {
-					if mkErr := os.MkdirAll(filepath.Dir(fullPath), 0o750); mkErr == nil {
-						_ = os.WriteFile(fullPath, []byte(art.Content), 0o600)
-					}
+				fullPath, _, pErr := ir.ResolveWorkspacePath(targetRoot, art.Path)
+				if pErr != nil {
+					return errcode.InvalidParam(fmt.Sprintf("invalid uploaded artifact path %q: %v", art.Path, pErr))
+				}
+				if mkErr := os.MkdirAll(filepath.Dir(fullPath), 0o750); mkErr != nil {
+					return fmt.Errorf("mkdir for uploaded artifact %q: %w", art.Path, mkErr)
+				}
+				if wErr := os.WriteFile(fullPath, []byte(art.Content), 0o600); wErr != nil {
+					return fmt.Errorf("write uploaded artifact %q: %w", art.Path, wErr)
 				}
 			}
 		}
@@ -416,6 +428,14 @@ func (s *runService) CompleteWorkerTask(ctx context.Context, workerID, taskID in
 
 	s.notifyTaskWaiter(row.ID, comp)
 	return nil
+}
+
+// runArtifactRoot 返回服务端存放/校验 Run 产物的目录：非 in_place 的 Worker Run 使用独立归档目录，避免污染源仓库且隔离并发运行（R15）。
+func runArtifactRoot(runID int64, workspaceDir, workspaceMode string, hasWorker bool) string {
+	if hasWorker && strings.TrimSpace(workspaceMode) != "in_place" {
+		return filepath.Join(os.TempDir(), "forgeflow-run-artifacts", fmt.Sprintf("run-%d", runID))
+	}
+	return workspaceDir
 }
 
 func toWorkerTaskDTO(r gen.WorkerTask) *WorkerTaskDTO {
@@ -440,6 +460,7 @@ func toWorkerTaskDTO(r gen.WorkerTask) *WorkerTaskDTO {
 		InputFiles:    p.InputFiles,
 		WritePaths:    p.WritePaths,
 		OutputFile:    p.OutputFile,
+		OutputFiles:   p.OutputFiles,
 		OutputFormat:  p.OutputFormat,
 		SessionID:     p.SessionID,
 		History:       p.History,

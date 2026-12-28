@@ -588,6 +588,13 @@ func (s *runService) GetStepLogs(ctx context.Context, runID int64, stepKey strin
 			Revision: *revision,
 			Attempt:  *attempt,
 		})
+	case attempt != nil:
+		att, err = dal.Get().GetStepAttemptByRevisionAndAttempt(ctx, gen.GetStepAttemptByRevisionAndAttemptParams{
+			RunID:    runID,
+			StepKey:  stepKey,
+			Revision: stepRow.Revision,
+			Attempt:  *attempt,
+		})
 	case revision != nil:
 		att, err = dal.Get().GetLatestStepAttemptByRevision(ctx, gen.GetLatestStepAttemptByRevisionParams{
 			RunID:    runID,
@@ -638,53 +645,63 @@ func (s *runService) ReadArtifact(ctx context.Context, runID int64, relPath stri
 		}
 		return ArtifactContent{}, fmt.Errorf("get run %d: %w", runID, err)
 	}
-	if runRow.WorkspaceDir == "" {
+	// R15: 优先从该 Run 的独立归档目录读取 Worker 上传的产物，再回退到 Run 工作区目录。
+	candidateRoots := make([]string, 0, 2)
+	if runRow.WorkerID != nil && strings.TrimSpace(runRow.WorkspaceMode) != "in_place" {
+		candidateRoots = append(candidateRoots, runArtifactRoot(runRow.ID, runRow.WorkspaceDir, runRow.WorkspaceMode, true))
+	}
+	if runRow.WorkspaceDir != "" {
+		candidateRoots = append(candidateRoots, runRow.WorkspaceDir)
+	}
+	if len(candidateRoots) == 0 {
 		return ArtifactContent{}, errcode.NotFound("artifact not found")
 	}
 
-	fullPath, _, err := ir.ResolveWorkspacePath(runRow.WorkspaceDir, cleaned)
-	if err != nil {
-		return ArtifactContent{}, errcode.InvalidParam(err.Error())
-	}
-
-	// 二次防护：校验符号链接真实目标仍在工作区内。
-	absRoot, err := filepath.EvalSymlinks(runRow.WorkspaceDir)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return ArtifactContent{}, errcode.NotFound("artifact not found")
+	for _, root := range candidateRoots {
+		fullPath, _, err := ir.ResolveWorkspacePath(root, cleaned)
+		if err != nil {
+			return ArtifactContent{}, errcode.InvalidParam(err.Error())
 		}
-		return ArtifactContent{}, fmt.Errorf("resolve workspace symlinks: %w", err)
-	}
-	realTarget, err := filepath.EvalSymlinks(fullPath)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return ArtifactContent{}, errcode.NotFound("artifact not found")
+
+		absRoot, err := filepath.EvalSymlinks(root)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return ArtifactContent{}, fmt.Errorf("resolve workspace symlinks: %w", err)
 		}
-		return ArtifactContent{}, fmt.Errorf("resolve artifact symlinks: %w", err)
-	}
-	rel, err := filepath.Rel(absRoot, realTarget)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return ArtifactContent{}, errcode.InvalidParam("artifact path escapes workspace")
-	}
-
-	info, err := os.Stat(realTarget)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return ArtifactContent{}, errcode.NotFound("artifact not found")
+		realTarget, err := filepath.EvalSymlinks(fullPath)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return ArtifactContent{}, fmt.Errorf("resolve artifact symlinks: %w", err)
 		}
-		return ArtifactContent{}, fmt.Errorf("stat artifact: %w", err)
-	}
-	if info.IsDir() {
-		return ArtifactContent{}, errcode.NotFound("artifact not found")
-	}
+		rel, err := filepath.Rel(absRoot, realTarget)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return ArtifactContent{}, errcode.InvalidParam("artifact path escapes workspace")
+		}
 
-	data, err := os.ReadFile(realTarget)
-	if err != nil {
-		return ArtifactContent{}, fmt.Errorf("read artifact: %w", err)
-	}
+		info, err := os.Stat(realTarget)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return ArtifactContent{}, fmt.Errorf("stat artifact: %w", err)
+		}
+		if info.IsDir() {
+			continue
+		}
 
-	ct := detectArtifactContentType(cleaned, data)
-	return ArtifactContent{ContentType: ct, Data: data}, nil
+		data, err := os.ReadFile(realTarget)
+		if err != nil {
+			return ArtifactContent{}, fmt.Errorf("read artifact: %w", err)
+		}
+
+		ct := detectArtifactContentType(cleaned, data)
+		return ArtifactContent{ContentType: ct, Data: data}, nil
+	}
+	return ArtifactContent{}, errcode.NotFound("artifact not found")
 }
 
 // ApproveStep 对处于 waiting_approval 的人工审批步骤执行同意或拒绝（Spec 002 B11）。
@@ -729,12 +746,24 @@ func (s *runService) ApproveStep(ctx context.Context, runID int64, stepKey strin
 		errMsg = &msg
 	}
 
-	outBytes, _ := json.Marshal(map[string]any{
+	rawApprovalMap := map[string]any{
 		"approved": approved,
 		"comment":  comment,
-	})
+	}
+	rawApprovalBytes, _ := json.Marshal(rawApprovalMap)
+	outMap := rawApprovalMap
+	if def, dErr := ir.ValidateDefinition(runRow.DefinitionSnapshot); dErr == nil {
+		if stepDef, ok := def.StepMap[stepKey]; ok && len(stepDef.Outputs) > 0 {
+			extracted, _, exErr := extractStepOutputs(stepDef, runRow.WorkspaceDir, decodeJSONMap(runRow.Params), loadStepOutputsMap(ctx, runID), string(rawApprovalBytes), rawApprovalMap)
+			if exErr != nil {
+				return StepRunDetail{}, errcode.InvalidParam(exErr.Error())
+			}
+			outMap = extracted
+		}
+	}
+	outBytes, _ := json.Marshal(outMap)
 
-	// 原子抢占校验，防止并发重复审批。
+	// 原子抢占校验，防止并发重复审批或与取消竞争。
 	_, err = dal.Get().CompareAndSwapStepStatus(ctx, gen.CompareAndSwapStepStatusParams{
 		RunID:    runID,
 		StepKey:  stepKey,
@@ -748,7 +777,7 @@ func (s *runService) ApproveStep(ctx context.Context, runID int64, stepKey strin
 		return StepRunDetail{}, fmt.Errorf("cas approval step: %w", err)
 	}
 
-	updated, err := dal.Get().UpdateStepRunState(ctx, gen.UpdateStepRunStateParams{
+	updated, err := dal.Get().UpdateStepRunStateIfActive(ctx, gen.UpdateStepRunStateIfActiveParams{
 		RunID:        runID,
 		StepKey:      stepKey,
 		Status:       int16(nextStatus),
@@ -761,6 +790,9 @@ func (s *runService) ApproveStep(ctx context.Context, runID int64, stepKey strin
 		FinishedAt:   &now,
 	})
 	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return StepRunDetail{}, errcode.Conflict("run is already in terminal state")
+		}
 		return StepRunDetail{}, fmt.Errorf("update approved step state: %w", err)
 	}
 
@@ -1017,6 +1049,7 @@ func (s *runService) recomputeAndPersistRunState(
 		hasWaitingInput    bool
 		hasWaitingApproval bool
 		hasFailed          bool
+		hasCancelled       bool
 		hasPending         bool
 		firstErr           *string
 	)
@@ -1033,6 +1066,8 @@ func (s *runService) recomputeAndPersistRunState(
 			if firstErr == nil && st.ErrorMessage != nil {
 				firstErr = st.ErrorMessage
 			}
+		case consts.StepStatusCancelled:
+			hasCancelled = true
 		case consts.StepStatusPending:
 			hasPending = true
 		}
@@ -1058,14 +1093,25 @@ func (s *runService) recomputeAndPersistRunState(
 		if errMsg == nil {
 			errMsg = firstErr
 		}
-	case !hasPending:
-		// 全部步骤终结且无失败，汇总顶层 outputs 并置 succeeded。
-		topOutputs := renderTopOutputs(def, decodeJSONMap(runRow.Params), stepOutputs)
-		if b, err := json.Marshal(topOutputs); err == nil {
-			outputsBytes = b
-		}
-		nextStatus = consts.RunStatusSucceeded
+	case hasCancelled:
+		// R10: 存在已取消步骤时，禁止判定 Run 为 succeeded。
+		nextStatus = consts.RunStatusCancelled
 		finishedAt = &now
+	case !hasPending:
+		// 全部步骤终结且无失败/取消，汇总顶层 outputs；若表达式渲染失败则置 Run failed（R12）。
+		topOutputs, rErr := renderTopOutputs(def, decodeJSONMap(runRow.Params), stepOutputs)
+		if rErr != nil {
+			msg := rErr.Error()
+			errMsg = &msg
+			nextStatus = consts.RunStatusFailed
+			finishedAt = &now
+		} else {
+			if b, err := json.Marshal(topOutputs); err == nil {
+				outputsBytes = b
+			}
+			nextStatus = consts.RunStatusSucceeded
+			finishedAt = &now
+		}
 	default:
 		nextStatus = consts.RunStatusRunning
 	}
@@ -1079,6 +1125,10 @@ func (s *runService) recomputeAndPersistRunState(
 		FinishedAt:   finishedAt,
 	})
 	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			// Run 已进入终态（如并发取消），保持终态不被覆盖（R07）。
+			return
+		}
 		logger.Error(ctx, "update run state failed", zap.Int64("run_id", runRow.ID), zap.Error(err))
 		return
 	}
@@ -1197,7 +1247,8 @@ func (s *runService) finishStep(runID int64, def *ir.Definition, stepDef *ir.Ste
 	if res.Status.IsTerminal() {
 		stepFinishedAt = &now
 	}
-	_, err = dal.Get().UpdateStepRunState(dbCtx, gen.UpdateStepRunStateParams{
+	// R07/R08: 仅当 Run 仍处于非终态且步骤 revision 未被评审打回递增时才回写步骤状态；过期分支仅留存 attempt 日志。
+	_, err = dal.Get().UpdateStepRunStateIfActive(dbCtx, gen.UpdateStepRunStateIfActiveParams{
 		RunID:        runID,
 		StepKey:      stepDef.Key,
 		Status:       int16(res.Status),
@@ -1210,6 +1261,11 @@ func (s *runService) finishStep(runID int64, def *ir.Definition, stepDef *ir.Ste
 		FinishedAt:   stepFinishedAt,
 	})
 	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			logger.Info(dbCtx, "ignoring stale step completion (run terminal or revision superseded)",
+				zap.Int64("run_id", runID), zap.String("step_key", stepDef.Key), zap.Int32("revision", stepRow.Revision))
+			return
+		}
 		logger.Error(dbCtx, "persist finished step state failed",
 			zap.Int64("run_id", runID), zap.String("step_key", stepDef.Key), zap.Error(err))
 		return
@@ -1218,17 +1274,16 @@ func (s *runService) finishStep(runID int64, def *ir.Definition, stepDef *ir.Ste
 	s.dispatch(runID)
 }
 
-func renderTopOutputs(def *ir.Definition, params map[string]any, stepOutputs map[string]map[string]any) map[string]any {
+func renderTopOutputs(def *ir.Definition, params map[string]any, stepOutputs map[string]map[string]any) (map[string]any, error) {
 	res := make(map[string]any, len(def.Outputs))
 	for k, expr := range def.Outputs {
 		rendered, err := ir.RenderTemplate(expr, params, stepOutputs)
 		if err != nil {
-			res[k] = expr
-			continue
+			return nil, fmt.Errorf("render top output %q (%s): %w", k, expr, err)
 		}
 		res[k] = rendered
 	}
-	return res
+	return res, nil
 }
 
 func toRunDetail(r gen.WorkflowRun, steps []gen.WorkflowStepRun) RunDetail {

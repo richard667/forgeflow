@@ -158,7 +158,13 @@ func (s *Server) bridgeAnthropicToOpenAI(ctx context.Context, w http.ResponseWri
 		System      any      `json:"system"`
 		MaxTokens   *int     `json:"max_tokens"`
 		Temperature *float64 `json:"temperature"`
-		Messages    []struct {
+		Stream      bool     `json:"stream"`
+		Tools       []struct {
+			Name        string `json:"name"`
+			Description string `json:"description"`
+			InputSchema any    `json:"input_schema"`
+		} `json:"tools"`
+		Messages []struct {
 			Role    string `json:"role"`
 			Content any    `json:"content"`
 		} `json:"messages"`
@@ -167,16 +173,67 @@ func (s *Server) bridgeAnthropicToOpenAI(ctx context.Context, w http.ResponseWri
 		http.Error(w, `{"error":"invalid anthropic request"}`, http.StatusBadRequest)
 		return
 	}
+	if in.Stream {
+		http.Error(w, `{"error":"cross-protocol streaming bridge is not supported; disable stream"}`, http.StatusBadRequest)
+		return
+	}
 
-	msgs := make([]map[string]string, 0, len(in.Messages)+1)
+	msgs := make([]map[string]any, 0, len(in.Messages)+1)
 	if sysStr := extractTextAny(in.System); sysStr != "" {
-		msgs = append(msgs, map[string]string{"role": "system", "content": sysStr})
+		msgs = append(msgs, map[string]any{"role": "system", "content": sysStr})
 	}
 	for _, m := range in.Messages {
-		msgs = append(msgs, map[string]string{
-			"role":    m.Role,
-			"content": extractTextAny(m.Content),
-		})
+		if blocks, ok := m.Content.([]any); ok {
+			var textParts []string
+			var toolCalls []map[string]any
+			var toolResults []map[string]any
+			for _, rawBlk := range blocks {
+				blk, ok := rawBlk.(map[string]any)
+				if !ok {
+					continue
+				}
+				switch blk["type"] {
+				case "text":
+					if t, _ := blk["text"].(string); t != "" {
+						textParts = append(textParts, t)
+					}
+				case "tool_use":
+					id, _ := blk["id"].(string)
+					name, _ := blk["name"].(string)
+					argsBytes, _ := json.Marshal(blk["input"])
+					toolCalls = append(toolCalls, map[string]any{
+						"id":   id,
+						"type": "function",
+						"function": map[string]any{
+							"name":      name,
+							"arguments": string(argsBytes),
+						},
+					})
+				case "tool_result":
+					id, _ := blk["tool_use_id"].(string)
+					toolResults = append(toolResults, map[string]any{
+						"role":         "tool",
+						"tool_call_id": id,
+						"content":      extractTextAny(blk["content"]),
+					})
+				}
+			}
+			if len(toolCalls) > 0 {
+				msg := map[string]any{"role": "assistant", "tool_calls": toolCalls}
+				if len(textParts) > 0 {
+					msg["content"] = strings.Join(textParts, "\n")
+				}
+				msgs = append(msgs, msg)
+			} else if len(textParts) > 0 {
+				msgs = append(msgs, map[string]any{"role": m.Role, "content": strings.Join(textParts, "\n")})
+			}
+			msgs = append(msgs, toolResults...)
+		} else {
+			msgs = append(msgs, map[string]any{
+				"role":    m.Role,
+				"content": extractTextAny(m.Content),
+			})
+		}
 	}
 
 	modelName := s.upstream.Model
@@ -186,6 +243,20 @@ func (s *Server) bridgeAnthropicToOpenAI(ctx context.Context, w http.ResponseWri
 	outPayload := map[string]any{
 		"model":    modelName,
 		"messages": msgs,
+	}
+	if len(in.Tools) > 0 {
+		oaTools := make([]map[string]any, 0, len(in.Tools))
+		for _, t := range in.Tools {
+			oaTools = append(oaTools, map[string]any{
+				"type": "function",
+				"function": map[string]any{
+					"name":        t.Name,
+					"description": t.Description,
+					"parameters":  t.InputSchema,
+				},
+			})
+		}
+		outPayload["tools"] = oaTools
 	}
 	if in.MaxTokens != nil {
 		outPayload["max_tokens"] = *in.MaxTokens
@@ -227,7 +298,14 @@ func (s *Server) bridgeAnthropicToOpenAI(ctx context.Context, w http.ResponseWri
 		Model   string `json:"model"`
 		Choices []struct {
 			Message struct {
-				Content string `json:"content"`
+				Content   string `json:"content"`
+				ToolCalls []struct {
+					ID       string `json:"id"`
+					Function struct {
+						Name      string `json:"name"`
+						Arguments string `json:"arguments"`
+					} `json:"function"`
+				} `json:"tool_calls"`
 			} `json:"message"`
 		} `json:"choices"`
 	}
@@ -235,19 +313,39 @@ func (s *Server) bridgeAnthropicToOpenAI(ctx context.Context, w http.ResponseWri
 		http.Error(w, `{"error":"decode upstream openai response failed"}`, http.StatusBadGateway)
 		return
 	}
-	text := ""
+	contentBlocks := make([]map[string]any, 0)
+	stopReason := "end_turn"
 	if len(oaResp.Choices) > 0 {
-		text = oaResp.Choices[0].Message.Content
+		msg := oaResp.Choices[0].Message
+		if msg.Content != "" {
+			contentBlocks = append(contentBlocks, map[string]any{"type": "text", "text": msg.Content})
+		}
+		if len(msg.ToolCalls) > 0 {
+			stopReason = "tool_use"
+			for _, tc := range msg.ToolCalls {
+				var inputObj any
+				if err := json.Unmarshal([]byte(tc.Function.Arguments), &inputObj); err != nil {
+					inputObj = map[string]any{"raw": tc.Function.Arguments}
+				}
+				contentBlocks = append(contentBlocks, map[string]any{
+					"type":  "tool_use",
+					"id":    tc.ID,
+					"name":  tc.Function.Name,
+					"input": inputObj,
+				})
+			}
+		}
+	}
+	if len(contentBlocks) == 0 {
+		contentBlocks = append(contentBlocks, map[string]any{"type": "text", "text": ""})
 	}
 	anthResp := map[string]any{
 		"id":          oaResp.ID,
 		"type":        "message",
 		"role":        "assistant",
 		"model":       modelName,
-		"stop_reason": "end_turn",
-		"content": []map[string]string{
-			{"type": "text", "text": text},
-		},
+		"stop_reason": stopReason,
+		"content":     contentBlocks,
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
@@ -259,32 +357,86 @@ func (s *Server) bridgeOpenAIToAnthropic(ctx context.Context, w http.ResponseWri
 		Model       string   `json:"model"`
 		MaxTokens   *int     `json:"max_tokens"`
 		Temperature *float64 `json:"temperature"`
-		Messages    []struct {
-			Role    string `json:"role"`
-			Content any    `json:"content"`
+		Stream      bool     `json:"stream"`
+		Tools       []struct {
+			Type     string `json:"type"`
+			Function struct {
+				Name        string `json:"name"`
+				Description string `json:"description"`
+				Parameters  any    `json:"parameters"`
+			} `json:"function"`
+		} `json:"tools"`
+		Messages []struct {
+			Role       string `json:"role"`
+			Content    any    `json:"content"`
+			ToolCallID string `json:"tool_call_id"`
+			ToolCalls  []struct {
+				ID       string `json:"id"`
+				Function struct {
+					Name      string `json:"name"`
+					Arguments string `json:"arguments"`
+				} `json:"function"`
+			} `json:"tool_calls"`
 		} `json:"messages"`
 	}
 	if err := json.Unmarshal(body, &in); err != nil {
 		http.Error(w, `{"error":"invalid openai request"}`, http.StatusBadRequest)
 		return
 	}
+	if in.Stream {
+		http.Error(w, `{"error":"cross-protocol streaming bridge is not supported; disable stream"}`, http.StatusBadRequest)
+		return
+	}
 
 	var sysParts []string
-	var msgs []map[string]string
+	var msgs []map[string]any
 	for _, m := range in.Messages {
 		text := extractTextAny(m.Content)
 		if m.Role == "system" {
 			sysParts = append(sysParts, text)
 			continue
 		}
+		if m.Role == "tool" {
+			msgs = append(msgs, map[string]any{
+				"role": "user",
+				"content": []map[string]any{
+					{
+						"type":        "tool_result",
+						"tool_use_id": m.ToolCallID,
+						"content":     text,
+					},
+				},
+			})
+			continue
+		}
+		if m.Role == "assistant" && len(m.ToolCalls) > 0 {
+			blocks := make([]map[string]any, 0, len(m.ToolCalls)+1)
+			if text != "" {
+				blocks = append(blocks, map[string]any{"type": "text", "text": text})
+			}
+			for _, tc := range m.ToolCalls {
+				var inputObj any
+				if err := json.Unmarshal([]byte(tc.Function.Arguments), &inputObj); err != nil {
+					inputObj = map[string]any{"raw": tc.Function.Arguments}
+				}
+				blocks = append(blocks, map[string]any{
+					"type":  "tool_use",
+					"id":    tc.ID,
+					"name":  tc.Function.Name,
+					"input": inputObj,
+				})
+			}
+			msgs = append(msgs, map[string]any{"role": "assistant", "content": blocks})
+			continue
+		}
 		role := m.Role
 		if role != "user" && role != "assistant" {
 			role = "user"
 		}
-		msgs = append(msgs, map[string]string{"role": role, "content": text})
+		msgs = append(msgs, map[string]any{"role": role, "content": text})
 	}
 	if len(msgs) == 0 {
-		msgs = append(msgs, map[string]string{"role": "user", "content": ""})
+		msgs = append(msgs, map[string]any{"role": "user", "content": ""})
 	}
 
 	maxTokens := 4096
@@ -299,6 +451,17 @@ func (s *Server) bridgeOpenAIToAnthropic(ctx context.Context, w http.ResponseWri
 		"model":      modelName,
 		"max_tokens": maxTokens,
 		"messages":   msgs,
+	}
+	if len(in.Tools) > 0 {
+		anthTools := make([]map[string]any, 0, len(in.Tools))
+		for _, t := range in.Tools {
+			anthTools = append(anthTools, map[string]any{
+				"name":         t.Function.Name,
+				"description":  t.Function.Description,
+				"input_schema": t.Function.Parameters,
+			})
+		}
+		outPayload["tools"] = anthTools
 	}
 	if len(sysParts) > 0 {
 		outPayload["system"] = strings.Join(sysParts, "\n")
@@ -339,7 +502,11 @@ func (s *Server) bridgeOpenAIToAnthropic(ctx context.Context, w http.ResponseWri
 	var anthResp struct {
 		ID      string `json:"id"`
 		Content []struct {
-			Text string `json:"text"`
+			Type  string `json:"type"`
+			Text  string `json:"text"`
+			ID    string `json:"id"`
+			Name  string `json:"name"`
+			Input any    `json:"input"`
 		} `json:"content"`
 	}
 	if err := json.Unmarshal(raw, &anthResp); err != nil {
@@ -347,8 +514,31 @@ func (s *Server) bridgeOpenAIToAnthropic(ctx context.Context, w http.ResponseWri
 		return
 	}
 	var sb strings.Builder
+	var oaToolCalls []map[string]any
 	for _, blk := range anthResp.Content {
-		sb.WriteString(blk.Text)
+		switch blk.Type {
+		case "tool_use":
+			argsBytes, _ := json.Marshal(blk.Input)
+			oaToolCalls = append(oaToolCalls, map[string]any{
+				"id":   blk.ID,
+				"type": "function",
+				"function": map[string]any{
+					"name":      blk.Name,
+					"arguments": string(argsBytes),
+				},
+			})
+		default:
+			sb.WriteString(blk.Text)
+		}
+	}
+	msgObj := map[string]any{
+		"role":    "assistant",
+		"content": sb.String(),
+	}
+	finishReason := "stop"
+	if len(oaToolCalls) > 0 {
+		msgObj["tool_calls"] = oaToolCalls
+		finishReason = "tool_calls"
 	}
 	oaResp := map[string]any{
 		"id":     anthResp.ID,
@@ -356,12 +546,9 @@ func (s *Server) bridgeOpenAIToAnthropic(ctx context.Context, w http.ResponseWri
 		"model":  modelName,
 		"choices": []map[string]any{
 			{
-				"index": 0,
-				"message": map[string]string{
-					"role":    "assistant",
-					"content": sb.String(),
-				},
-				"finish_reason": "stop",
+				"index":         0,
+				"message":       msgObj,
+				"finish_reason": finishReason,
 			},
 		},
 	}

@@ -49,8 +49,9 @@ Implemented
   - 当 `with.output_format = "json"` 时，校验返回为合法 JSON 并按 `outputs`（`from = "json"`）提取字段（如 `$.approved`、`$.comments`）。
   - 当声明 `with.output_file` 时，将文档落盘至对应路径（如 `artifacts/dev_plan.md`、`artifacts/test_plan.md`）并按 `outputs`（`from = "file"`）发布。
   - 多个并行 `agent` 节点彼此上下文完全隔离，不共享会话历史。
-- **B8**: **Spec Review 自动打回续聊（`push_back`）**：当 `agent` 节点声明了 `with.on_reject`（`{ "target_step_key": "...", "max_revisions": int }`，默认 `max_revisions = 3`）且评审输出判定 `approved == false` 时（注：`revision` 从 `1` 开始计数，`max_revisions` 表示包含首版在内的最大总修订版数，例如 `max_revisions = 3` 最多允许被打回 2 次）：
+- **B8**: **Spec Review 自动打回续聊（`push_back`）与独立门禁**：当 `agent` 节点声明了 `with.on_reject`（`{ "target_step_key": "...", "max_revisions": int }`，默认 `max_revisions = 3`）且评审输出判定 `approved == false` 时（注：`revision` 从 `1` 开始计数，`max_revisions` 表示包含首版在内的最大总修订版数，例如 `max_revisions = 3` 最多允许被打回 2 次）：
   - 若当前 `revision < max_revisions`：将目标 `chat` 节点的修订号递增为 `revision + 1`，**保留该 `chat` 节点原有全部对话历史**，向对话中追加一条 `role = "review_feedback"` 的评审意见消息，并尝试由 AI 基于评审意见生成一条新的澄清追问（若该次自动追问调用失败，仍保留 `review_feedback` 消息不中断流程）；随后将目标 `chat` 节点置为 `waiting_input` 并按 [002-workflow-execution.md](002-workflow-execution.md) B5 更新 `Run` 状态，同时将目标节点受影响的下游节点重置为 `pending`（历史修订轮次的评审记录与日志保留可查）。用户可直接通过 B4 接着与 AI 对话完善需求并经 B5 重新定稿。
+  - 若未配置 `with.on_reject` 但声明了 `with.fail_on_reject = true`（适用于从仓库文件开始的独立 Spec 评审门禁节点）且评审输出判定 `approved == false`（或缺少布尔 `approved`）时，评审步骤置为 `failed` 并记录评审意见，阻断下游节点。
 
 ### 四、节点 3：`harness`（外部 Coding Agent 读 Spec 写业务代码与测试代码）
 

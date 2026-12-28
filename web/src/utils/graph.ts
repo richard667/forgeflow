@@ -474,6 +474,7 @@ export const AI_DEV_WORKFLOW_TEMPLATE: WorkflowDefinition = {
           '你是 Spec Reviewer，直接读取当前仓库中已落盘的 Spec 文档，严格检查完整性、可测试性与边界条件，返回 JSON：{"approved": true/false, "comments": "..."}。',
         input_files: ['${params.spec_path}'],
         output_format: 'json',
+        fail_on_reject: true,
       },
       outputs: {
         approved: { from: 'json', path: '$.approved' },

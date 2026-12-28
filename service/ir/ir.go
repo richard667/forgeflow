@@ -159,6 +159,7 @@ type AgentWith struct {
 	OutputFormat      string                    `json:"output_format,omitempty"`
 	WritePaths        []string                  `json:"write_paths,omitempty"`
 	OnReject          *OnRejectConfig           `json:"on_reject,omitempty"`
+	FailOnReject      bool                      `json:"fail_on_reject,omitempty"`
 	MaterializedAgent *MaterializedAgentProfile `json:"materialized_agent,omitempty"`
 }
 

@@ -47,6 +47,7 @@ type Querier interface {
 	GetAssistantByKey(ctx context.Context, key string) (Assistant, error)
 	GetAssistantSessionByID(ctx context.Context, arg GetAssistantSessionByIDParams) (AssistantSession, error)
 	GetBuiltinWorker(ctx context.Context) (Worker, error)
+	GetLatestAssistantChatMessage(ctx context.Context, arg GetLatestAssistantChatMessageParams) (WorkflowChatMessage, error)
 	GetLatestDraftSpec(ctx context.Context, arg GetLatestDraftSpecParams) (*string, error)
 	GetLatestStepAttempt(ctx context.Context, arg GetLatestStepAttemptParams) (WorkflowStepAttempt, error)
 	GetLatestStepAttemptByRevision(ctx context.Context, arg GetLatestStepAttemptByRevisionParams) (WorkflowStepAttempt, error)
@@ -85,6 +86,7 @@ type Querier interface {
 	UpdateSkill(ctx context.Context, arg UpdateSkillParams) (Skill, error)
 	UpdateStepRunCLISessionID(ctx context.Context, arg UpdateStepRunCLISessionIDParams) error
 	UpdateStepRunState(ctx context.Context, arg UpdateStepRunStateParams) (WorkflowStepRun, error)
+	UpdateStepRunStateIfActive(ctx context.Context, arg UpdateStepRunStateIfActiveParams) (WorkflowStepRun, error)
 	UpdateWorkerHeartbeat(ctx context.Context, arg UpdateWorkerHeartbeatParams) (Worker, error)
 	UpdateWorkflow(ctx context.Context, arg UpdateWorkflowParams) (Workflow, error)
 	UpsertStepAttempt(ctx context.Context, arg UpsertStepAttemptParams) (WorkflowStepAttempt, error)

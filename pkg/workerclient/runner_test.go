@@ -1,10 +1,12 @@
 package workerclient
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestInjectAgentOverlayAndCleanup(t *testing.T) {
@@ -203,5 +205,56 @@ func TestInjectAgentOverlay_PartialFailureRollsBackCleanly(t *testing.T) {
 	got, rErr := os.ReadFile(keepPath)
 	if rErr != nil || string(got) != "keep" {
 		t.Fatalf("expected keep.txt intact after rollback, got %q err=%v", string(got), rErr)
+	}
+}
+
+func TestRunCommandTask_R19TimeoutKillsProcessGroupPromptly(t *testing.T) {
+	workDir := t.TempDir()
+	r := &Runner{}
+	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	comp := r.runCommandTask(ctx, workDir, &TaskPayload{
+		Cmd: "sleep 3 & wait",
+	})
+	elapsed := time.Since(start)
+	if comp.Status != "failed" || !strings.Contains(comp.ErrorMessage, "timed out") {
+		t.Fatalf("[R19] expected timed out failed completion, got %+v", comp)
+	}
+	if elapsed > 1500*time.Millisecond {
+		t.Fatalf("[R19] timeout took too long (%v); child process group was not killed promptly", elapsed)
+	}
+}
+
+func TestWorkerHelpers_R20_R40_MissingInputDeletionsAndEnvSanitization(t *testing.T) {
+	workDir := t.TempDir()
+	if _, err := buildCLITaskPrompt(workDir, &TaskPayload{
+		Prompt:     "do work",
+		InputFiles: []string{"docs/specs/missing.md"},
+	}); err == nil || !strings.Contains(err.Error(), "docs/specs/missing.md") {
+		t.Fatalf("[R20] expected error naming missing input_file, got %v", err)
+	}
+
+	before := map[string]string{"a.txt": "h1", "deleted.txt": "h2"}
+	after := map[string]string{"a.txt": "h1", "added.txt": "h3"}
+	changed := diffSnapshots(before, after)
+	if len(changed) != 2 || changed[0] != "added.txt" || changed[1] != "deleted.txt" {
+		t.Fatalf("[R20] expected both added and deleted files in diff, got %v", changed)
+	}
+
+	sanitized := sanitizeChildEnv([]string{
+		"PATH=/usr/bin",
+		"FORGEFLOW_JWT_SECRET=super-jwt",
+		"FORGEFLOW_DB_DSN=postgres://secret",
+		"FORGEFLOW_ASSISTANT_MASTER_KEY=super-master",
+		"ANTHROPIC_HOME=/home/dev",
+	})
+	joined := strings.Join(sanitized, "\n")
+	if strings.Contains(joined, "super-jwt") || strings.Contains(joined, "postgres://secret") || strings.Contains(joined, "super-master") {
+		t.Fatalf("[R40] platform secrets leaked into child env: %s", joined)
+	}
+	if !strings.Contains(joined, "ANTHROPIC_HOME=/home/dev") {
+		t.Fatalf("[R40] expected non-platform CLI env preserved, got %s", joined)
 	}
 }

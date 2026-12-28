@@ -44,7 +44,7 @@ func (e *harnessExecutor) Execute(ctx context.Context, ec *StepExecContext) Step
 		return StepExecResult{Status: consts.StepStatusFailed, ErrorMessage: fmt.Sprintf("render harness prompt: %v", err)}
 	}
 
-	// Spec 003 B11/B12: 当 harness 节点绑定了独立 CLI Agent（agent_ref）或 Run 绑定了 Worker 时，派发至目标 Worker 执行。
+	// Spec 003 B11/B12 / R15 / R18: 当 harness 节点绑定了独立 CLI Agent（agent_ref）时，按重试策略派发至目标 Worker 执行。
 	if ec.WorkerID != nil && *ec.WorkerID > 0 && ec.DispatchTask != nil && (hw.MaterializedAgent != nil || hw.AgentRef != "") {
 		renderedIn := make([]string, 0, len(hw.InputFiles))
 		for _, rawIn := range hw.InputFiles {
@@ -54,63 +54,110 @@ func (e *harnessExecutor) Execute(ctx context.Context, ec *StepExecContext) Step
 			}
 			renderedIn = append(renderedIn, rp)
 		}
+		declaredOutFiles, fErr := collectDeclaredOutputFiles(ec.Step, ec.Params, ec.StepOutputs)
+		if fErr != nil {
+			return StepExecResult{Status: consts.StepStatusFailed, ErrorMessage: fErr.Error()}
+		}
+		artifactDir := runArtifactRoot(ec.RunID, ec.WorkspaceDir, ec.WorkspaceMode, true)
 		timeoutSec := 0
 		if ec.Step.TimeoutSec != nil {
 			timeoutSec = *ec.Step.TimeoutSec
 		}
-		comp, dErr := ec.DispatchTask(ctx, *ec.WorkerID, ec.RunID, ec.StepRunID, ec.Step.Key, "harness", WorkerTaskPayload{
-			WorkspacePath: ec.WorkspaceDir,
-			WorkspaceMode: ec.WorkspaceMode,
-			Prompt:        renderedPrompt,
-			InputFiles:    renderedIn,
-			WritePaths:    hw.WritePaths,
-			TimeoutSec:    timeoutSec,
-			AgentProfile:  hw.MaterializedAgent,
-		})
-		if dErr != nil {
+		maxRetries := 0
+		retryInterval := time.Duration(0)
+		if ec.Step.Retry != nil {
+			maxRetries = ec.Step.Retry.Limit
+			retryInterval = time.Duration(ec.Step.Retry.IntervalSec) * time.Second
+		}
+		baseAttempt := maxInt32(ec.Attempt, 1)
+		var lastRes StepExecResult
+		for retryIdx := 0; retryIdx <= maxRetries; retryIdx++ {
 			if ctx.Err() != nil {
 				return StepExecResult{Status: consts.StepStatusCancelled}
 			}
-			return StepExecResult{Status: consts.StepStatusFailed, ErrorMessage: dErr.Error()}
-		}
-		if comp.Status == "cancelled" {
-			return StepExecResult{Status: consts.StepStatusCancelled, Stdout: comp.Stdout, Stderr: comp.Stderr}
-		}
-		if comp.Status != "succeeded" {
-			msg := comp.ErrorMessage
-			if msg == "" {
-				msg = "worker harness task failed"
+			attemptNum := baseAttempt + int32(retryIdx)
+			if retryIdx > 0 && retryInterval > 0 {
+				timer := time.NewTimer(retryInterval)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return StepExecResult{Status: consts.StepStatusCancelled}
+				case <-timer.C:
+				}
 			}
+			started := time.Now().UTC()
+			comp, dErr := ec.DispatchTask(ctx, *ec.WorkerID, ec.RunID, ec.StepRunID, ec.Step.Key, "harness", WorkerTaskPayload{
+				WorkspacePath: ec.WorkspaceDir,
+				WorkspaceMode: ec.WorkspaceMode,
+				Prompt:        renderedPrompt,
+				InputFiles:    renderedIn,
+				WritePaths:    hw.WritePaths,
+				OutputFiles:   declaredOutFiles,
+				TimeoutSec:    timeoutSec,
+				AgentProfile:  hw.MaterializedAgent,
+			})
+			if dErr != nil {
+				if ctx.Err() != nil {
+					return StepExecResult{Status: consts.StepStatusCancelled}
+				}
+				lastRes = StepExecResult{Status: consts.StepStatusFailed, ErrorMessage: dErr.Error()}
+				ec.Attempt = attemptNum
+				if retryIdx < maxRetries {
+					recordFailedAttempt(ec, attemptNum, started, "", dErr.Error(), dErr.Error())
+					continue
+				}
+				return lastRes
+			}
+			if comp.Status == "cancelled" {
+				return StepExecResult{Status: consts.StepStatusCancelled, Stdout: comp.Stdout, Stderr: comp.Stderr}
+			}
+			if comp.Status != "succeeded" || (comp.ExitCode != nil && *comp.ExitCode != 0) {
+				msg := comp.ErrorMessage
+				if msg == "" {
+					msg = "worker harness task failed"
+				}
+				lastRes = StepExecResult{
+					Status:       consts.StepStatusFailed,
+					Stdout:       comp.Stdout,
+					Stderr:       comp.Stderr,
+					ExitCode:     comp.ExitCode,
+					ErrorMessage: msg,
+				}
+				ec.Attempt = attemptNum
+				if retryIdx < maxRetries {
+					recordFailedAttempt(ec, attemptNum, started, comp.Stdout, comp.Stderr, msg)
+					continue
+				}
+				return lastRes
+			}
+			exitZero := int32(0)
+			outputs, artifacts, outErr := extractStepOutputs(ec.Step, artifactDir, ec.Params, ec.StepOutputs, comp.OutputText, map[string]any{
+				"changed_files": comp.ChangedFiles,
+				"exit_code":     int(exitZero),
+			})
+			if outErr != nil {
+				lastRes = StepExecResult{Status: consts.StepStatusFailed, Stdout: comp.Stdout, Stderr: comp.Stderr, ExitCode: &exitZero, ErrorMessage: outErr.Error()}
+				ec.Attempt = attemptNum
+				if retryIdx < maxRetries {
+					recordFailedAttempt(ec, attemptNum, started, comp.Stdout, comp.Stderr, outErr.Error())
+					continue
+				}
+				return lastRes
+			}
+			if len(artifacts) == 0 && len(comp.ChangedFiles) > 0 {
+				artifacts = comp.ChangedFiles
+			}
+			ec.Attempt = attemptNum
 			return StepExecResult{
-				Status:       consts.StepStatusFailed,
-				Stdout:       comp.Stdout,
-				Stderr:       comp.Stderr,
-				ExitCode:     comp.ExitCode,
-				ErrorMessage: msg,
+				Status:    consts.StepStatusSucceeded,
+				Stdout:    comp.Stdout,
+				Stderr:    comp.Stderr,
+				ExitCode:  &exitZero,
+				Artifacts: artifacts,
+				Outputs:   outputs,
 			}
 		}
-		exitZero := int32(0)
-		if comp.ExitCode != nil {
-			exitZero = *comp.ExitCode
-		}
-		outputs, artifacts, outErr := extractStepOutputs(ec.Step, ec.WorkspaceDir, ec.Params, ec.StepOutputs, comp.OutputText, map[string]any{
-			"changed_files": comp.ChangedFiles,
-			"exit_code":     int(exitZero),
-		})
-		if outErr != nil {
-			return StepExecResult{Status: consts.StepStatusFailed, Stdout: comp.Stdout, Stderr: comp.Stderr, ExitCode: &exitZero, ErrorMessage: outErr.Error()}
-		}
-		if len(artifacts) == 0 && len(comp.ChangedFiles) > 0 {
-			artifacts = comp.ChangedFiles
-		}
-		return StepExecResult{
-			Status:    consts.StepStatusSucceeded,
-			Stdout:    comp.Stdout,
-			Stderr:    comp.Stderr,
-			ExitCode:  &exitZero,
-			Artifacts: artifacts,
-			Outputs:   outputs,
-		}
+		return lastRes
 	}
 
 	renderedInputs := make([]string, 0, len(hw.InputFiles))
@@ -154,12 +201,14 @@ func (e *harnessExecutor) Execute(ctx context.Context, ec *StepExecContext) Step
 		retryInterval = time.Duration(ec.Step.Retry.IntervalSec) * time.Second
 	}
 
+	// R11: 固定初始 attempt 编号，防止多次重试编号跳号。
+	baseAttempt := maxInt32(ec.Attempt, 1)
 	var lastRes StepExecResult
 	for retryIdx := 0; retryIdx <= maxRetries; retryIdx++ {
 		if ctx.Err() != nil {
 			return StepExecResult{Status: consts.StepStatusCancelled}
 		}
-		attemptNum := ec.Attempt + int32(retryIdx)
+		attemptNum := baseAttempt + int32(retryIdx)
 		if retryIdx > 0 {
 			if retryInterval > 0 {
 				timer := time.NewTimer(retryInterval)

@@ -71,6 +71,7 @@ type TaskPayload struct {
 	InputFiles    []string          `json:"input_files,omitempty"`
 	WritePaths    []string          `json:"write_paths,omitempty"`
 	OutputFile    string            `json:"output_file,omitempty"`
+	OutputFiles   []string          `json:"output_files,omitempty"`
 	OutputFormat  string            `json:"output_format,omitempty"`
 	SessionID     string            `json:"session_id,omitempty"`
 	History       []ChatTurn        `json:"history,omitempty"`
@@ -281,48 +282,139 @@ func (r *Runner) prepareWorkspace(runID int64, basePath, mode string) (string, e
 }
 
 func (r *Runner) runCommandTask(ctx context.Context, workDir string, task *TaskPayload) TaskCompletion {
-	cmd := exec.CommandContext(ctx, "sh", "-c", task.Cmd)
+	cmd := exec.Command("sh", "-c", task.Cmd)
 	cmd.Dir = workDir
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	env := os.Environ()
+	env := sanitizeChildEnv(os.Environ())
 	for k, v := range task.Env {
 		env = append(env, k+"="+v)
 	}
 	cmd.Env = env
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
 
-	err := cmd.Run()
-	if ctx.Err() != nil {
-		if cmd.Process != nil {
-			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	stdoutStr, stderrStr, code, timedOut, cancelled, err := runCmdWithProcessGroup(ctx, cmd)
+	if cancelled {
+		return TaskCompletion{Status: "cancelled", Stdout: stdoutStr, Stderr: stderrStr}
+	}
+	if timedOut {
+		return TaskCompletion{
+			Status:       "failed",
+			Stdout:       stdoutStr,
+			Stderr:       stderrStr,
+			ErrorMessage: "command execution timed out",
 		}
-		return TaskCompletion{Status: "cancelled", Stdout: stdout.String(), Stderr: stderr.String()}
+	}
+	if err != nil {
+		return TaskCompletion{
+			Status:       "failed",
+			ExitCode:     &code,
+			Stdout:       stdoutStr,
+			Stderr:       stderrStr,
+			ErrorMessage: fmt.Sprintf("command exited with code %d: %v", code, err),
+		}
+	}
+	artifacts := collectOutputFileArtifacts(workDir, task.OutputFiles, task.OutputFile)
+	return TaskCompletion{
+		Status:     "succeeded",
+		ExitCode:   &code,
+		Stdout:     stdoutStr,
+		Stderr:     stderrStr,
+		OutputText: stdoutStr,
+		Artifacts:  artifacts,
+	}
+}
+
+// runCmdWithProcessGroup 启动子进程并置入独立进程组，在 ctx 取消/超时瞬间立即终止整个进程组（防止持有管道的子孙进程拖延返回，R19）。
+func runCmdWithProcessGroup(ctx context.Context, cmd *exec.Cmd) (stdout, stderr string, exitCode int32, timedOut, cancelled bool, err error) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+
+	if startErr := cmd.Start(); startErr != nil {
+		return "", startErr.Error(), 1, false, false, startErr
+	}
+
+	waitCh := make(chan error, 1)
+	go func() {
+		waitCh <- cmd.Wait()
+	}()
+
+	select {
+	case err = <-waitCh:
+	case <-ctx.Done():
+		if cmd.Process != nil {
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
+			select {
+			case err = <-waitCh:
+			case <-time.After(150 * time.Millisecond):
+				_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+				err = <-waitCh
+			}
+		} else {
+			err = <-waitCh
+		}
+		if ctx.Err() == context.DeadlineExceeded {
+			timedOut = true
+		} else {
+			cancelled = true
+		}
 	}
 
 	code := int32(0)
 	if err != nil {
 		code = 1
 		var exitErr *exec.ExitError
-		if ok := errorAs(err, &exitErr); ok {
+		if errorAs(err, &exitErr) {
 			code = int32(exitErr.ExitCode())
 		}
-		return TaskCompletion{
-			Status:       "failed",
-			ExitCode:     &code,
-			Stdout:       stdout.String(),
-			Stderr:       stderr.String(),
-			ErrorMessage: fmt.Sprintf("command exited with code %d: %v", code, err),
+	}
+	return outBuf.String(), errBuf.String(), code, timedOut, cancelled, err
+}
+
+func collectOutputFileArtifacts(workDir string, outputFiles []string, outputFile string) []ArtifactUpload {
+	seen := make(map[string]bool)
+	var list []string
+	if strings.TrimSpace(outputFile) != "" {
+		list = append(list, strings.TrimSpace(outputFile))
+	}
+	for _, f := range outputFiles {
+		if trimmed := strings.TrimSpace(f); trimmed != "" {
+			list = append(list, trimmed)
 		}
 	}
-	return TaskCompletion{
-		Status:     "succeeded",
-		ExitCode:   &code,
-		Stdout:     stdout.String(),
-		Stderr:     stderr.String(),
-		OutputText: stdout.String(),
+	artifacts := make([]ArtifactUpload, 0, len(list))
+	for _, rel := range list {
+		clean := filepath.ToSlash(filepath.Clean(rel))
+		if seen[clean] || clean == "." || strings.HasPrefix(clean, "../") || filepath.IsAbs(rel) {
+			continue
+		}
+		seen[clean] = true
+		full := filepath.Join(workDir, filepath.FromSlash(clean))
+		if data, err := os.ReadFile(full); err == nil {
+			artifacts = append(artifacts, ArtifactUpload{Path: clean, Content: string(data)})
+		}
 	}
+	return artifacts
+}
+
+// sanitizeChildEnv 剥离平台敏感服务端环境变量（R40），保留宿主机 CLI 登录态与常规开发工具环境。
+func sanitizeChildEnv(env []string) []string {
+	out := make([]string, 0, len(env))
+	for _, kv := range env {
+		idx := strings.IndexByte(kv, '=')
+		if idx <= 0 {
+			continue
+		}
+		k := strings.ToUpper(kv[:idx])
+		if strings.HasPrefix(k, "FORGEFLOW_JWT") ||
+			strings.HasPrefix(k, "FORGEFLOW_DB") ||
+			strings.HasPrefix(k, "FORGEFLOW_DATABASE") ||
+			strings.HasPrefix(k, "FORGEFLOW_ASSISTANT_MASTER") ||
+			k == "TEST_DATABASE_URL" {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
 }
 
 type overlayFileRecord struct {
@@ -505,8 +597,11 @@ func (r *Runner) runCLIAgentTask(ctx context.Context, workDir string, task *Task
 		return TaskCompletion{Status: "failed", ErrorMessage: fmt.Sprintf("inject agent overlay: %v", err)}
 	}
 
-	// 3. 拼装输入文件上下文与完整提示词。
-	prompt := buildCLITaskPrompt(workDir, task)
+	// 3. 拼装输入文件上下文与完整提示词（R20: 任一声明的 input_file 缺失时显式失败，绝不静默略过）。
+	prompt, pErr := buildCLITaskPrompt(workDir, task)
+	if pErr != nil {
+		return TaskCompletion{Status: "failed", ErrorMessage: pErr.Error()}
+	}
 	sysPrompt := strings.TrimSpace(prof.SystemPrompt)
 	if strings.TrimSpace(task.SystemPrompt) != "" && strings.TrimSpace(task.SystemPrompt) != sysPrompt {
 		if sysPrompt != "" {
@@ -561,7 +656,18 @@ func (r *Runner) runCLIAgentTask(ctx context.Context, workDir string, task *Task
 	afterSnap := snapshotDirHashes(workDir)
 	changed := diffSnapshots(beforeSnap, afterSnap)
 
-	if prof.PermissionMode == "write_paths" && len(task.WritePaths) > 0 {
+	// R20: readonly 禁止任何文件修改/删除；只要声明了 write_paths 就严格校验（不受 permission_mode 放宽）。
+	if prof.PermissionMode == "readonly" && len(changed) > 0 {
+		return TaskCompletion{
+			Status:       "failed",
+			ExitCode:     &exitCode,
+			Stdout:       stdout,
+			Stderr:       stderr,
+			ChangedFiles: changed,
+			ErrorMessage: fmt.Sprintf("readonly agent modified workspace files: %v", changed),
+		}
+	}
+	if len(task.WritePaths) > 0 {
 		for _, f := range changed {
 			if !matchesWritePaths(f, task.WritePaths) {
 				return TaskCompletion{
@@ -576,16 +682,12 @@ func (r *Runner) runCLIAgentTask(ctx context.Context, workDir string, task *Task
 		}
 	}
 
-	var artifacts []ArtifactUpload
-	if strings.TrimSpace(task.OutputFile) != "" {
+	artifacts := collectOutputFileArtifacts(workDir, task.OutputFiles, task.OutputFile)
+	if strings.TrimSpace(task.OutputFile) != "" && len(artifacts) == 0 && strings.TrimSpace(stdout) != "" {
 		outTarget := filepath.Join(workDir, filepath.FromSlash(task.OutputFile))
-		if data, rErr := os.ReadFile(outTarget); rErr == nil {
-			artifacts = append(artifacts, ArtifactUpload{Path: task.OutputFile, Content: string(data)})
-		} else if strings.TrimSpace(stdout) != "" {
-			_ = os.MkdirAll(filepath.Dir(outTarget), 0o750)
-			_ = os.WriteFile(outTarget, []byte(stdout), 0o600)
-			artifacts = append(artifacts, ArtifactUpload{Path: task.OutputFile, Content: stdout})
-		}
+		_ = os.MkdirAll(filepath.Dir(outTarget), 0o750)
+		_ = os.WriteFile(outTarget, []byte(stdout), 0o600)
+		artifacts = append(artifacts, ArtifactUpload{Path: task.OutputFile, Content: stdout})
 	}
 
 	return TaskCompletion{
@@ -668,30 +770,14 @@ func invokeCLI(
 	}
 
 	cmd.Dir = workDir
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	// 直接继承宿主机环境变量（复用本机 CLI 登录态，平台不托管 CLI 密钥）
-	cmd.Env = os.Environ()
+	// 复用宿主机 CLI 登录态同时剥离平台服务端敏感配置（R40）。
+	cmd.Env = sanitizeChildEnv(os.Environ())
 
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-
-	err := cmd.Run()
-	if ctx.Err() != nil && cmd.Process != nil {
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-	}
-	code := int32(0)
-	if err != nil {
-		code = 1
-		var exitErr *exec.ExitError
-		if errorAs(err, &exitErr) {
-			code = int32(exitErr.ExitCode())
-		}
-	}
-	return stdout.String(), stderr.String(), code, resumeSessionID, err
+	stdoutStr, stderrStr, code, _, _, err := runCmdWithProcessGroup(ctx, cmd)
+	return stdoutStr, stderrStr, code, resumeSessionID, err
 }
 
-func buildCLITaskPrompt(workDir string, task *TaskPayload) string {
+func buildCLITaskPrompt(workDir string, task *TaskPayload) (string, error) {
 	var b strings.Builder
 	if strings.TrimSpace(task.Prompt) != "" {
 		b.WriteString(strings.TrimSpace(task.Prompt))
@@ -699,12 +785,18 @@ func buildCLITaskPrompt(workDir string, task *TaskPayload) string {
 		b.WriteString("请按照工作区中的 AGENTS.md 与 Skills 规范完成本次任务。")
 	}
 	for _, rel := range task.InputFiles {
-		full := filepath.Join(workDir, filepath.FromSlash(rel))
-		if data, err := os.ReadFile(full); err == nil {
-			fmt.Fprintf(&b, "\n\n--- Input File: %s ---\n%s\n", rel, string(data))
+		clean := filepath.ToSlash(filepath.Clean(strings.TrimSpace(rel)))
+		if clean == "" || clean == "." || strings.HasPrefix(clean, "../") || filepath.IsAbs(rel) {
+			return "", fmt.Errorf("invalid input_file path %q", rel)
 		}
+		full := filepath.Join(workDir, filepath.FromSlash(clean))
+		data, err := os.ReadFile(full)
+		if err != nil {
+			return "", fmt.Errorf("required input_file %q missing or unreadable: %w", clean, err)
+		}
+		fmt.Fprintf(&b, "\n\n--- Input File: %s ---\n%s\n", clean, string(data))
 	}
-	return b.String()
+	return b.String(), nil
 }
 
 func buildHistoryConcatPrompt(history []ChatTurn, latest string) string {
@@ -762,22 +854,34 @@ func (r *Runner) getTaskStatus(ctx context.Context, taskID int64) (string, error
 func (r *Runner) reportCompletion(ctx context.Context, taskID int64, comp TaskCompletion) error {
 	url := fmt.Sprintf("%s/api/v1/workers/%d/tasks/%d/complete", strings.TrimRight(r.ServerURL, "/"), r.WorkerID, taskID)
 	body, _ := json.Marshal(comp)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+r.WorkerToken)
-	resp, err := r.HTTPClient.Do(req)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
+	var lastErr error
+	// R16: 网络抖动或瞬时 5xx 时自动重试上报，防止任务已完成但调度器一直等待。
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			time.Sleep(time.Duration(attempt*300) * time.Millisecond)
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+		if err != nil {
+			return err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+r.WorkerToken)
+		resp, err := r.HTTPClient.Do(req)
+		if err != nil {
+			lastErr = err
+			continue
+		}
 		raw, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("complete HTTP %d: %s", resp.StatusCode, string(raw))
+		_ = resp.Body.Close()
+		if resp.StatusCode == http.StatusOK {
+			return nil
+		}
+		lastErr = fmt.Errorf("complete HTTP %d: %s", resp.StatusCode, string(raw))
+		if resp.StatusCode < 500 {
+			return lastErr
+		}
 	}
-	return nil
+	return lastErr
 }
 
 func copyDirClean(src, dst string) error {
@@ -843,9 +947,17 @@ func snapshotDirHashes(root string) map[string]string {
 }
 
 func diffSnapshots(before, after map[string]string) []string {
+	seen := make(map[string]bool)
 	changed := make([]string, 0)
 	for rel, hash := range after {
 		if before[rel] != hash {
+			changed = append(changed, rel)
+			seen[rel] = true
+		}
+	}
+	// R20: 同时检测被删除的文件，防止越界删除或只读模式删除文件漏报。
+	for rel := range before {
+		if _, exists := after[rel]; !exists && !seen[rel] {
 			changed = append(changed, rel)
 		}
 	}

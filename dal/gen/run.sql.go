@@ -263,6 +263,38 @@ func (q *Queries) CreateStepRun(ctx context.Context, arg CreateStepRunParams) (W
 	return i, err
 }
 
+const getLatestAssistantChatMessage = `-- name: GetLatestAssistantChatMessage :one
+SELECT id, run_id, step_key, revision, turn, role, content, ready_to_complete, draft_spec, created_at
+FROM workflow_chat_messages
+WHERE run_id = $1 AND step_key = $2 AND revision = $3 AND role = 'assistant'
+ORDER BY id DESC
+LIMIT 1
+`
+
+type GetLatestAssistantChatMessageParams struct {
+	RunID    int64
+	StepKey  string
+	Revision int32
+}
+
+func (q *Queries) GetLatestAssistantChatMessage(ctx context.Context, arg GetLatestAssistantChatMessageParams) (WorkflowChatMessage, error) {
+	row := q.db.QueryRow(ctx, getLatestAssistantChatMessage, arg.RunID, arg.StepKey, arg.Revision)
+	var i WorkflowChatMessage
+	err := row.Scan(
+		&i.ID,
+		&i.RunID,
+		&i.StepKey,
+		&i.Revision,
+		&i.Turn,
+		&i.Role,
+		&i.Content,
+		&i.ReadyToComplete,
+		&i.DraftSpec,
+		&i.CreatedAt,
+	)
+	return i, err
+}
+
 const getLatestDraftSpec = `-- name: GetLatestDraftSpec :one
 SELECT draft_spec
 FROM workflow_chat_messages
@@ -680,6 +712,7 @@ SET
     started_at = COALESCE(started_at, $5),
     finished_at = COALESCE($6, finished_at)
 WHERE id = $1
+  AND status NOT IN (4, 5, 6)
 RETURNING id, workflow_id, workflow_version, status, trigger_type, triggered_by, params, started_at, finished_at, created_at, definition_snapshot, workspace_dir, outputs, error_message, worker_id, workspace_mode
 `
 
@@ -786,6 +819,73 @@ type UpdateStepRunStateParams struct {
 
 func (q *Queries) UpdateStepRunState(ctx context.Context, arg UpdateStepRunStateParams) (WorkflowStepRun, error) {
 	row := q.db.QueryRow(ctx, updateStepRunState,
+		arg.RunID,
+		arg.StepKey,
+		arg.Status,
+		arg.Revision,
+		arg.Attempt,
+		arg.ExitCode,
+		arg.Output,
+		arg.ErrorMessage,
+		arg.StartedAt,
+		arg.FinishedAt,
+	)
+	var i WorkflowStepRun
+	err := row.Scan(
+		&i.ID,
+		&i.RunID,
+		&i.StepKey,
+		&i.Status,
+		&i.Output,
+		&i.ErrorMessage,
+		&i.StartedAt,
+		&i.FinishedAt,
+		&i.CreatedAt,
+		&i.StepType,
+		&i.Revision,
+		&i.Attempt,
+		&i.ExitCode,
+		&i.CliSessionID,
+	)
+	return i, err
+}
+
+const updateStepRunStateIfActive = `-- name: UpdateStepRunStateIfActive :one
+UPDATE workflow_step_runs
+SET
+    status = $3,
+    attempt = $5,
+    exit_code = $6,
+    output = $7,
+    error_message = $8,
+    started_at = $9,
+    finished_at = $10
+WHERE workflow_step_runs.run_id = $1
+  AND workflow_step_runs.step_key = $2
+  AND workflow_step_runs.revision = $4
+  AND EXISTS (
+      SELECT 1 FROM workflow_runs r
+      WHERE r.id = workflow_step_runs.run_id
+        AND r.status NOT IN (4, 5, 6)
+  )
+RETURNING workflow_step_runs.id, workflow_step_runs.run_id, workflow_step_runs.step_key, workflow_step_runs.status, workflow_step_runs.output, workflow_step_runs.error_message, workflow_step_runs.started_at, workflow_step_runs.finished_at, workflow_step_runs.created_at, workflow_step_runs.step_type, workflow_step_runs.revision, workflow_step_runs.attempt, workflow_step_runs.exit_code, workflow_step_runs.cli_session_id
+`
+
+type UpdateStepRunStateIfActiveParams struct {
+	RunID        int64
+	StepKey      string
+	Status       int16
+	Revision     int32
+	Attempt      int32
+	ExitCode     *int32
+	Output       []byte
+	ErrorMessage *string
+	StartedAt    *time.Time
+	FinishedAt   *time.Time
+}
+
+func (q *Queries) UpdateStepRunStateIfActive(ctx context.Context, arg UpdateStepRunStateIfActiveParams) (WorkflowStepRun, error) {
+	row := q.db.QueryRow(ctx, updateStepRunStateIfActive,
 		arg.RunID,
 		arg.StepKey,
 		arg.Status,
