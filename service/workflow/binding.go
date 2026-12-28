@@ -43,6 +43,9 @@ func LookupBoundWorkerMeta(ctx context.Context, workerID *int64) (*ir.BoundWorke
 		}
 		return nil, fmt.Errorf("lookup worker %d: %w", *workerID, err)
 	}
+	if w.Revoked {
+		return nil, errcode.InvalidParam(fmt.Sprintf("worker %q (id=%d) is revoked", w.Name, w.ID))
+	}
 	var labels []string
 	_ = json.Unmarshal(w.Labels, &labels)
 	var rts []discovery.RuntimeInfo

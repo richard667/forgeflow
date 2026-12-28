@@ -51,3 +51,14 @@ CREATE TABLE IF NOT EXISTS assistant_messages (
 
 CREATE INDEX IF NOT EXISTS idx_assistant_messages_session_id
     ON assistant_messages (session_id, id ASC);
+
+-- R02 兼容升级：将 0004 保留的旧版 LLM Agent 档案无损迁移至 assistants 表
+INSERT INTO assistants (
+    key, name, description, provider, model, base_url, api_key_env,
+    temperature, max_tokens, system_prompt, created_by, created_at, updated_at
+)
+SELECT
+    key, name, description, provider, model, base_url, api_key_env,
+    temperature, max_tokens, system_prompt, created_by, created_at, updated_at
+FROM legacy_llm_agents
+ON CONFLICT (key) DO NOTHING;

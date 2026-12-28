@@ -81,6 +81,25 @@ type AssistantSkill struct {
 	Position    int32
 }
 
+type LegacyLlmAgent struct {
+	ID                  int64
+	Key                 string
+	Name                string
+	Description         string
+	RoleType            string
+	Provider            string
+	Model               string
+	BaseUrl             string
+	ApiKeyEnv           string
+	Temperature         *float64
+	MaxTokens           *int32
+	SystemPrompt        string
+	DefaultOutputFormat string
+	CreatedBy           string
+	CreatedAt           time.Time
+	UpdatedAt           time.Time
+}
+
 type Skill struct {
 	ID          int64
 	Key         string

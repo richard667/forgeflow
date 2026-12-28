@@ -325,21 +325,102 @@ func (r *Runner) runCommandTask(ctx context.Context, workDir string, task *TaskP
 	}
 }
 
-// OverlayState 记录按次运行注入到工作区的临时文件，供任务结束后无痕清理（Spec 003 B12）。
+type overlayFileRecord struct {
+	Path        string
+	Existed     bool
+	OrigContent []byte
+	OrigMode    os.FileMode
+}
+
+// OverlayState 记录本次任务按次注入到工作区的精确目录与文件变更，供任务结束后无损清理还原（R03 / Spec 003 B12）。
 type OverlayState struct {
-	WorkDir        string
-	CreatedPaths   []string
-	HadAgentsMD    bool
-	OrigAgentsMD   []byte
-	AgentsMDTarget string
+	WorkDir     string
+	CreatedDirs []string
+	Files       []overlayFileRecord
+	recorded    map[string]bool
+	cleaned     bool
+}
+
+func (o *OverlayState) mkdirAllTracked(dir string) error {
+	cleanDir := filepath.Clean(dir)
+	cleanRoot := filepath.Clean(o.WorkDir)
+	var missing []string
+	cur := cleanDir
+	for {
+		if _, err := os.Stat(cur); err == nil {
+			break
+		} else if !os.IsNotExist(err) {
+			return err
+		}
+		missing = append(missing, cur)
+		parent := filepath.Dir(cur)
+		if parent == cur || cur == cleanRoot {
+			break
+		}
+		cur = parent
+	}
+	for i := len(missing) - 1; i >= 0; i-- {
+		if err := os.Mkdir(missing[i], 0o750); err != nil {
+			if os.IsExist(err) {
+				continue
+			}
+			return err
+		}
+		o.CreatedDirs = append(o.CreatedDirs, missing[i])
+	}
+	return nil
+}
+
+func (o *OverlayState) writeFileTracked(path string, content []byte, perm os.FileMode) error {
+	cleanPath := filepath.Clean(path)
+	if o.recorded == nil {
+		o.recorded = make(map[string]bool)
+	}
+	if !o.recorded[cleanPath] {
+		info, err := os.Stat(cleanPath)
+		switch {
+		case err == nil:
+			if info.IsDir() {
+				return fmt.Errorf("cannot overwrite existing directory %q with injected file", cleanPath)
+			}
+			orig, rErr := os.ReadFile(cleanPath)
+			if rErr != nil {
+				return fmt.Errorf("backup existing file %q before injection: %w", cleanPath, rErr)
+			}
+			o.Files = append(o.Files, overlayFileRecord{
+				Path:        cleanPath,
+				Existed:     true,
+				OrigContent: orig,
+				OrigMode:    info.Mode().Perm(),
+			})
+		case os.IsNotExist(err):
+			o.Files = append(o.Files, overlayFileRecord{
+				Path:    cleanPath,
+				Existed: false,
+			})
+		default:
+			return err
+		}
+		o.recorded[cleanPath] = true
+	}
+	return os.WriteFile(cleanPath, content, perm)
 }
 
 // InjectAgentOverlay 将 Agent 绑定的 Skills（.claude/skills 与 .agents/skills）和 AGENTS.md 临时物化到工作区。
-func InjectAgentOverlay(workDir string, prof *AgentProfile) (*OverlayState, error) {
-	st := &OverlayState{WorkDir: workDir}
+// 仅记录本次新建的目录与写入的文件；已存在文件会完整备份内容与权限，清理时无损还原，绝不误删仓库原有文件（R03）。
+func InjectAgentOverlay(workDir string, prof *AgentProfile) (st *OverlayState, retErr error) {
+	st = &OverlayState{
+		WorkDir:  filepath.Clean(workDir),
+		recorded: make(map[string]bool),
+	}
 	if prof == nil {
 		return st, nil
 	}
+	defer func() {
+		if retErr != nil {
+			st.Cleanup()
+		}
+	}()
 
 	for _, sk := range prof.Skills {
 		for _, rootRel := range []string{
@@ -347,21 +428,20 @@ func InjectAgentOverlay(workDir string, prof *AgentProfile) (*OverlayState, erro
 			filepath.Join(".agents", "skills", sk.Key),
 		} {
 			skillDir := filepath.Join(workDir, rootRel)
-			if err := os.MkdirAll(skillDir, 0o750); err != nil {
+			if err := st.mkdirAllTracked(skillDir); err != nil {
 				return st, err
 			}
-			st.CreatedPaths = append(st.CreatedPaths, skillDir)
 
 			skillMD := filepath.Join(skillDir, "SKILL.md")
-			if err := os.WriteFile(skillMD, []byte(sk.Content), 0o600); err != nil {
+			if err := st.writeFileTracked(skillMD, []byte(sk.Content), 0o600); err != nil {
 				return st, err
 			}
 			for _, f := range sk.Files {
 				fPath := filepath.Join(skillDir, filepath.FromSlash(f.Path))
-				if err := os.MkdirAll(filepath.Dir(fPath), 0o750); err != nil {
+				if err := st.mkdirAllTracked(filepath.Dir(fPath)); err != nil {
 					return st, err
 				}
-				if err := os.WriteFile(fPath, []byte(f.Content), 0o600); err != nil {
+				if err := st.writeFileTracked(fPath, []byte(f.Content), 0o600); err != nil {
 					return st, err
 				}
 			}
@@ -370,44 +450,43 @@ func InjectAgentOverlay(workDir string, prof *AgentProfile) (*OverlayState, erro
 
 	if strings.TrimSpace(prof.AgentsMD) != "" {
 		target := filepath.Join(workDir, "AGENTS.md")
-		st.AgentsMDTarget = target
 		if orig, err := os.ReadFile(target); err == nil {
-			st.HadAgentsMD = true
-			st.OrigAgentsMD = orig
 			merged := string(orig) + "\n\n<!-- forgeflow-injected-agents-md -->\n" + prof.AgentsMD + "\n"
-			if wErr := os.WriteFile(target, []byte(merged), 0o600); wErr != nil {
+			if wErr := st.writeFileTracked(target, []byte(merged), 0o600); wErr != nil {
+				return st, wErr
+			}
+		} else if os.IsNotExist(err) {
+			if wErr := st.writeFileTracked(target, []byte(prof.AgentsMD), 0o600); wErr != nil {
 				return st, wErr
 			}
 		} else {
-			if wErr := os.WriteFile(target, []byte(prof.AgentsMD), 0o600); wErr != nil {
-				return st, wErr
-			}
+			return st, err
 		}
 	}
 	return st, nil
 }
 
-// Cleanup 清理所有平台临时注入的 Skill 目录并还原原始 AGENTS.md，确保零污染。
+// Cleanup 幂等清理所有本次注入新建的文件/空目录并还原被覆盖的原始文件，绝不删除仓库已有文件（R03）。
 func (o *OverlayState) Cleanup() {
-	if o == nil {
+	if o == nil || o.cleaned {
 		return
 	}
-	for _, p := range o.CreatedPaths {
-		_ = os.RemoveAll(p)
-	}
-	// 如果空目录残留，温和尝试清理（非空时 os.Remove 会安全忽略）
-	_ = os.Remove(filepath.Join(o.WorkDir, ".claude", "skills"))
-	_ = os.Remove(filepath.Join(o.WorkDir, ".claude"))
-	_ = os.Remove(filepath.Join(o.WorkDir, ".agents", "skills"))
-	_ = os.Remove(filepath.Join(o.WorkDir, ".agents"))
-
-	if o.AgentsMDTarget != "" {
-		if o.HadAgentsMD {
-			_ = os.WriteFile(o.AgentsMDTarget, o.OrigAgentsMD, 0o600)
+	for i := len(o.Files) - 1; i >= 0; i-- {
+		rec := o.Files[i]
+		if rec.Existed {
+			mode := rec.OrigMode
+			if mode == 0 {
+				mode = 0o600
+			}
+			_ = os.WriteFile(rec.Path, rec.OrigContent, mode)
 		} else {
-			_ = os.Remove(o.AgentsMDTarget)
+			_ = os.Remove(rec.Path)
 		}
 	}
+	for i := len(o.CreatedDirs) - 1; i >= 0; i-- {
+		_ = os.Remove(o.CreatedDirs[i])
+	}
+	o.cleaned = true
 }
 
 func (r *Runner) runCLIAgentTask(ctx context.Context, workDir string, task *TaskPayload) TaskCompletion {

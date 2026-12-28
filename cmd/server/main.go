@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"net/http"
+	"os"
 	"os/signal"
 	"sync"
 	"syscall"
@@ -51,10 +52,12 @@ func main() {
 	llm.Init()
 	service.Init()
 
-	// 服务启动恢复：标记重启瞬间滞留的孤儿 running/pending 实例与步骤为 failed，保留等待态可恢复（Spec 002 B5）。
-	recoverCtx, recoverCancel := context.WithTimeout(ctx, 5*time.Second)
+	// 服务启动恢复：在同一事务内清理重启瞬间滞留的孤儿任务、步骤与实例，恢复失败时中止启动防止领取旧任务（R04 / Spec 002 B5）。
+	recoverCtx, recoverCancel := context.WithTimeout(ctx, 10*time.Second)
 	if err := service.Get().Run.RecoverOnStartup(recoverCtx); err != nil {
-		logger.Warn(recoverCtx, "recover orphan runs on startup failed", zap.Error(err))
+		recoverCancel()
+		logger.Error(ctx, "recover orphan runs on startup failed", zap.Error(err))
+		os.Exit(1)
 	}
 	recoverCancel()
 

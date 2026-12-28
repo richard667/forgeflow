@@ -15,6 +15,7 @@ import (
 
 	sq "github.com/Masterminds/squirrel"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/richard667/forgeflow/consts"
 	"github.com/richard667/forgeflow/consts/errcode"
 	"github.com/richard667/forgeflow/dal"
@@ -258,19 +259,24 @@ func (s *runService) RegisterExecutor(stepType string, exec StepExecutor) {
 	s.executors[stepType] = exec
 }
 
-// RecoverOnStartup 在服务启动时扫描并清理重启瞬间滞留的 running/pending 孤儿步骤与实例（Spec 002 B5）。
+// RecoverOnStartup 在服务启动时在同一事务内扫描并清理重启瞬间滞留的孤儿任务、步骤与实例（R04 / Spec 002 B5）。
 func (s *runService) RecoverOnStartup(ctx context.Context) error {
 	if dal.Get() == nil {
 		return nil
 	}
 	msg := "interrupted by server restart"
-	if err := dal.Get().MarkOrphanStepRunsFailed(ctx, &msg); err != nil {
-		return fmt.Errorf("mark orphan step runs failed: %w", err)
-	}
-	if err := dal.Get().MarkOrphanRunsFailed(ctx, &msg); err != nil {
-		return fmt.Errorf("mark orphan runs failed: %w", err)
-	}
-	return nil
+	return dal.WithTx(ctx, func(q gen.Querier) error {
+		if err := q.CancelOrphanWorkerTasks(ctx); err != nil {
+			return fmt.Errorf("cancel orphan worker tasks: %w", err)
+		}
+		if err := q.MarkOrphanStepRunsFailed(ctx, &msg); err != nil {
+			return fmt.Errorf("mark orphan step runs failed: %w", err)
+		}
+		if err := q.MarkOrphanRunsFailed(ctx, &msg); err != nil {
+			return fmt.Errorf("mark orphan runs failed: %w", err)
+		}
+		return nil
+	})
 }
 
 // Shutdown 取消所有活跃执行实例的上下文并等待后台调度协程退出。
@@ -361,8 +367,10 @@ func (s *runService) CreateRun(ctx context.Context, in CreateRunInput) (RunDetai
 	if baseWorkspace == "" {
 		baseWorkspace = strings.TrimSpace(def.Workspace)
 	}
+	baseWorkspace = normalizeWorkspacePath(baseWorkspace)
 
-	// Spec 002 B15: in_place 模式下，同一 (worker_id, workspace_path) 仅允许一个非终态 Run 执行。
+	// Spec 002 B15 / R06: in_place 模式下，同一 (worker_id, workspace_path) 仅允许一个非终态 Run 执行。
+	// 应用层先做快速检查，数据库由部分唯一索引 uq_workflow_runs_active_in_place 保证强并发互斥。
 	if wf.WorkerID != nil && wsMode == "in_place" && baseWorkspace != "" {
 		cnt, cErr := dal.Get().CountActiveInPlaceRuns(ctx, gen.CountActiveInPlaceRunsParams{
 			WorkerID:     wf.WorkerID,
@@ -394,6 +402,9 @@ func (s *runService) CreateRun(ctx context.Context, in CreateRunInput) (RunDetai
 			WorkspaceMode:      wsMode,
 		})
 		if txErr != nil {
+			if isUniqueConstraintError(txErr) {
+				return errcode.Conflict("workspace is currently locked by an active in_place run")
+			}
 			return fmt.Errorf("create workflow run: %w", txErr)
 		}
 
@@ -1357,4 +1368,21 @@ func detectArtifactContentType(relPath string, data []byte) string {
 		return "text/plain; charset=utf-8"
 	}
 	return http.DetectContentType(data)
+}
+
+func normalizeWorkspacePath(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	clean := filepath.Clean(trimmed)
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil {
+		return filepath.Clean(resolved)
+	}
+	return clean
+}
+
+func isUniqueConstraintError(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "23505"
 }

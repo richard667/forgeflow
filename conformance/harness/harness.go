@@ -282,6 +282,16 @@ func (s *ServerInstance) Stop() {
 	})
 }
 
+// Kill 模拟进程异常崩溃（SIGKILL），不触发优雅关闭，用于验证启动恢复与孤儿任务清理（R04）。
+func (s *ServerInstance) Kill() {
+	s.stopOnce.Do(func() {
+		if s.cmd != nil && s.cmd.Process != nil {
+			_ = s.cmd.Process.Kill()
+		}
+		<-s.exited
+	})
+}
+
 // Logs 返回当前测试进程采集的标准输出与错误日志。
 func (s *ServerInstance) Logs() string {
 	return s.logs.String()

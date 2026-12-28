@@ -21,6 +21,17 @@ import (
 
 const chatFormatInstruction = "\n\nWhen you have gathered enough requirement details to propose finalizing the specification, respond with a JSON object: {\"assistant_message\": \"...\", \"ready_to_complete\": true, \"draft_spec\": \"# Spec ...\"}; otherwise reply normally or with ready_to_complete=false."
 
+// isCLIAgentChat 判断 chat 节点是否应派发给独立 CLI Agent（兼容 R02：旧版 37354f0 Run 快照同时带有 agent_ref 和已物化的 model_ref，应走 LLM 分支）。
+func isCLIAgentChat(cw *ir.ChatWith) bool {
+	if cw == nil {
+		return false
+	}
+	if cw.MaterializedAgent != nil {
+		return true
+	}
+	return strings.TrimSpace(cw.AgentRef) != "" && strings.TrimSpace(cw.ModelRef) == "" && strings.TrimSpace(cw.AssistantRef) == ""
+}
+
 type chatExecutor struct{}
 
 // Execute 启动 chat 节点：支持 AI 小助手（assistant_ref）、独立 CLI Agent（agent_ref）与传统 model_ref，生成首轮引导消息并进入 waiting_input（Spec 003 B3/B12）。
@@ -47,7 +58,7 @@ func (e *chatExecutor) Execute(ctx context.Context, ec *StepExecContext) StepExe
 	}
 
 	var replyRaw string
-	if strings.TrimSpace(cw.AgentRef) != "" || cw.MaterializedAgent != nil {
+	if isCLIAgentChat(cw) {
 		if ec.WorkerID == nil || *ec.WorkerID <= 0 || ec.DispatchTask == nil {
 			return StepExecResult{Status: consts.StepStatusFailed, ErrorMessage: "CLI agent chat step requires a bound worker_id"}
 		}
@@ -194,7 +205,7 @@ func (s *runService) SendChatMessage(ctx context.Context, runID int64, stepKey, 
 	}
 
 	var replyRaw string
-	if strings.TrimSpace(cw.AgentRef) != "" || cw.MaterializedAgent != nil {
+	if isCLIAgentChat(cw) {
 		if runRow.WorkerID == nil || *runRow.WorkerID <= 0 {
 			revertToWaiting()
 			return ChatReplyDetail{}, errcode.ServiceUnavailable("CLI agent chat step missing bound worker", nil)
@@ -397,7 +408,7 @@ func (s *runService) ConfirmChatStep(ctx context.Context, runID int64, stepKey, 
 		}
 		msgs := toLLMMessages(history)
 		confirmPrompt := "请立即基于以上全部对话历史与评审意见，输出最终完整定稿的 Markdown Spec 文档正文。"
-		if strings.TrimSpace(cw.AgentRef) != "" || cw.MaterializedAgent != nil {
+		if isCLIAgentChat(cw) {
 			if runRow.WorkerID == nil || *runRow.WorkerID <= 0 {
 				revertToWaiting()
 				return ChatConfirmDetail{}, errcode.ServiceUnavailable("CLI agent chat step missing bound worker", nil)

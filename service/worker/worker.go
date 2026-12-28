@@ -446,27 +446,70 @@ func (s *workerService) List(ctx context.Context, filter ListFilter) (ListResult
 	return ListResult{Items: items, Total: len(items)}, nil
 }
 
-// Revoke 吊销指定 Worker 的访问凭证（Spec 004 B4）。
+// Revoke 吊销指定 Worker 的访问凭证并同步取消该节点上滞留的排队/在途任务（R05 / Spec 004 B4）。
 func (s *workerService) Revoke(ctx context.Context, id int64) (Worker, error) {
 	if id <= 0 {
 		return Worker{}, errcode.InvalidParam("invalid worker id")
 	}
-	row, err := dal.Get().RevokeWorker(ctx, id)
+	var revokedRow gen.Worker
+	err := dal.WithTx(ctx, func(q gen.Querier) error {
+		row, rErr := q.RevokeWorker(ctx, id)
+		if rErr != nil {
+			return rErr
+		}
+		if cErr := q.CancelWorkerTasksByWorkerID(ctx, id); cErr != nil {
+			return fmt.Errorf("cancel tasks for revoked worker %d: %w", id, cErr)
+		}
+		revokedRow = row
+		return nil
+	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return Worker{}, errcode.NotFound("worker not found")
 		}
 		return Worker{}, fmt.Errorf("revoke worker %d: %w", id, err)
 	}
-	return toDomain(row), nil
+	return toDomain(revokedRow), nil
 }
 
-// Delete 删除指定 Worker（Spec 004 B4）。
+// Delete 删除指定 Worker；若为内置节点或仍被工作流/Agent/活跃 Run 引用则拒绝删除（R05 / Spec 004 B4）。
 func (s *workerService) Delete(ctx context.Context, id int64) error {
 	if id <= 0 {
 		return errcode.InvalidParam("invalid worker id")
 	}
-	affected, err := dal.Get().DeleteWorker(ctx, id)
+	w, err := dal.Get().GetWorkerByID(ctx, id)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return errcode.NotFound("worker not found")
+		}
+		return fmt.Errorf("lookup worker %d: %w", id, err)
+	}
+	if w.IsBuiltin {
+		return errcode.Conflict("builtin local worker cannot be deleted")
+	}
+	refs, err := dal.Get().CountWorkerReferences(ctx, &id)
+	if err != nil {
+		return fmt.Errorf("count references for worker %d: %w", id, err)
+	}
+	if refs.WorkflowCount > 0 || refs.AgentCount > 0 || refs.ActiveRunCount > 0 {
+		return errcode.Conflict(fmt.Sprintf(
+			"worker %q is still referenced (workflows=%d, agents=%d, active_runs=%d); unbind or finish them before deleting",
+			w.Name, refs.WorkflowCount, refs.AgentCount, refs.ActiveRunCount,
+		))
+	}
+
+	var affected int64
+	err = dal.WithTx(ctx, func(q gen.Querier) error {
+		if cErr := q.CancelWorkerTasksByWorkerID(ctx, id); cErr != nil {
+			return cErr
+		}
+		n, dErr := q.DeleteWorker(ctx, id)
+		if dErr != nil {
+			return dErr
+		}
+		affected = n
+		return nil
+	})
 	if err != nil {
 		return fmt.Errorf("delete worker %d: %w", id, err)
 	}

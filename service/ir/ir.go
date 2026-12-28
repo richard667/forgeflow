@@ -974,6 +974,18 @@ func ResolveWorkflowBindings(
 				var lErr error
 				prof, lErr = lookupAgent(agentRef)
 				if lErr != nil {
+					// R02 兼容升级：旧版 37354f0 工作流通过 agent_ref 引用已迁移至 assistants 的 LLM 档案（且未绑定 worker）
+					if boundWorker == nil && (s.Type == consts.StepTypeChat || s.Type == consts.StepTypeAgent) && lookupAssistant != nil {
+						if meta, aErr := lookupAssistant(agentRef); aErr == nil && meta != nil {
+							assistantCache[agentRef] = meta
+							delete(withMap, "agent_ref")
+							withMap["assistant_ref"] = agentRef
+							if curSys, _ := withMap["system_prompt"].(string); strings.TrimSpace(curSys) == "" && meta.SystemPrompt != "" {
+								withMap["system_prompt"] = meta.SystemPrompt
+							}
+							continue
+						}
+					}
 					return nil, nil, fmt.Errorf("definition.steps[%d].with.agent_ref: %w", i, lErr)
 				}
 				agentCache[agentRef] = prof

@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -641,4 +643,309 @@ func TestSpec002_B14_B15_WorkerLongPollAndWorkspaceLock(t *testing.T) {
 	}
 
 	_ = []struct{ spec string }{{spec: "B14"}, {spec: "B15"}}
+}
+
+// TestSpec002_B15_R06_ConcurrentInPlaceBarrier 验证多并发起跑及路径别名下，同一 (worker_id, workspace_path) 仅允许 1 个 in_place Run（R06）。
+func TestSpec002_B15_R06_ConcurrentInPlaceBarrier(t *testing.T) {
+	harness.ResetDB(t, "")
+	srv := harness.StartServer(t, "")
+	token := srv.SignToken(t, "admin")
+
+	st, _, raw := srv.DoJSON(t, http.MethodPost, "/api/v1/workers/enroll-tokens", token, []byte(`{"note":"r06"}`))
+	if st != http.StatusCreated {
+		t.Fatalf("enroll token: %d %s", st, string(raw))
+	}
+	var et struct {
+		Data struct {
+			Token string `json:"token"`
+		} `json:"data"`
+	}
+	harness.MustDecodeJSON(t, raw, &et)
+	enrollBody, _ := json.Marshal(map[string]any{
+		"enroll_token": et.Data.Token,
+		"name":         "r06-worker",
+		"runtimes":     []map[string]any{},
+	})
+	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workers/enroll", "", enrollBody)
+	if st != http.StatusCreated {
+		t.Fatalf("enroll: %d %s", st, string(raw))
+	}
+	var enrolled struct {
+		Data struct {
+			WorkerID int64 `json:"worker_id"`
+		} `json:"data"`
+	}
+	harness.MustDecodeJSON(t, raw, &enrolled)
+
+	sharedDir := t.TempDir()
+	wfIDs := make([]int64, 2)
+	// Workflow 1 uses clean path; Workflow 2 uses trailing slash alias pointing to the exact same dir
+	paths := []string{sharedDir, sharedDir + "/."}
+	for i := 0; i < 2; i++ {
+		body, _ := json.Marshal(map[string]any{
+			"name":           fmt.Sprintf("R06 WF %d", i+1),
+			"worker_id":      enrolled.Data.WorkerID,
+			"workspace_path": paths[i],
+			"workspace_mode": "in_place",
+			"definition":     map[string]any{},
+		})
+		st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workflows", token, body)
+		if st != http.StatusCreated {
+			t.Fatalf("create wf %d: %d %s", i, st, string(raw))
+		}
+		var wf apiEnvelope[workflowDTO]
+		harness.MustDecodeJSON(t, raw, &wf)
+		wfIDs[i] = wf.Data.ID
+
+		actBody, _ := json.Marshal(map[string]any{
+			"name":           fmt.Sprintf("R06 WF %d", i+1),
+			"status":         "active",
+			"worker_id":      enrolled.Data.WorkerID,
+			"workspace_path": paths[i],
+			"workspace_mode": "in_place",
+			"definition": map[string]any{
+				"schema_version": "v1",
+				"steps": []map[string]any{
+					{"key": "cmd1", "name": "Cmd", "type": "command", "with": map[string]any{"cmd": "echo r06"}},
+				},
+			},
+		})
+		st, _, raw = srv.DoJSON(t, http.MethodPut, fmt.Sprintf("/api/v1/workflows/%d", wf.Data.ID), token, actBody)
+		if st != http.StatusOK {
+			t.Fatalf("activate wf %d: %d %s", i, st, string(raw))
+		}
+	}
+
+	const concurrency = 10
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	var ok201, conflict409, other atomic.Int32
+	for i := 0; i < concurrency; i++ {
+		wg.Add(1)
+		wfID := wfIDs[i%2]
+		go func() {
+			defer wg.Done()
+			<-start
+			code, _, _ := srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/workflows/%d/runs", wfID), token, []byte(`{}`))
+			switch code {
+			case http.StatusCreated:
+				ok201.Add(1)
+			case http.StatusConflict:
+				conflict409.Add(1)
+			default:
+				other.Add(1)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	if ok201.Load() != 1 || conflict409.Load() != concurrency-1 || other.Load() != 0 {
+		t.Fatalf("[B15/R06] expected strictly 1x201 and %dx409, got 201=%d 409=%d other=%d",
+			concurrency-1, ok201.Load(), conflict409.Load(), other.Load())
+	}
+}
+
+// TestSpec002_B5_B14_R04_OrphanTaskNotClaimedAfterCrash 验证异常崩溃重启后，已失败 Run 的遗留 Worker 任务不可被领取（R04）。
+func TestSpec002_B5_B14_R04_OrphanTaskNotClaimedAfterCrash(t *testing.T) {
+	harness.ResetDB(t, "")
+	srv := harness.StartServer(t, "")
+	token := srv.SignToken(t, "admin")
+
+	st, _, raw := srv.DoJSON(t, http.MethodPost, "/api/v1/workers/enroll-tokens", token, []byte(`{"note":"r04"}`))
+	if st != http.StatusCreated {
+		t.Fatalf("enroll token: %d %s", st, string(raw))
+	}
+	var et struct {
+		Data struct {
+			Token string `json:"token"`
+		} `json:"data"`
+	}
+	harness.MustDecodeJSON(t, raw, &et)
+	enrollBody, _ := json.Marshal(map[string]any{
+		"enroll_token": et.Data.Token,
+		"name":         "r04-worker",
+		"runtimes":     []map[string]any{},
+	})
+	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workers/enroll", "", enrollBody)
+	if st != http.StatusCreated {
+		t.Fatalf("enroll: %d %s", st, string(raw))
+	}
+	var enrolled struct {
+		Data struct {
+			WorkerID    int64  `json:"worker_id"`
+			WorkerToken string `json:"worker_token"`
+		} `json:"data"`
+	}
+	harness.MustDecodeJSON(t, raw, &enrolled)
+
+	createWF, _ := json.Marshal(map[string]any{
+		"name":      "R04 Crash WF",
+		"worker_id": enrolled.Data.WorkerID,
+		"definition": map[string]any{
+			"schema_version": "v1",
+			"steps": []map[string]any{
+				{"key": "remote_cmd", "name": "Remote", "type": "command", "with": map[string]any{"cmd": "echo should-not-run"}},
+			},
+		},
+	})
+	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workflows", token, createWF)
+	if st != http.StatusCreated {
+		t.Fatalf("create wf: %d %s", st, string(raw))
+	}
+	var wf apiEnvelope[workflowDTO]
+	harness.MustDecodeJSON(t, raw, &wf)
+	actWF, _ := json.Marshal(map[string]any{
+		"name":      "R04 Crash WF",
+		"status":    "active",
+		"worker_id": enrolled.Data.WorkerID,
+		"definition": map[string]any{
+			"schema_version": "v1",
+			"steps": []map[string]any{
+				{"key": "remote_cmd", "name": "Remote", "type": "command", "with": map[string]any{"cmd": "echo should-not-run"}},
+			},
+		},
+	})
+	st, _, raw = srv.DoJSON(t, http.MethodPut, fmt.Sprintf("/api/v1/workflows/%d", wf.Data.ID), token, actWF)
+	if st != http.StatusOK {
+		t.Fatalf("activate wf: %d %s", st, string(raw))
+	}
+
+	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/workflows/%d/runs", wf.Data.ID), token, []byte(`{}`))
+	if st != http.StatusCreated {
+		t.Fatalf("create run: %d %s", st, string(raw))
+	}
+	var run1 apiEnvelope[runDTO]
+	harness.MustDecodeJSON(t, raw, &run1)
+
+	// Wait briefly until run enters running and task is queued, then SIGKILL server ungracefully
+	pollRunStatus(t, srv, token, run1.Data.ID, "running")
+	time.Sleep(150 * time.Millisecond)
+	srv.Kill()
+
+	// Restart server -> startup recovery must fail run AND cancel orphan queued worker_tasks atomically
+	srv2 := harness.StartServer(t, "")
+	token2 := srv2.SignToken(t, "admin")
+
+	st, _, raw = srv2.DoJSON(t, http.MethodGet, fmt.Sprintf("/api/v1/runs/%d", run1.Data.ID), token2, nil)
+	if st != http.StatusOK {
+		t.Fatalf("get run after restart: %d %s", st, string(raw))
+	}
+	var runAfter apiEnvelope[runDTO]
+	harness.MustDecodeJSON(t, raw, &runAfter)
+	if runAfter.Data.Status != "failed" {
+		t.Fatalf("[B5/R04] expected run failed after crash recovery, got %s", runAfter.Data.Status)
+	}
+
+	// Worker polls -> MUST receive task=null (no orphan task claimed!)
+	pollPath := fmt.Sprintf("/api/v1/workers/%d/poll", enrolled.Data.WorkerID)
+	st, _, raw = srv2.DoJSON(t, http.MethodPost, pollPath, enrolled.Data.WorkerToken, []byte(`{"timeout_sec":1}`))
+	if st != http.StatusOK {
+		t.Fatalf("[B14/R04] poll expected 200, got %d body=%s", st, string(raw))
+	}
+	var pollAfter struct {
+		Data struct {
+			Task *struct {
+				ID int64 `json:"id"`
+			} `json:"task"`
+		} `json:"data"`
+	}
+	harness.MustDecodeJSON(t, raw, &pollAfter)
+	if pollAfter.Data.Task != nil {
+		t.Fatalf("[B14/R04] expected task=null (no orphan task claimed), got task %+v", pollAfter.Data.Task)
+	}
+}
+
+// TestSpec002_B14_R05_WorkerDeleteAndRevokeGuardrails 验证被引用节点禁止删除、吊销后拒绝触发新 Run 且取消排队任务（R05）。
+func TestSpec002_B14_R05_WorkerDeleteAndRevokeGuardrails(t *testing.T) {
+	harness.ResetDB(t, "")
+	srv := harness.StartServer(t, "")
+	token := srv.SignToken(t, "admin")
+
+	st, _, raw := srv.DoJSON(t, http.MethodPost, "/api/v1/workers/enroll-tokens", token, []byte(`{"note":"r05"}`))
+	if st != http.StatusCreated {
+		t.Fatalf("enroll token: %d %s", st, string(raw))
+	}
+	var et struct {
+		Data struct {
+			Token string `json:"token"`
+		} `json:"data"`
+	}
+	harness.MustDecodeJSON(t, raw, &et)
+	enrollBody, _ := json.Marshal(map[string]any{
+		"enroll_token": et.Data.Token,
+		"name":         "r05-worker",
+		"runtimes":     []map[string]any{},
+	})
+	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workers/enroll", "", enrollBody)
+	if st != http.StatusCreated {
+		t.Fatalf("enroll: %d %s", st, string(raw))
+	}
+	var enrolled struct {
+		Data struct {
+			WorkerID int64 `json:"worker_id"`
+		} `json:"data"`
+	}
+	harness.MustDecodeJSON(t, raw, &enrolled)
+
+	createWF, _ := json.Marshal(map[string]any{
+		"name":      "R05 Remote Cmd WF",
+		"worker_id": enrolled.Data.WorkerID,
+		"definition": map[string]any{
+			"schema_version": "v1",
+			"steps": []map[string]any{
+				{"key": "remote_cmd", "name": "Remote", "type": "command", "with": map[string]any{"cmd": "echo must-not-run-on-server"}},
+			},
+		},
+	})
+	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workflows", token, createWF)
+	if st != http.StatusCreated {
+		t.Fatalf("create wf: %d %s", st, string(raw))
+	}
+	var wf apiEnvelope[workflowDTO]
+	harness.MustDecodeJSON(t, raw, &wf)
+	wfPath := fmt.Sprintf("/api/v1/workflows/%d", wf.Data.ID)
+	actWF, _ := json.Marshal(map[string]any{
+		"name":      "R05 Remote Cmd WF",
+		"status":    "active",
+		"worker_id": enrolled.Data.WorkerID,
+		"definition": map[string]any{
+			"schema_version": "v1",
+			"steps": []map[string]any{
+				{"key": "remote_cmd", "name": "Remote", "type": "command", "with": map[string]any{"cmd": "echo must-not-run-on-server"}},
+			},
+		},
+	})
+	st, _, raw = srv.DoJSON(t, http.MethodPut, wfPath, token, actWF)
+	if st != http.StatusOK {
+		t.Fatalf("activate wf: %d %s", st, string(raw))
+	}
+
+	// Deleting a worker still referenced by a workflow must return 409 Conflict (never silently fall back to server shell!)
+	workerPath := fmt.Sprintf("/api/v1/workers/%d", enrolled.Data.WorkerID)
+	st, _, raw = srv.DoJSON(t, http.MethodDelete, workerPath, token, nil)
+	if st != http.StatusConflict {
+		t.Fatalf("[R05] delete referenced worker expected 409, got %d body=%s", st, string(raw))
+	}
+
+	// Start a Run, then revoke the bound worker -> queued task is cancelled & Run transitions to failed (never hangs)
+	st, _, raw = srv.DoJSON(t, http.MethodPost, wfPath+"/runs", token, []byte(`{}`))
+	if st != http.StatusCreated {
+		t.Fatalf("trigger run: %d %s", st, string(raw))
+	}
+	var run1 apiEnvelope[runDTO]
+	harness.MustDecodeJSON(t, raw, &run1)
+	pollRunStatus(t, srv, token, run1.Data.ID, "running")
+
+	st, _, raw = srv.DoJSON(t, http.MethodPost, workerPath+"/revoke", token, nil)
+	if st != http.StatusOK {
+		t.Fatalf("revoke worker: %d %s", st, string(raw))
+	}
+	pollRunStatus(t, srv, token, run1.Data.ID, "failed")
+
+	// Triggering a new Run against a revoked worker must return 400
+	st, _, raw = srv.DoJSON(t, http.MethodPost, wfPath+"/runs", token, []byte(`{}`))
+	if st != http.StatusBadRequest {
+		t.Fatalf("[R05] trigger run on revoked worker expected 400, got %d body=%s", st, string(raw))
+	}
 }

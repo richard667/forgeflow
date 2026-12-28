@@ -52,6 +52,17 @@ func (q *Queries) AppendWorkerTaskLogs(ctx context.Context, arg AppendWorkerTask
 	return i, err
 }
 
+const cancelOrphanWorkerTasks = `-- name: CancelOrphanWorkerTasks :exec
+UPDATE worker_tasks
+SET status = 'cancelled', updated_at = NOW()
+WHERE status IN ('queued', 'running')
+`
+
+func (q *Queries) CancelOrphanWorkerTasks(ctx context.Context) error {
+	_, err := q.db.Exec(ctx, cancelOrphanWorkerTasks)
+	return err
+}
+
 const cancelWorkerTask = `-- name: CancelWorkerTask :exec
 UPDATE worker_tasks
 SET status = 'cancelled', updated_at = NOW()
@@ -74,16 +85,34 @@ func (q *Queries) CancelWorkerTasksByRunID(ctx context.Context, runID int64) err
 	return err
 }
 
+const cancelWorkerTasksByWorkerID = `-- name: CancelWorkerTasksByWorkerID :exec
+UPDATE worker_tasks
+SET status = 'cancelled', updated_at = NOW()
+WHERE worker_id = $1 AND status IN ('queued', 'running')
+`
+
+func (q *Queries) CancelWorkerTasksByWorkerID(ctx context.Context, workerID int64) error {
+	_, err := q.db.Exec(ctx, cancelWorkerTasksByWorkerID, workerID)
+	return err
+}
+
 const claimNextWorkerTask = `-- name: ClaimNextWorkerTask :one
 UPDATE worker_tasks
 SET status = 'running', updated_at = NOW()
 WHERE id = (
     SELECT wt.id
     FROM worker_tasks wt
-    WHERE wt.worker_id = $1 AND wt.status = 'queued'
+    JOIN workflow_runs r ON r.id = wt.run_id
+    JOIN workflow_step_runs sr ON sr.id = wt.step_run_id
+    JOIN workers w ON w.id = wt.worker_id
+    WHERE wt.worker_id = $1
+      AND wt.status = 'queued'
+      AND w.revoked = FALSE
+      AND r.status IN (1, 2, 3, 7)
+      AND sr.status IN (1, 2, 7)
     ORDER BY wt.id ASC
     LIMIT 1
-    FOR UPDATE SKIP LOCKED
+    FOR UPDATE OF wt SKIP LOCKED
 )
 RETURNING id, worker_id, run_id, step_run_id, step_key, task_type, status, payload, stdout, stderr, result, created_at, updated_at
 `
@@ -115,8 +144,15 @@ SET
     status = $3,
     result = $4,
     updated_at = NOW()
-WHERE id = $1 AND worker_id = $2 AND status IN ('queued', 'running')
-RETURNING id, worker_id, run_id, step_run_id, step_key, task_type, status, payload, stdout, stderr, result, created_at, updated_at
+WHERE worker_tasks.id = $1
+  AND worker_tasks.worker_id = $2
+  AND worker_tasks.status IN ('queued', 'running')
+  AND EXISTS (
+      SELECT 1 FROM workflow_runs r
+      WHERE r.id = worker_tasks.run_id
+        AND r.status IN (1, 2, 3, 7)
+  )
+RETURNING worker_tasks.id, worker_tasks.worker_id, worker_tasks.run_id, worker_tasks.step_run_id, worker_tasks.step_key, worker_tasks.task_type, worker_tasks.status, worker_tasks.payload, worker_tasks.stdout, worker_tasks.stderr, worker_tasks.result, worker_tasks.created_at, worker_tasks.updated_at
 `
 
 type CompleteWorkerTaskParams struct {

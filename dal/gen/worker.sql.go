@@ -29,6 +29,26 @@ func (q *Queries) ConsumeWorkerEnrollToken(ctx context.Context, arg ConsumeWorke
 	return result.RowsAffected(), nil
 }
 
+const countWorkerReferences = `-- name: CountWorkerReferences :one
+SELECT
+    (SELECT COUNT(*)::bigint FROM workflows w WHERE w.worker_id = $1) AS workflow_count,
+    (SELECT COUNT(*)::bigint FROM agents a WHERE a.worker_id = $1) AS agent_count,
+    (SELECT COUNT(*)::bigint FROM workflow_runs wr WHERE wr.worker_id = $1 AND wr.status IN (1, 2, 3, 7)) AS active_run_count
+`
+
+type CountWorkerReferencesRow struct {
+	WorkflowCount  int64
+	AgentCount     int64
+	ActiveRunCount int64
+}
+
+func (q *Queries) CountWorkerReferences(ctx context.Context, workerID *int64) (CountWorkerReferencesRow, error) {
+	row := q.db.QueryRow(ctx, countWorkerReferences, workerID)
+	var i CountWorkerReferencesRow
+	err := row.Scan(&i.WorkflowCount, &i.AgentCount, &i.ActiveRunCount)
+	return i, err
+}
+
 const createWorker = `-- name: CreateWorker :one
 INSERT INTO workers (
     name,

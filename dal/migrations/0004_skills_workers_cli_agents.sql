@@ -46,9 +46,11 @@ CREATE TABLE IF NOT EXISTS worker_enroll_tokens (
     created_at     TIMESTAMPTZ  NOT NULL DEFAULT NOW()
 );
 
--- 重构 agents 为基于本地/远程 CLI Runtime 的独立 CLI Agent（三层模型：Worker -> CLI Runtime -> Agent）
+-- 保留旧版 LLM Agent 表数据（如从 37354f0 升级），再创建新版 CLI Agent 表（R02 兼容升级）
 DROP TABLE IF EXISTS agent_skills CASCADE;
-DROP TABLE IF EXISTS agents CASCADE;
+ALTER INDEX IF EXISTS idx_agents_created_at_id RENAME TO idx_legacy_llm_agents_created_at_id;
+ALTER INDEX IF EXISTS idx_agents_role_type RENAME TO idx_legacy_llm_agents_role_type;
+ALTER TABLE IF EXISTS agents RENAME TO legacy_llm_agents;
 
 CREATE TABLE agents (
     id              BIGSERIAL    PRIMARY KEY,

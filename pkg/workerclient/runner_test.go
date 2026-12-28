@@ -73,3 +73,135 @@ func TestInjectAgentOverlayAndCleanup(t *testing.T) {
 		t.Fatalf("expected original AGENTS.md restored, got %q", string(restored))
 	}
 }
+
+func TestInjectAgentOverlay_PreservesExistingSkillDirsAndFiles(t *testing.T) {
+	workDir := t.TempDir()
+
+	// Pre-populate repo with same-named skills in both .agents and .claude plus sibling files
+	preFiles := map[string]struct {
+		content string
+		mode    os.FileMode
+	}{
+		".agents/skills/demo/original.txt":    {content: "keep-agents-original", mode: 0o644},
+		".agents/skills/demo/SKILL.md":        {content: "# Pre-existing Agents SKILL", mode: 0o644},
+		".agents/skills/demo/scripts/lint.sh": {content: "#!/bin/sh\necho keep\n", mode: 0o755},
+		".claude/skills/demo/original.txt":    {content: "keep-claude-original", mode: 0o644},
+		".claude/skills/other/README.md":      {content: "unrelated skill", mode: 0o644},
+	}
+	for rel, spec := range preFiles {
+		full := filepath.Join(workDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", rel, err)
+		}
+		if err := os.WriteFile(full, []byte(spec.content), spec.mode); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+	}
+
+	prof := &AgentProfile{
+		Key:     "coder",
+		CLIType: "claude",
+		Skills: []MaterializedSkill{
+			{
+				Key:     "demo",
+				Name:    "Demo Skill",
+				Content: "# Injected Overriding SKILL",
+				Files: []SkillFile{
+					{Path: "scripts/lint.sh", Content: "#!/bin/sh\necho injected\n"},
+					{Path: "extra/new-helper.md", Content: "injected helper"},
+				},
+			},
+		},
+	}
+
+	overlay, err := InjectAgentOverlay(workDir, prof)
+	if err != nil {
+		t.Fatalf("InjectAgentOverlay failed: %v", err)
+	}
+
+	// During execution, injected content is active while original.txt remains untouched
+	gotSkill, _ := os.ReadFile(filepath.Join(workDir, ".agents/skills/demo/SKILL.md"))
+	if string(gotSkill) != "# Injected Overriding SKILL" {
+		t.Fatalf("expected injected SKILL.md active, got %q", string(gotSkill))
+	}
+	if _, err := os.Stat(filepath.Join(workDir, ".agents/skills/demo/extra/new-helper.md")); err != nil {
+		t.Fatalf("expected injected new-helper.md: %v", err)
+	}
+
+	// Call Cleanup twice to verify idempotency
+	overlay.Cleanup()
+	overlay.Cleanup()
+
+	// All pre-existing files & permissions must be intact byte-for-byte
+	for rel, spec := range preFiles {
+		full := filepath.Join(workDir, filepath.FromSlash(rel))
+		got, rErr := os.ReadFile(full)
+		if rErr != nil {
+			t.Fatalf("pre-existing file %s disappeared after cleanup: %v", rel, rErr)
+		}
+		if string(got) != spec.content {
+			t.Fatalf("pre-existing file %s content mismatch: got %q want %q", rel, string(got), spec.content)
+		}
+		info, sErr := os.Stat(full)
+		if sErr != nil {
+			t.Fatalf("stat %s: %v", rel, sErr)
+		}
+		if info.Mode().Perm() != spec.mode {
+			t.Fatalf("pre-existing file %s mode mismatch: got %o want %o", rel, info.Mode().Perm(), spec.mode)
+		}
+	}
+
+	// Newly injected files & directories must be gone
+	for _, rel := range []string{
+		".agents/skills/demo/extra/new-helper.md",
+		".agents/skills/demo/extra",
+		".claude/skills/demo/SKILL.md",
+		".claude/skills/demo/scripts/lint.sh",
+		".claude/skills/demo/extra/new-helper.md",
+	} {
+		if _, err := os.Stat(filepath.Join(workDir, filepath.FromSlash(rel))); !os.IsNotExist(err) {
+			t.Fatalf("expected injected path %s removed after cleanup", rel)
+		}
+	}
+}
+
+func TestInjectAgentOverlay_PartialFailureRollsBackCleanly(t *testing.T) {
+	workDir := t.TempDir()
+	// Create a directory where injected file "conflict" will try to write -> triggers mid-injection error
+	conflictDir := filepath.Join(workDir, ".claude/skills/demo/conflict")
+	if err := os.MkdirAll(conflictDir, 0o755); err != nil {
+		t.Fatalf("mkdir conflict: %v", err)
+	}
+	keepPath := filepath.Join(conflictDir, "keep.txt")
+	if err := os.WriteFile(keepPath, []byte("keep"), 0o644); err != nil {
+		t.Fatalf("write keep: %v", err)
+	}
+
+	prof := &AgentProfile{
+		Key:     "coder",
+		CLIType: "claude",
+		Skills: []MaterializedSkill{
+			{
+				Key:     "demo",
+				Name:    "Demo",
+				Content: "# Demo",
+				Files: []SkillFile{
+					{Path: "conflict", Content: "cannot overwrite dir"},
+				},
+			},
+		},
+	}
+
+	_, err := InjectAgentOverlay(workDir, prof)
+	if err == nil {
+		t.Fatalf("expected error when injected file collides with existing directory")
+	}
+	// Earlier written SKILL.md must be rolled back, while pre-existing keep.txt remains intact
+	if _, sErr := os.Stat(filepath.Join(workDir, ".claude/skills/demo/SKILL.md")); !os.IsNotExist(sErr) {
+		t.Fatalf("expected SKILL.md rolled back on partial injection failure")
+	}
+	got, rErr := os.ReadFile(keepPath)
+	if rErr != nil || string(got) != "keep" {
+		t.Fatalf("expected keep.txt intact after rollback, got %q err=%v", string(got), rErr)
+	}
+}

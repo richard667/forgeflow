@@ -184,20 +184,72 @@ func (s *runService) dispatchWorkerTask(
 		defer cancel()
 	}
 
-	select {
-	case comp := <-waitCh:
-		return comp, nil
-	case <-waitCtx.Done():
-		bgCtx, bgCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_ = dal.Get().CancelWorkerTask(bgCtx, taskRow.ID)
-		bgCancel()
-		if errors.Is(waitCtx.Err(), context.DeadlineExceeded) {
-			return WorkerTaskCompletion{
-				Status:       "failed",
-				ErrorMessage: "worker task execution timed out",
-			}, nil
+	// R05/R16: 以 PostgreSQL 状态为准，注册后立即复查并定时兜底，防止通知竞态或节点吊销导致永久挂起。
+	checkDBTerminal := func() (WorkerTaskCompletion, bool) {
+		row, rErr := dal.Get().GetWorkerTaskByID(waitCtx, gen.GetWorkerTaskByIDParams{
+			ID:       taskRow.ID,
+			WorkerID: workerID,
+		})
+		if rErr != nil {
+			if errors.Is(rErr, pgx.ErrNoRows) {
+				return WorkerTaskCompletion{
+					Status:       "failed",
+					ErrorMessage: "worker task removed (bound worker unavailable)",
+				}, true
+			}
+			return WorkerTaskCompletion{}, false
 		}
-		return WorkerTaskCompletion{Status: "cancelled"}, ctx.Err()
+		switch row.Status {
+		case "succeeded", "failed":
+			var comp WorkerTaskCompletion
+			if len(row.Result) > 0 {
+				_ = json.Unmarshal(row.Result, &comp)
+			}
+			if comp.Status == "" {
+				comp.Status = row.Status
+			}
+			return comp, true
+		case "cancelled":
+			// 区分主动取消与节点吊销取消：若节点已被吊销则返回失败。
+			if w, wErr := dal.Get().GetWorkerByID(waitCtx, workerID); wErr == nil && w.Revoked {
+				return WorkerTaskCompletion{
+					Status:       "failed",
+					ErrorMessage: fmt.Sprintf("bound worker %q (id=%d) was revoked", w.Name, w.ID),
+				}, true
+			}
+			return WorkerTaskCompletion{Status: "cancelled", ErrorMessage: "worker task cancelled"}, true
+		default:
+			return WorkerTaskCompletion{}, false
+		}
+	}
+
+	if comp, done := checkDBTerminal(); done {
+		return comp, nil
+	}
+
+	pollTicker := time.NewTicker(1 * time.Second)
+	defer pollTicker.Stop()
+
+	for {
+		select {
+		case comp := <-waitCh:
+			return comp, nil
+		case <-pollTicker.C:
+			if comp, done := checkDBTerminal(); done {
+				return comp, nil
+			}
+		case <-waitCtx.Done():
+			bgCtx, bgCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = dal.Get().CancelWorkerTask(bgCtx, taskRow.ID)
+			bgCancel()
+			if errors.Is(waitCtx.Err(), context.DeadlineExceeded) {
+				return WorkerTaskCompletion{
+					Status:       "failed",
+					ErrorMessage: "worker task execution timed out",
+				}, nil
+			}
+			return WorkerTaskCompletion{Status: "cancelled"}, ctx.Err()
+		}
 	}
 }
 

@@ -99,3 +99,23 @@ func TestSnapshotAndSyncChangedFiles(t *testing.T) {
 		t.Fatalf("synced file mismatch: err=%v data=%q", err, string(data))
 	}
 }
+
+func TestIsCLIAgentChat_R02LegacySnapshotCompatibility(t *testing.T) {
+	// Legacy 37354f0 snapshot: agent_ref + materialized model_ref, no materialized_agent -> MUST use LLM branch
+	legacy := &ir.ChatWith{
+		AgentRef: "legacy-analyst",
+		ModelRef: "__agent_legacy-analyst",
+	}
+	if isCLIAgentChat(legacy) {
+		t.Fatalf("expected legacy 37354f0 chat snapshot to use LLM branch, not CLI worker")
+	}
+
+	// Modern CLI Agent snapshot with materialized_agent -> MUST use CLI worker branch
+	modern := &ir.ChatWith{
+		AgentRef:          "mac-claude",
+		MaterializedAgent: &ir.MaterializedAgentProfile{Key: "mac-claude", CLIType: "claude"},
+	}
+	if !isCLIAgentChat(modern) {
+		t.Fatalf("expected modern CLI agent snapshot to use CLI worker branch")
+	}
+}

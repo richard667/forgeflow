@@ -39,7 +39,8 @@ func (e *agentExecutor) Execute(ctx context.Context, ec *StepExecContext) StepEx
 	}
 
 	// Spec 003 B11/B12: 绑定独立 CLI Agent（agent_ref）时，派发至绑定 Worker 执行（隔离注入 Skills 与 AGENTS.md）。
-	if strings.TrimSpace(aw.AgentRef) != "" || aw.MaterializedAgent != nil {
+	// R02 兼容：旧版 37354f0 Run 快照中同时存在 agent_ref 与已物化的 model_ref（无 materialized_agent），应走 LLM 分支。
+	if aw.MaterializedAgent != nil || (strings.TrimSpace(aw.AgentRef) != "" && strings.TrimSpace(aw.ModelRef) == "" && strings.TrimSpace(aw.AssistantRef) == "") {
 		if ec.WorkerID == nil || *ec.WorkerID <= 0 || ec.DispatchTask == nil {
 			return StepExecResult{Status: consts.StepStatusFailed, ErrorMessage: "CLI agent step requires a bound worker_id"}
 		}

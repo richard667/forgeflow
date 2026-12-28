@@ -25,8 +25,8 @@ Implemented
 - **B4**: 节点管理查询与吊销（需用户 Bearer JWT）：
   - `GET /api/v1/workers` 支持可选 `status`（`online` | `offline` | `revoked`）与 `keyword` 过滤，按 `(created_at DESC, id DESC)` 一次性返回全部匹配 Worker（空为 `[]`，实时依据心跳超时计算 `online`/`offline`，含发现的 `runtimes` 列表与 `is_builtin` 标记）与 `total`。
   - `GET /api/v1/workers/:id` 返回单个 Worker 详情。
-  - `POST /api/v1/workers/:id/revoke` 吊销该 Worker 凭证并将其状态置为 `revoked`，此后该节点携带旧 `worker_token` 调用心跳或拉取任务均返回 `401`。
-  - `DELETE /api/v1/workers/:id` 删除指定 Worker 记录（内置本地 Worker 不允许删除或删除后重启重建），返回 HTTP `200`。
+  - `POST /api/v1/workers/:id/revoke` 吊销该 Worker 凭证并将其状态置为 `revoked`，同时取消该节点上排队/在途任务；此后该节点携带旧 `worker_token` 调用心跳或拉取任务均返回 `401`，且已吊销节点不可用于发布或触发新 Run（返回 `400`）。
+  - `DELETE /api/v1/workers/:id` 删除未被引用的非内置 Worker 记录，返回 HTTP `200`；若为内置本地 Worker 或仍被工作流模板、CLI Agent 或活跃 Run 引用，拒绝删除并返回 HTTP `409`（`100409`）。
 
 ### 二、独立 CLI Agent 管理（三层模型）
 
@@ -43,7 +43,7 @@ Implemented
 ## Errors
 - **E1**: 调用管理端 `/api/v1/workers*` 或 `/api/v1/agents*` 未携带有效用户 Bearer JWT 时，或 Worker 使用无效/已吊销 `worker_token` 调用心跳接口时，返回 HTTP `401` 及业务错误码 `100401`。
 - **E2**: 使用不存在、已过期或已使用的一次性 `enroll_token` 注册 Worker，或创建/更新 CLI Agent 时缺失必填字段（`name`/`worker_id`/`cli_type`）、传入不支持的 `binding_mode`（非 `"pinned"`）、引用不存在的 `worker_id`、`cli_type` 不在目标 Worker 已发现的 `runtimes` 中、包含非法 `permission_mode`、引用不存在的 `skill_keys`、或出现明文 `api_key` 字段时，返回 HTTP `400` 及业务错误码 `100400`。
-- **E3**: 查询、更新、吊销或删除不存在的 Worker ID 或 Agent ID 时返回 HTTP `404`（`100404`）；创建重复 `key` 的 CLI Agent 返回 HTTP `409`（`100409`）。
+- **E3**: 查询、更新、吊销或删除不存在的 Worker ID 或 Agent ID 时返回 HTTP `404`（`100404`）；创建重复 `key` 的 CLI Agent 或删除内置/仍被引用的 Worker 返回 HTTP `409`（`100409`）。
 
 ## Examples
 创建固定节点绑定的 CLI Agent 请求：

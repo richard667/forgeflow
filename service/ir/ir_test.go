@@ -2,6 +2,7 @@ package ir
 
 import (
 	"encoding/json"
+	"os"
 	"strings"
 	"testing"
 )
@@ -183,5 +184,52 @@ func TestRenderTemplateAndExtractJSONPath(t *testing.T) {
 	val, ok := ExtractJSONPath(parsed, "$.nested.comments")
 	if !ok || val != "looks good" {
 		t.Fatalf("unexpected jsonpath value: ok=%v val=%v", ok, val)
+	}
+}
+
+func TestResolveWorkflowBindings_R02LegacyAgentRefFallbackToAssistant(t *testing.T) {
+	raw := []byte(`{
+		"schema_version": "v1",
+		"steps": [
+			{
+				"key": "clarify",
+				"name": "Clarify",
+				"type": "chat",
+				"with": {
+					"agent_ref": "legacy-analyst",
+					"output_file": "artifacts/spec.md"
+				}
+			}
+		]
+	}`)
+
+	resolvedRaw, def, err := ResolveWorkflowBindings(
+		raw,
+		nil,
+		func(key string) (*MaterializedAgentProfile, error) {
+			return nil, os.ErrNotExist
+		},
+		func(key string) (*ResolvedAssistantMeta, error) {
+			if key == "legacy-analyst" {
+				return &ResolvedAssistantMeta{
+					Key:          "legacy-analyst",
+					Name:         "Legacy Analyst",
+					SystemPrompt: "Legacy system prompt",
+				}, nil
+			}
+			return nil, os.ErrNotExist
+		},
+	)
+	if err != nil {
+		t.Fatalf("expected legacy agent_ref fallback to assistant, got err: %v", err)
+	}
+	if len(def.Steps) != 1 || def.Steps[0].ChatWith == nil {
+		t.Fatalf("unexpected resolved def: %+v", def)
+	}
+	if def.Steps[0].ChatWith.AssistantRef != "legacy-analyst" || def.Steps[0].ChatWith.AgentRef != "" {
+		t.Fatalf("expected agent_ref rewritten to assistant_ref, got %+v raw=%s", def.Steps[0].ChatWith, string(resolvedRaw))
+	}
+	if def.Steps[0].ChatWith.SystemPrompt != "Legacy system prompt" {
+		t.Fatalf("expected legacy system prompt injected, got %q", def.Steps[0].ChatWith.SystemPrompt)
 	}
 }

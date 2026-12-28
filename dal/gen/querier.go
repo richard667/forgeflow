@@ -11,13 +11,16 @@ import (
 type Querier interface {
 	AppendWorkerTaskLogs(ctx context.Context, arg AppendWorkerTaskLogsParams) (WorkerTask, error)
 	CancelIncompleteStepRuns(ctx context.Context, runID int64) error
+	CancelOrphanWorkerTasks(ctx context.Context) error
 	CancelWorkerTask(ctx context.Context, id int64) error
 	CancelWorkerTasksByRunID(ctx context.Context, runID int64) error
+	CancelWorkerTasksByWorkerID(ctx context.Context, workerID int64) error
 	ClaimNextWorkerTask(ctx context.Context, workerID int64) (WorkerTask, error)
 	CompareAndSwapStepStatus(ctx context.Context, arg CompareAndSwapStepStatusParams) (WorkflowStepRun, error)
 	CompleteWorkerTask(ctx context.Context, arg CompleteWorkerTaskParams) (WorkerTask, error)
 	ConsumeWorkerEnrollToken(ctx context.Context, arg ConsumeWorkerEnrollTokenParams) (int64, error)
 	CountActiveInPlaceRuns(ctx context.Context, arg CountActiveInPlaceRunsParams) (int64, error)
+	CountWorkerReferences(ctx context.Context, workerID *int64) (CountWorkerReferencesRow, error)
 	CreateAgent(ctx context.Context, arg CreateAgentParams) (Agent, error)
 	CreateAssistant(ctx context.Context, arg CreateAssistantParams) (Assistant, error)
 	CreateAssistantMessage(ctx context.Context, arg CreateAssistantMessageParams) (AssistantMessage, error)
