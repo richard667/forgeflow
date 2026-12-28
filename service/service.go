@@ -3,6 +3,7 @@ package service
 import (
 	"sync"
 
+	"github.com/richard667/forgeflow/service/agent"
 	"github.com/richard667/forgeflow/service/health"
 	"github.com/richard667/forgeflow/service/run"
 	"github.com/richard667/forgeflow/service/workflow"
@@ -13,6 +14,7 @@ type Registry struct {
 	Health   health.HealthService
 	Workflow workflow.WorkflowService
 	Run      run.RunService
+	Agent    agent.AgentService
 }
 
 var (
@@ -27,6 +29,7 @@ func Init() {
 			Health:   health.NewHealthService(),
 			Workflow: workflow.NewWorkflowService(),
 			Run:      run.NewRunService(),
+			Agent:    agent.NewAgentService(),
 		}
 	})
 }

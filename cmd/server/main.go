@@ -13,8 +13,11 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/richard667/forgeflow/config"
 	"github.com/richard667/forgeflow/dal"
+	agenthandler "github.com/richard667/forgeflow/handler/agent"
+	authhandler "github.com/richard667/forgeflow/handler/auth"
 	healthhandler "github.com/richard667/forgeflow/handler/health"
 	runhandler "github.com/richard667/forgeflow/handler/run"
+	webuihandler "github.com/richard667/forgeflow/handler/webui"
 	wfhandler "github.com/richard667/forgeflow/handler/workflow"
 	"github.com/richard667/forgeflow/logger"
 	"github.com/richard667/forgeflow/middleware"
@@ -63,8 +66,11 @@ func main() {
 	)
 
 	healthhandler.RegisterRoutes(router)
+	authhandler.RegisterRoutes(router)
+	agenthandler.RegisterRoutes(router)
 	wfhandler.RegisterRoutes(router)
 	runhandler.RegisterRoutes(router)
+	webuihandler.RegisterRoutes(router)
 
 	srv := &http.Server{
 		Addr:         cfg.Server.Addr,

@@ -81,6 +81,28 @@ func (s RunStatus) IsTerminal() bool {
 	return s == RunStatusSucceeded || s == RunStatusFailed || s == RunStatusCancelled
 }
 
+// ParseRunStatus 将对外 Run 状态字符串解析为 RunStatus 枚举。
+func ParseRunStatus(raw string) (RunStatus, error) {
+	switch raw {
+	case "pending":
+		return RunStatusPending, nil
+	case "running":
+		return RunStatusRunning, nil
+	case "waiting_approval":
+		return RunStatusWaitingApproval, nil
+	case "waiting_input":
+		return RunStatusWaitingInput, nil
+	case "succeeded":
+		return RunStatusSucceeded, nil
+	case "failed":
+		return RunStatusFailed, nil
+	case "cancelled":
+		return RunStatusCancelled, nil
+	default:
+		return 0, fmt.Errorf("invalid run status: %q", raw)
+	}
+}
+
 // StepStatus 定义 Workflow 步骤实例状态机枚举。
 type StepStatus int16
 

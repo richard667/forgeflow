@@ -1,0 +1,11 @@
+{
+  "key": "custom-analyst",
+  "name": "自定义需求分析师",
+  "description": "负责多轮需求澄清",
+  "role_type": "chat",
+  "provider": "anthropic",
+  "model": "claude-sonnet-4-20250514",
+  "base_url": "__MOCK_LLM_URL__",
+  "api_key_env": "TEST_AGENT_KEY",
+  "system_prompt": "你是需求分析师，通过对话生成 Spec。"
+}

@@ -1,0 +1,16 @@
+{
+  "name": "引用不存在 Agent",
+  "description": "unknown agent_ref",
+  "status": "active",
+  "definition": {
+    "schema_version": "v1",
+    "steps": [
+      {
+        "key": "step_bad",
+        "name": "不存在的 Agent",
+        "type": "agent",
+        "with": { "agent_ref": "non-existent-agent" }
+      }
+    ]
+  }
+}

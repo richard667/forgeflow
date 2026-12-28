@@ -2,7 +2,10 @@ APP_NAME := forgeflow-server
 BIN_DIR := bin
 TEST_TARGET ?= ./...
 
-.PHONY: bin run test conformance fmt check gen migrate
+.PHONY: bin web run test conformance fmt check gen migrate
+
+web:
+	npm --prefix web run build
 
 bin:
 	@mkdir -p $(BIN_DIR)

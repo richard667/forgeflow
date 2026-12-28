@@ -47,7 +47,39 @@ var (
 	buildOnce sync.Once
 	builtBin  string
 	buildErr  error
+
+	heldLocksMu sync.Mutex
+	heldLocks   = map[*testing.T]bool{}
 )
+
+// acquireDBLock 为当前测试用例获取跨进程测试库互斥锁（同测试内可重入，t.Cleanup 自动释放）。
+func acquireDBLock(t *testing.T) {
+	t.Helper()
+	heldLocksMu.Lock()
+	if heldLocks[t] {
+		heldLocksMu.Unlock()
+		return
+	}
+	heldLocks[t] = true
+	heldLocksMu.Unlock()
+
+	lockPath := filepath.Join(os.TempDir(), "forgeflow-conformance-db.lock")
+	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatalf("open conformance db lock file: %v", err)
+	}
+	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX); err != nil {
+		_ = lockFile.Close()
+		t.Fatalf("acquire conformance db lock: %v", err)
+	}
+	t.Cleanup(func() {
+		heldLocksMu.Lock()
+		delete(heldLocks, t)
+		heldLocksMu.Unlock()
+		_ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN) // 释放跨进程测试库锁
+		_ = lockFile.Close()                                   // 关闭锁文件句柄
+	})
+}
 
 func ensureServerBinary(t *testing.T) string {
 	t.Helper()
@@ -86,19 +118,7 @@ func ResetDB(t *testing.T, dbDSN string) {
 		t.Fatalf("TEST_DATABASE_URL is required for conformance tests (never silently skip)")
 	}
 
-	lockPath := filepath.Join(os.TempDir(), "forgeflow-conformance-db.lock")
-	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		t.Fatalf("open conformance db lock file: %v", err)
-	}
-	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX); err != nil {
-		_ = lockFile.Close()
-		t.Fatalf("acquire conformance db lock: %v", err)
-	}
-	t.Cleanup(func() {
-		_ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN) // 释放跨进程测试库锁
-		_ = lockFile.Close()                                   // 关闭锁文件句柄
-	})
+	acquireDBLock(t)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -115,6 +135,7 @@ func ResetDB(t *testing.T, dbDSN string) {
 		"workflow_step_runs",
 		"workflow_runs",
 		"workflows",
+		"agents",
 	}
 	for _, tbl := range tables {
 		var exists bool
@@ -148,6 +169,9 @@ func StartServerWithOptions(t *testing.T, opts ServerOptions) *ServerInstance {
 	}
 	if dbDSN == "" {
 		t.Fatalf("TEST_DATABASE_URL is required for conformance tests (never silently skip)")
+	}
+	if opts.DBDSN == "" {
+		acquireDBLock(t)
 	}
 
 	binPath := ensureServerBinary(t)

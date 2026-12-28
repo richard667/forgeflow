@@ -85,10 +85,11 @@ type ApprovalWith struct {
 	Message string `json:"message,omitempty"`
 }
 
-// ChatWith 定义 chat 节点专属配置（Spec 003）。
+// ChatWith 定义 chat 节点专属配置（Spec 003 / Spec 004 agent_ref）。
 type ChatWith struct {
-	ModelRef      string `json:"model_ref"`
-	SystemPrompt  string `json:"system_prompt"`
+	AgentRef      string `json:"agent_ref,omitempty"`
+	ModelRef      string `json:"model_ref,omitempty"`
+	SystemPrompt  string `json:"system_prompt,omitempty"`
 	InitialPrompt string `json:"initial_prompt,omitempty"`
 	OutputFile    string `json:"output_file"`
 }
@@ -99,15 +100,29 @@ type OnRejectConfig struct {
 	MaxRevisions  int    `json:"max_revisions,omitempty"`
 }
 
-// AgentWith 定义 agent 节点专属配置（Spec 003）。
+// AgentWith 定义 agent 节点专属配置（Spec 003 / Spec 004 agent_ref）。
 type AgentWith struct {
-	ModelRef     string          `json:"model_ref"`
+	AgentRef     string          `json:"agent_ref,omitempty"`
+	ModelRef     string          `json:"model_ref,omitempty"`
 	SystemPrompt string          `json:"system_prompt,omitempty"`
 	Prompt       string          `json:"prompt,omitempty"`
 	InputFiles   []string        `json:"input_files,omitempty"`
 	OutputFile   string          `json:"output_file,omitempty"`
 	OutputFormat string          `json:"output_format,omitempty"`
 	OnReject     *OnRejectConfig `json:"on_reject,omitempty"`
+}
+
+// ResolvedAgent 表示从 Agent 管理模块查询并用于物化到 Run 快照的 Agent 配置。
+type ResolvedAgent struct {
+	Key                 string
+	Provider            string
+	Model               string
+	BaseURL             string
+	APIKeyEnv           string
+	Temperature         *float64
+	MaxTokens           *int
+	SystemPrompt        string
+	DefaultOutputFormat string
 }
 
 // HarnessFallback 定义 harness 降级执行器条目。
@@ -359,14 +374,18 @@ func parseAndValidateStepWith(prefix string, s *StepDef, models map[string]Model
 		if err := json.Unmarshal(raw, &cw); err != nil {
 			return fmt.Errorf("%s.with: invalid chat config: %w", prefix, err)
 		}
-		if strings.TrimSpace(cw.ModelRef) == "" {
-			return fmt.Errorf("%s.with.model_ref: is required for chat step", prefix)
+		if strings.TrimSpace(cw.AgentRef) == "" {
+			if strings.TrimSpace(cw.ModelRef) == "" {
+				return fmt.Errorf("%s.with.model_ref: is required for chat step when agent_ref is not set", prefix)
+			}
+			if strings.TrimSpace(cw.SystemPrompt) == "" {
+				return fmt.Errorf("%s.with.system_prompt: is required for chat step when agent_ref is not set", prefix)
+			}
 		}
-		if _, ok := models[cw.ModelRef]; !ok {
-			return fmt.Errorf("%s.with.model_ref: model %q is not declared in definition.models", prefix, cw.ModelRef)
-		}
-		if strings.TrimSpace(cw.SystemPrompt) == "" {
-			return fmt.Errorf("%s.with.system_prompt: is required for chat step", prefix)
+		if strings.TrimSpace(cw.ModelRef) != "" {
+			if _, ok := models[cw.ModelRef]; !ok {
+				return fmt.Errorf("%s.with.model_ref: model %q is not declared in definition.models", prefix, cw.ModelRef)
+			}
 		}
 		if strings.TrimSpace(cw.OutputFile) == "" {
 			return fmt.Errorf("%s.with.output_file: is required for chat step", prefix)
@@ -383,14 +402,18 @@ func parseAndValidateStepWith(prefix string, s *StepDef, models map[string]Model
 		if err := json.Unmarshal(raw, &aw); err != nil {
 			return fmt.Errorf("%s.with: invalid agent config: %w", prefix, err)
 		}
-		if strings.TrimSpace(aw.ModelRef) == "" {
-			return fmt.Errorf("%s.with.model_ref: is required for agent step", prefix)
+		if strings.TrimSpace(aw.AgentRef) == "" {
+			if strings.TrimSpace(aw.ModelRef) == "" {
+				return fmt.Errorf("%s.with.model_ref: is required for agent step when agent_ref is not set", prefix)
+			}
+			if strings.TrimSpace(aw.SystemPrompt) == "" && strings.TrimSpace(aw.Prompt) == "" {
+				return fmt.Errorf("%s.with: either system_prompt or prompt is required for agent step when agent_ref is not set", prefix)
+			}
 		}
-		if _, ok := models[aw.ModelRef]; !ok {
-			return fmt.Errorf("%s.with.model_ref: model %q is not declared in definition.models", prefix, aw.ModelRef)
-		}
-		if strings.TrimSpace(aw.SystemPrompt) == "" && strings.TrimSpace(aw.Prompt) == "" {
-			return fmt.Errorf("%s.with: either system_prompt or prompt is required for agent step", prefix)
+		if strings.TrimSpace(aw.ModelRef) != "" {
+			if _, ok := models[aw.ModelRef]; !ok {
+				return fmt.Errorf("%s.with.model_ref: model %q is not declared in definition.models", prefix, aw.ModelRef)
+			}
 		}
 		if aw.OutputFormat != "" && aw.OutputFormat != "text" && aw.OutputFormat != "json" {
 			return fmt.Errorf("%s.with.output_format: must be 'text' or 'json'", prefix)
@@ -840,4 +863,127 @@ func PathMatchesWriteWhitelist(relFile string, writePaths []string) bool {
 		}
 	}
 	return false
+}
+
+// ResolveAgentRefs 校验工作流中所有 with.agent_ref 并将引用的自定义 Agent 配置物化至定义快照（Spec 004 B4/B5）。
+func ResolveAgentRefs(raw json.RawMessage, lookup func(key string) (*ResolvedAgent, error)) (json.RawMessage, *Definition, error) {
+	def, err := ValidateDefinition(raw)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	hasRef := false
+	for i := range def.Steps {
+		s := &def.Steps[i]
+		if (s.Type == consts.StepTypeAgent && s.AgentWith != nil && strings.TrimSpace(s.AgentWith.AgentRef) != "") ||
+			(s.Type == consts.StepTypeChat && s.ChatWith != nil && strings.TrimSpace(s.ChatWith.AgentRef) != "") {
+			hasRef = true
+			break
+		}
+	}
+	if !hasRef {
+		return raw, def, nil
+	}
+
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return nil, nil, fmt.Errorf("definition: unmarshal raw document: %w", err)
+	}
+	modelsMap, ok := doc["models"].(map[string]any)
+	if !ok || modelsMap == nil {
+		modelsMap = make(map[string]any)
+		doc["models"] = modelsMap
+	}
+	rawSteps, ok := doc["steps"].([]any)
+	if !ok {
+		return nil, nil, errors.New("definition.steps: must be an array")
+	}
+
+	cache := make(map[string]*ResolvedAgent)
+	getAgent := func(key string) (*ResolvedAgent, error) {
+		if a, hit := cache[key]; hit {
+			return a, nil
+		}
+		a, err := lookup(key)
+		if err != nil {
+			return nil, err
+		}
+		cache[key] = a
+		return a, nil
+	}
+
+	for i := range def.Steps {
+		s := &def.Steps[i]
+		var agentRef string
+		switch s.Type {
+		case consts.StepTypeAgent:
+			if s.AgentWith != nil {
+				agentRef = strings.TrimSpace(s.AgentWith.AgentRef)
+			}
+		case consts.StepTypeChat:
+			if s.ChatWith != nil {
+				agentRef = strings.TrimSpace(s.ChatWith.AgentRef)
+			}
+		}
+		if agentRef == "" {
+			continue
+		}
+
+		resolved, lErr := getAgent(agentRef)
+		if lErr != nil {
+			return nil, nil, fmt.Errorf("definition.steps[%d].with.agent_ref: %w", i, lErr)
+		}
+
+		stepObj, _ := rawSteps[i].(map[string]any)
+		withMap, _ := stepObj["with"].(map[string]any)
+		if withMap == nil {
+			withMap = make(map[string]any)
+			stepObj["with"] = withMap
+		}
+
+		// 若节点未显式覆盖 model_ref，则注入物化模型条目。
+		if curModelRef, _ := withMap["model_ref"].(string); strings.TrimSpace(curModelRef) == "" {
+			alias := "__agent_" + resolved.Key
+			modelEntry := map[string]any{
+				"provider": resolved.Provider,
+				"model":    resolved.Model,
+			}
+			if resolved.BaseURL != "" {
+				modelEntry["base_url"] = resolved.BaseURL
+			}
+			if resolved.APIKeyEnv != "" {
+				modelEntry["api_key_env"] = resolved.APIKeyEnv
+			}
+			if resolved.Temperature != nil {
+				modelEntry["temperature"] = *resolved.Temperature
+			}
+			if resolved.MaxTokens != nil {
+				modelEntry["max_tokens"] = *resolved.MaxTokens
+			}
+			modelsMap[alias] = modelEntry
+			withMap["model_ref"] = alias
+		}
+
+		// 若节点未显式覆盖 system_prompt，继承自定义 Agent 的系统提示词。
+		if curSys, _ := withMap["system_prompt"].(string); strings.TrimSpace(curSys) == "" {
+			withMap["system_prompt"] = resolved.SystemPrompt
+		}
+
+		// agent 节点未显式设置 output_format 时继承默认输出格式。
+		if s.Type == consts.StepTypeAgent {
+			if curFmt, _ := withMap["output_format"].(string); strings.TrimSpace(curFmt) == "" && resolved.DefaultOutputFormat != "" {
+				withMap["output_format"] = resolved.DefaultOutputFormat
+			}
+		}
+	}
+
+	resolvedRaw, err := json.Marshal(doc)
+	if err != nil {
+		return nil, nil, fmt.Errorf("marshal resolved definition snapshot: %w", err)
+	}
+	resolvedDef, err := ValidateDefinition(resolvedRaw)
+	if err != nil {
+		return nil, nil, err
+	}
+	return resolvedRaw, resolvedDef, nil
 }

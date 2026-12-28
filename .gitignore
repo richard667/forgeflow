@@ -3,3 +3,5 @@ coverage.out
 .env
 *.local.yaml
 .DS_Store
+web/node_modules/
+*.tsbuildinfo

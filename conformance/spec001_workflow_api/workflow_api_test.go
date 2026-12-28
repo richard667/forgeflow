@@ -267,3 +267,60 @@ func TestSpec001_B3_B4_B5_B6_E4_WorkflowCRUDLifecycle(t *testing.T) {
 
 	_ = []struct{ spec string }{{spec: "B4"}, {spec: "B5"}, {spec: "B6"}, {spec: "E4"}}
 }
+
+func TestSpec001_B7_B8_AuthLoginAndMe(t *testing.T) {
+	srv := harness.StartServer(t, "")
+
+	// E3 / 缺失字段返回 400
+	badSt, _, _ := srv.DoJSON(t, http.MethodPost, "/api/v1/auth/login", "", []byte(`{"username":"admin"}`))
+	if badSt != http.StatusBadRequest {
+		t.Fatalf("[B7] expected 400 on missing password, got %d", badSt)
+	}
+
+	// E2 / 错误凭据返回 401 + 100401
+	wrongSt, _, wrongRaw := srv.DoJSON(t, http.MethodPost, "/api/v1/auth/login", "", []byte(`{"username":"admin","password":"wrong"}`))
+	if wrongSt != http.StatusUnauthorized {
+		t.Fatalf("[E2] expected 401 on wrong password, got %d: %s", wrongSt, string(wrongRaw))
+	}
+	var wrongEnv apiEnvelope[any]
+	harness.MustDecodeJSON(t, wrongRaw, &wrongEnv)
+	if wrongEnv.Code != 100401 {
+		t.Fatalf("[E2] expected 100401, got %d", wrongEnv.Code)
+	}
+
+	// B7 / 默认开发账号登录成功签发 JWT
+	loginSt, _, loginRaw := srv.DoJSON(t, http.MethodPost, "/api/v1/auth/login", "", []byte(`{"username":"admin","password":"admin123"}`))
+	if loginSt != http.StatusOK {
+		t.Fatalf("[B7] expected 200 on login, got %d: %s", loginSt, string(loginRaw))
+	}
+	var loginEnv apiEnvelope[struct {
+		Token     string `json:"token"`
+		Username  string `json:"username"`
+		ExpiresIn int    `json:"expires_in"`
+	}]
+	harness.MustDecodeJSON(t, loginRaw, &loginEnv)
+	if loginEnv.Data.Token == "" || loginEnv.Data.Username != "admin" || loginEnv.Data.ExpiresIn <= 0 {
+		t.Fatalf("[B7] unexpected login response: %+v", loginEnv.Data)
+	}
+
+	// B8 / 使用签发的 JWT 访问 /api/v1/auth/me
+	meSt, _, meRaw := srv.DoJSON(t, http.MethodGet, "/api/v1/auth/me", loginEnv.Data.Token, nil)
+	if meSt != http.StatusOK {
+		t.Fatalf("[B8] expected 200 on /auth/me, got %d: %s", meSt, string(meRaw))
+	}
+	var meEnv apiEnvelope[struct {
+		Username string `json:"username"`
+	}]
+	harness.MustDecodeJSON(t, meRaw, &meEnv)
+	if meEnv.Data.Username != "admin" {
+		t.Fatalf("[B8] expected username admin, got %+v", meEnv.Data)
+	}
+
+	// E2 / 未鉴权访问 /api/v1/auth/me 返回 401
+	unauthMeSt, _, _ := srv.DoJSON(t, http.MethodGet, "/api/v1/auth/me", "", nil)
+	if unauthMeSt != http.StatusUnauthorized {
+		t.Fatalf("[E2] expected 401 on unauth /auth/me, got %d", unauthMeSt)
+	}
+
+	_ = []struct{ spec string }{{spec: "B7"}, {spec: "B8"}}
+}

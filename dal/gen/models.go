@@ -8,6 +8,25 @@ import (
 	"time"
 )
 
+type Agent struct {
+	ID                  int64
+	Key                 string
+	Name                string
+	Description         string
+	RoleType            string
+	Provider            string
+	Model               string
+	BaseUrl             string
+	ApiKeyEnv           string
+	Temperature         *float64
+	MaxTokens           *int32
+	SystemPrompt        string
+	DefaultOutputFormat string
+	CreatedBy           string
+	CreatedAt           time.Time
+	UpdatedAt           time.Time
+}
+
 type Workflow struct {
 	ID          int64
 	Key         string

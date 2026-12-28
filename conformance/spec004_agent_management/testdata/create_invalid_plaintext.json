@@ -1,0 +1,8 @@
+{
+  "key": "bad-plaintext",
+  "name": "明文密钥非法",
+  "provider": "anthropic",
+  "model": "claude-sonnet-4-20250514",
+  "api_key": "sk-plain-forbidden",
+  "system_prompt": "bad"
+}

@@ -1,0 +1,12 @@
+{
+  "key": "custom-reviewer",
+  "name": "自定义评审 Agent",
+  "description": "负责检查方案与产出质量",
+  "role_type": "agent",
+  "provider": "openai_compatible",
+  "model": "mock-reviewer",
+  "base_url": "__MOCK_LLM_URL__/v1",
+  "api_key_env": "TEST_AGENT_KEY",
+  "system_prompt": "你是严格的质量评审专家。",
+  "default_output_format": "json"
+}

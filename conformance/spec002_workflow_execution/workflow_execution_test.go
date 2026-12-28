@@ -333,10 +333,55 @@ func TestSpec002_B3_B4_B5_B6_B7_B8_B9_B10_B11_E4_ParallelApprovalRestartAndArtif
 		t.Fatalf("[B6/B11] expected gate=failed & final=skipped, got %+v", rejected.Steps)
 	}
 
+	// B13: 全量查询运行历史列表（不走游标分页，倒序返回全部记录）
+	st, _, listAllRaw := srv.DoJSON(t, http.MethodGet, "/api/v1/runs", token, nil)
+	if st != http.StatusOK {
+		t.Fatalf("[B13] list all runs failed: %d %s", st, string(listAllRaw))
+	}
+	var listAll apiEnvelope[struct {
+		Items []struct {
+			ID           int64  `json:"id"`
+			WorkflowID   int64  `json:"workflow_id"`
+			WorkflowKey  string `json:"workflow_key"`
+			WorkflowName string `json:"workflow_name"`
+			Status       string `json:"status"`
+		} `json:"items"`
+		Total int `json:"total"`
+	}]
+	harness.MustDecodeJSON(t, listAllRaw, &listAll)
+	if listAll.Data.Total != 2 || len(listAll.Data.Items) != 2 {
+		t.Fatalf("[B13] expected 2 runs in full history, got %+v", listAll.Data)
+	}
+	if listAll.Data.Items[0].ID != run2.Data.ID || listAll.Data.Items[1].ID != runID {
+		t.Fatalf("[B13] expected newest-first ordering (%d then %d), got %+v", run2.Data.ID, runID, listAll.Data.Items)
+	}
+	if listAll.Data.Items[0].WorkflowKey == "" || listAll.Data.Items[0].WorkflowName == "" {
+		t.Fatalf("[B13] expected workflow metadata populated, got %+v", listAll.Data.Items[0])
+	}
+
+	// B13 + E1: 按状态过滤与非法过滤参数校验
+	st, _, failedOnlyRaw := srv.DoJSON(t, http.MethodGet, fmt.Sprintf("/api/v1/runs?workflow_id=%d&status=failed", wf.Data.ID), token, nil)
+	if st != http.StatusOK {
+		t.Fatalf("[B13] filter failed runs got %d: %s", st, string(failedOnlyRaw))
+	}
+	var failedOnly apiEnvelope[struct {
+		Items []map[string]any `json:"items"`
+		Total int              `json:"total"`
+	}]
+	harness.MustDecodeJSON(t, failedOnlyRaw, &failedOnly)
+	if failedOnly.Data.Total != 1 {
+		t.Fatalf("[B13] expected 1 failed run, got %+v", failedOnly.Data)
+	}
+
+	st, _, badFilterRaw := srv.DoJSON(t, http.MethodGet, "/api/v1/runs?status=not_a_status", token, nil)
+	if st != http.StatusBadRequest {
+		t.Fatalf("[E1] expected 400 on invalid status filter, got %d: %s", st, string(badFilterRaw))
+	}
+
 	_ = []struct{ spec string }{
 		{spec: "B3"}, {spec: "B4"}, {spec: "B5"}, {spec: "B6"},
 		{spec: "B7"}, {spec: "B8"}, {spec: "B9"}, {spec: "B10"},
-		{spec: "B11"}, {spec: "E4"},
+		{spec: "B11"}, {spec: "B13"}, {spec: "E4"},
 	}
 }
 

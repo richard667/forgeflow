@@ -215,7 +215,31 @@ func (s *workflowService) Update(ctx context.Context, in UpdateInput) (Workflow,
 		return Workflow{}, errcode.InvalidParam(err.Error())
 	}
 	if in.Status == consts.WorkflowStatusActive {
-		if _, err := ir.ValidateDefinition(in.Definition); err != nil {
+		if _, _, err := ir.ResolveAgentRefs(in.Definition, func(key string) (*ir.ResolvedAgent, error) {
+			a, gErr := dal.Get().GetAgentByKey(ctx, key)
+			if gErr != nil {
+				if errors.Is(gErr, pgx.ErrNoRows) {
+					return nil, fmt.Errorf("agent %q not found", key)
+				}
+				return nil, gErr
+			}
+			var maxTok *int
+			if a.MaxTokens != nil {
+				v := int(*a.MaxTokens)
+				maxTok = &v
+			}
+			return &ir.ResolvedAgent{
+				Key:                 a.Key,
+				Provider:            a.Provider,
+				Model:               a.Model,
+				BaseURL:             a.BaseUrl,
+				APIKeyEnv:           a.ApiKeyEnv,
+				Temperature:         a.Temperature,
+				MaxTokens:           maxTok,
+				SystemPrompt:        a.SystemPrompt,
+				DefaultOutputFormat: a.DefaultOutputFormat,
+			}, nil
+		}); err != nil {
 			return Workflow{}, errcode.InvalidParam(err.Error())
 		}
 	}

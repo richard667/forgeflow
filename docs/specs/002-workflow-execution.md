@@ -51,9 +51,10 @@ Implemented
 - **B10**: `type = "command"` 节点在工作目录中执行 `with.cmd`（支持注入 `with.env`），捕获 `stdout`/`stderr` 与进程退出码 `exit_code`。退出码为 `0` 且 `outputs` 中声明的 `from = "file"` 产物均存在时置为 `succeeded`；非 `0` 或超时时按 `retry` 重试，耗尽后置为 `failed`。
 - **B11**: 遇到 `type = "approval"` 节点时，将该 `StepRun` 置为 `waiting_approval` 并按 B5 规则更新 `Run` 状态；调用 `POST /api/v1/runs/:id/steps/:step_key/approve`（需 Bearer JWT，请求体中 `approved` 为必填 `bool`，`comment` 为可选 `string`）后：同意则节点置为 `succeeded` 并恢复调度下游；拒绝则节点置为 `failed` 并按 B6 跳过下游、结束 `Run`。
 - **B12**: `POST /api/v1/runs/:id/cancel`（需 Bearer JWT）可取消处于 `pending`、`running`、`waiting_approval` 或 `waiting_input` 的执行实例：立即中止所有在途子进程与外部调用，将 `Run` 与未完成节点置为 `cancelled`，已记录日志与历史产物保留可读。
+- **B13**: `GET /api/v1/runs`（需 Bearer JWT）支持可选过滤 `workflow_id`（正整数）与 `status`（合法 Run 状态字符串），不采用游标分页，按 `(created_at DESC, id DESC)` 一次性返回所有匹配运行历史记录 `items`（空结果必须为 `[]` 而非 `null`，每条含 `id`、`workflow_id`、`workflow_key`、`workflow_name`、`workflow_version`、`status`、`trigger_type`、`triggered_by`、`started_at`、`finished_at`、`created_at`）与 `total`，交由调用方按页码与页大小本地分页。
 
 ## Errors
-- **E1**: 尝试触发 `draft` 或 `archived` 状态的 Workflow 模板、传入非法 `trigger_type`、或缺失工作流引用的 `${params.<k>}` 参数时，返回 HTTP `400` 及业务错误码 `100400`。
+- **E1**: 尝试触发 `draft` 或 `archived` 状态的 Workflow 模板、传入非法 `trigger_type`、缺失工作流引用的 `${params.<k>}` 参数、或 `GET /api/v1/runs` 传入非法 `workflow_id` / `status` 过滤条件时，返回 HTTP `400` 及业务错误码 `100400`。
 - **E2**: 发布为 `active` 或触发执行时发现非法 `definition`（缺失 `steps`、`key` 重复、未知 `type`、环依赖、引用不存在的 `depends_on`、引用非上游输出、非法 `outputs` 声明或存在绝对路径/`..` 路径穿越）时，拒绝执行并返回 HTTP `400` 及业务错误码 `100400`（指明字段路径与原因）；审批接口缺失必填 `approved` 字段时同样返回 HTTP `400`（`100400`）。
 - **E3**: 调用 `/api/v1/workflows/:id/runs` 或 `/api/v1/runs/*` 未携带有效 Bearer JWT 时，返回 HTTP `401` 及业务错误码 `100401`；查询或操作不存在的 Workflow / Run / Step / Artifact 时返回 HTTP `404` 及业务错误码 `100404`。
 - **E4**: 对终态（`succeeded` / `failed` / `cancelled`）实例执行审批或取消，或对非 `waiting_approval` 步骤执行审批时，返回 HTTP `409` 及业务错误码 `100409`。

@@ -52,6 +52,7 @@ func RegisterRoutes(r gin.IRouter) {
 	wfGroup.POST("/:id/runs", CreateRun)
 
 	runGroup := r.Group("/api/v1/runs", middleware.Authn())
+	runGroup.GET("", ListRuns)
 	runGroup.GET("/:id", GetRun)
 	runGroup.GET("/:id/steps/:step_key/logs", GetStepLogs)
 	runGroup.GET("/:id/artifacts/*path", GetArtifact)
@@ -99,6 +100,37 @@ func CreateRun(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusCreated, common.OK(reqID, detail))
+}
+
+// ListRuns 按创建时间倒序一次性返回全部运行历史记录（供前端本地分页，Spec 002 B13）。
+func ListRuns(c *gin.Context) {
+	ctx := c.Request.Context()
+	reqID := logger.RequestIDFromContext(ctx)
+
+	var filter runsvc.RunListFilter
+	if rawWFID := strings.TrimSpace(c.Query("workflow_id")); rawWFID != "" {
+		wfID, err := strconv.ParseInt(rawWFID, 10, 64)
+		if err != nil || wfID <= 0 {
+			writeError(c, errcode.InvalidParam("invalid workflow_id"))
+			return
+		}
+		filter.WorkflowID = &wfID
+	}
+	if rawStatus := strings.TrimSpace(c.Query("status")); rawStatus != "" {
+		st, err := consts.ParseRunStatus(rawStatus)
+		if err != nil {
+			writeError(c, errcode.InvalidParam(err.Error()))
+			return
+		}
+		filter.Status = &st
+	}
+
+	res, err := service.Get().Run.ListRuns(ctx, filter)
+	if err != nil {
+		writeError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, common.OK(reqID, res))
 }
 
 // GetRun 查询执行实例与所有步骤详情。

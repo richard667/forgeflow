@@ -11,11 +11,15 @@ import (
 type Querier interface {
 	CancelIncompleteStepRuns(ctx context.Context, runID int64) error
 	CompareAndSwapStepStatus(ctx context.Context, arg CompareAndSwapStepStatusParams) (WorkflowStepRun, error)
+	CreateAgent(ctx context.Context, arg CreateAgentParams) (Agent, error)
 	CreateChatMessage(ctx context.Context, arg CreateChatMessageParams) (WorkflowChatMessage, error)
 	CreateRun(ctx context.Context, arg CreateRunParams) (WorkflowRun, error)
 	CreateStepRun(ctx context.Context, arg CreateStepRunParams) (WorkflowStepRun, error)
 	CreateWorkflow(ctx context.Context, arg CreateWorkflowParams) (Workflow, error)
+	DeleteAgent(ctx context.Context, id int64) (int64, error)
 	DeleteWorkflow(ctx context.Context, id int64) (int64, error)
+	GetAgentByID(ctx context.Context, id int64) (Agent, error)
+	GetAgentByKey(ctx context.Context, key string) (Agent, error)
 	GetLatestDraftSpec(ctx context.Context, arg GetLatestDraftSpecParams) (*string, error)
 	GetLatestStepAttempt(ctx context.Context, arg GetLatestStepAttemptParams) (WorkflowStepAttempt, error)
 	GetLatestStepAttemptByRevision(ctx context.Context, arg GetLatestStepAttemptByRevisionParams) (WorkflowStepAttempt, error)
@@ -31,6 +35,7 @@ type Querier interface {
 	MarkOrphanRunsFailed(ctx context.Context, errorMessage *string) error
 	MarkOrphanStepRunsFailed(ctx context.Context, errorMessage *string) error
 	ResetStepRunForRevision(ctx context.Context, arg ResetStepRunForRevisionParams) error
+	UpdateAgent(ctx context.Context, arg UpdateAgentParams) (Agent, error)
 	UpdateRunState(ctx context.Context, arg UpdateRunStateParams) (WorkflowRun, error)
 	UpdateRunWorkspace(ctx context.Context, arg UpdateRunWorkspaceParams) error
 	UpdateStepRunState(ctx context.Context, arg UpdateStepRunStateParams) (WorkflowStepRun, error)

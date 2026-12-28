@@ -34,11 +34,12 @@ type DatabaseConfig struct {
 	MaxConns int32  `yaml:"max_conns"`
 }
 
-// AuthConfig 定义 JWT 鉴权配置。
+// AuthConfig 定义 JWT 鉴权与登录账号配置。
 type AuthConfig struct {
-	JWTSecret   string `yaml:"jwt_secret"`
-	JWTIssuer   string `yaml:"jwt_issuer"`
-	JWTTTLHours int    `yaml:"jwt_ttl_hours"`
+	JWTSecret   string            `yaml:"jwt_secret"`
+	JWTIssuer   string            `yaml:"jwt_issuer"`
+	JWTTTLHours int               `yaml:"jwt_ttl_hours"`
+	Users       map[string]string `yaml:"users"`
 }
 
 // ReadTimeout 返回 HTTP 读超时。
@@ -135,6 +136,12 @@ func applyEnvOverrides(c *Config) {
 	if v := os.Getenv("FORGEFLOW_JWT_SECRET"); v != "" {
 		c.Auth.JWTSecret = v
 	}
+	if u, p := os.Getenv("FORGEFLOW_ADMIN_USER"), os.Getenv("FORGEFLOW_ADMIN_PASSWORD"); u != "" && p != "" {
+		if c.Auth.Users == nil {
+			c.Auth.Users = make(map[string]string)
+		}
+		c.Auth.Users[u] = p
+	}
 }
 
 func applyDefaults(c *Config) {
@@ -155,5 +162,10 @@ func applyDefaults(c *Config) {
 	}
 	if c.Auth.JWTTTLHours <= 0 {
 		c.Auth.JWTTTLHours = 24
+	}
+	if len(c.Auth.Users) == 0 && c.Env != "prod" {
+		c.Auth.Users = map[string]string{
+			"admin": "admin123",
+		}
 	}
 }

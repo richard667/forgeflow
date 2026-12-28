@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	sq "github.com/Masterminds/squirrel"
 	"github.com/jackc/pgx/v5"
 	"github.com/richard667/forgeflow/consts"
 	"github.com/richard667/forgeflow/consts/errcode"
@@ -151,9 +152,38 @@ type PushBackAction struct {
 	Comments      string
 }
 
+// RunListFilter 定义全量运行历史查询的可选过滤条件（Spec 002 B13）。
+type RunListFilter struct {
+	WorkflowID *int64
+	Status     *consts.RunStatus
+}
+
+// RunSummary 表示运行历史列表中的单条摘要记录。
+type RunSummary struct {
+	ID              int64      `json:"id"`
+	WorkflowID      int64      `json:"workflow_id"`
+	WorkflowKey     string     `json:"workflow_key"`
+	WorkflowName    string     `json:"workflow_name"`
+	WorkflowVersion int32      `json:"workflow_version"`
+	Status          string     `json:"status"`
+	TriggerType     string     `json:"trigger_type"`
+	TriggeredBy     string     `json:"triggered_by"`
+	ErrorMessage    *string    `json:"error_message,omitempty"`
+	StartedAt       *time.Time `json:"started_at,omitempty"`
+	FinishedAt      *time.Time `json:"finished_at,omitempty"`
+	CreatedAt       time.Time  `json:"created_at"`
+}
+
+// RunListResult 表示一次性返回的运行历史全量列表结果（供前端本地分页）。
+type RunListResult struct {
+	Items []RunSummary `json:"items"`
+	Total int          `json:"total"`
+}
+
 // RunService 定义工作流执行实例领域服务接口。
 type RunService interface {
 	CreateRun(ctx context.Context, in CreateRunInput) (RunDetail, error)
+	ListRuns(ctx context.Context, filter RunListFilter) (RunListResult, error)
 	GetRun(ctx context.Context, runID int64) (RunDetail, error)
 	GetStepLogs(ctx context.Context, runID int64, stepKey string, revision, attempt *int32) (StepLogsDetail, error)
 	ReadArtifact(ctx context.Context, runID int64, relPath string) (ArtifactContent, error)
@@ -290,7 +320,31 @@ func (s *runService) CreateRun(ctx context.Context, in CreateRunInput) (RunDetai
 		return RunDetail{}, errcode.InvalidParam("only active workflow can be triggered")
 	}
 
-	def, err := ir.ValidateDefinition(wf.Definition)
+	resolvedSnapshot, def, err := ir.ResolveAgentRefs(wf.Definition, func(key string) (*ir.ResolvedAgent, error) {
+		a, gErr := dal.Get().GetAgentByKey(ctx, key)
+		if gErr != nil {
+			if errors.Is(gErr, pgx.ErrNoRows) {
+				return nil, fmt.Errorf("agent %q not found", key)
+			}
+			return nil, gErr
+		}
+		var maxTok *int
+		if a.MaxTokens != nil {
+			v := int(*a.MaxTokens)
+			maxTok = &v
+		}
+		return &ir.ResolvedAgent{
+			Key:                 a.Key,
+			Provider:            a.Provider,
+			Model:               a.Model,
+			BaseURL:             a.BaseUrl,
+			APIKeyEnv:           a.ApiKeyEnv,
+			Temperature:         a.Temperature,
+			MaxTokens:           maxTok,
+			SystemPrompt:        a.SystemPrompt,
+			DefaultOutputFormat: a.DefaultOutputFormat,
+		}, nil
+	})
 	if err != nil {
 		return RunDetail{}, errcode.InvalidParam(err.Error())
 	}
@@ -316,7 +370,7 @@ func (s *runService) CreateRun(ctx context.Context, in CreateRunInput) (RunDetai
 			TriggerType:        int16(in.TriggerType),
 			TriggeredBy:        in.TriggeredBy,
 			Params:             paramsRaw,
-			DefinitionSnapshot: wf.Definition,
+			DefinitionSnapshot: resolvedSnapshot,
 			WorkspaceDir:       def.Workspace,
 			Outputs:            []byte(`{}`),
 		})
@@ -378,6 +432,86 @@ func (s *runService) CreateRun(ctx context.Context, in CreateRunInput) (RunDetai
 
 	s.scheduleAsync(createdRun.ID)
 	return toRunDetail(createdRun, createdSteps), nil
+}
+
+// ListRuns 按 (created_at DESC, id DESC) 一次性返回全部匹配运行历史记录（Spec 002 B13）。
+func (s *runService) ListRuns(ctx context.Context, filter RunListFilter) (RunListResult, error) {
+	pool := dal.Pool()
+	if pool == nil {
+		return RunListResult{}, errcode.ServiceUnavailable("database pool not initialized", nil)
+	}
+
+	psql := sq.StatementBuilder.PlaceholderFormat(sq.Dollar)
+	qb := psql.Select(
+		"r.id",
+		"r.workflow_id",
+		"w.key",
+		"w.name",
+		"r.workflow_version",
+		"r.status",
+		"r.trigger_type",
+		"r.triggered_by",
+		"r.error_message",
+		"r.started_at",
+		"r.finished_at",
+		"r.created_at",
+	).From("workflow_runs r").
+		Join("workflows w ON w.id = r.workflow_id")
+
+	if filter.WorkflowID != nil {
+		qb = qb.Where(sq.Eq{"r.workflow_id": *filter.WorkflowID})
+	}
+	if filter.Status != nil {
+		qb = qb.Where(sq.Eq{"r.status": int16(*filter.Status)})
+	}
+	qb = qb.OrderBy("r.created_at DESC", "r.id DESC")
+
+	querySQL, args, err := qb.ToSql()
+	if err != nil {
+		return RunListResult{}, fmt.Errorf("build list runs sql: %w", err)
+	}
+
+	rows, err := pool.Query(ctx, querySQL, args...)
+	if err != nil {
+		return RunListResult{}, fmt.Errorf("query runs: %w", err)
+	}
+	defer rows.Close()
+
+	items := make([]RunSummary, 0)
+	for rows.Next() {
+		var (
+			rec         RunSummary
+			rawStatus   int16
+			rawTrigType int16
+		)
+		if err := rows.Scan(
+			&rec.ID,
+			&rec.WorkflowID,
+			&rec.WorkflowKey,
+			&rec.WorkflowName,
+			&rec.WorkflowVersion,
+			&rawStatus,
+			&rawTrigType,
+			&rec.TriggeredBy,
+			&rec.ErrorMessage,
+			&rec.StartedAt,
+			&rec.FinishedAt,
+			&rec.CreatedAt,
+		); err != nil {
+			return RunListResult{}, fmt.Errorf("scan run summary row: %w", err)
+		}
+		rec.Status = consts.RunStatus(rawStatus).String()
+		rec.TriggerType = consts.TriggerType(rawTrigType).String()
+		items = append(items, rec)
+	}
+	if err := rows.Err(); err != nil {
+		return RunListResult{}, fmt.Errorf("iterate run summary rows: %w", err)
+	}
+
+	return RunListResult{
+		Items: items,
+		Total: len(items),
+	}, nil
 }
 
 // GetRun 查询执行实例及其所有步骤详情（Spec 002 B7）。

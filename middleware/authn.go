@@ -2,6 +2,7 @@ package middleware
 
 import (
 	"context"
+	"crypto/subtle"
 	"errors"
 	"fmt"
 	"net/http"
@@ -25,6 +26,19 @@ const userIDKey authCtxKey = "auth_user_id"
 type Claims struct {
 	UserID string `json:"uid"`
 	jwt.RegisteredClaims
+}
+
+// VerifyCredentials 校验登录用户名与密码是否匹配服务端配置（常量时间比对防时序攻击）。
+func VerifyCredentials(username, password string) bool {
+	u := strings.TrimSpace(username)
+	if u == "" || password == "" {
+		return false
+	}
+	expected, ok := config.Get().Auth.Users[u]
+	if !ok || expected == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(password), []byte(expected)) == 1
 }
 
 // GenerateToken 签发 HS256 JWT，供登录接口与测试使用。
