@@ -1,0 +1,159 @@
+package config
+
+import (
+	"fmt"
+	"os"
+	"sync"
+	"time"
+
+	"gopkg.in/yaml.v3"
+)
+
+// Config 定义 forgeflow 全局配置结构（固定使用 YAML + 环境变量覆盖敏感项）。
+type Config struct {
+	Env      string         `yaml:"env"`
+	Server   ServerConfig   `yaml:"server"`
+	Database DatabaseConfig `yaml:"database"`
+	Auth     AuthConfig     `yaml:"auth"`
+}
+
+// ServerConfig 定义 HTTP 服务与单副本限流/超时参数。
+type ServerConfig struct {
+	Addr               string  `yaml:"addr"`
+	ReadTimeoutSec     int     `yaml:"read_timeout_sec"`
+	WriteTimeoutSec    int     `yaml:"write_timeout_sec"`
+	RequestTimeoutSec  int     `yaml:"request_timeout_sec"`
+	ShutdownTimeoutSec int     `yaml:"shutdown_timeout_sec"`
+	RateLimitRPS       float64 `yaml:"rate_limit_rps"`
+	RateLimitBurst     int     `yaml:"rate_limit_burst"`
+}
+
+// DatabaseConfig 定义 PostgreSQL 连接池配置。
+type DatabaseConfig struct {
+	DSN      string `yaml:"dsn"`
+	MaxConns int32  `yaml:"max_conns"`
+}
+
+// AuthConfig 定义 JWT 鉴权配置。
+type AuthConfig struct {
+	JWTSecret   string `yaml:"jwt_secret"`
+	JWTIssuer   string `yaml:"jwt_issuer"`
+	JWTTTLHours int    `yaml:"jwt_ttl_hours"`
+}
+
+// ReadTimeout 返回 HTTP 读超时。
+func (s ServerConfig) ReadTimeout() time.Duration {
+	if s.ReadTimeoutSec <= 0 {
+		return 15 * time.Second
+	}
+	return time.Duration(s.ReadTimeoutSec) * time.Second
+}
+
+// WriteTimeout 返回 HTTP 写超时。
+func (s ServerConfig) WriteTimeout() time.Duration {
+	if s.WriteTimeoutSec <= 0 {
+		return 30 * time.Second
+	}
+	return time.Duration(s.WriteTimeoutSec) * time.Second
+}
+
+// RequestTimeout 返回单请求上下文超时。
+func (s ServerConfig) RequestTimeout() time.Duration {
+	if s.RequestTimeoutSec <= 0 {
+		return 20 * time.Second
+	}
+	return time.Duration(s.RequestTimeoutSec) * time.Second
+}
+
+// ShutdownTimeout 返回优雅关闭超时。
+func (s ServerConfig) ShutdownTimeout() time.Duration {
+	if s.ShutdownTimeoutSec <= 0 {
+		return 10 * time.Second
+	}
+	return time.Duration(s.ShutdownTimeoutSec) * time.Second
+}
+
+var (
+	once sync.Once
+	cfg  *Config
+)
+
+// Init 加载 YAML 配置文件并应用环境变量覆盖。启动期配置错误允许直接 panic。
+func Init(path string) {
+	once.Do(func() {
+		loaded, err := load(path)
+		if err != nil {
+			panic(err)
+		}
+		cfg = loaded
+	})
+}
+
+// Get 获取全局配置单例；未 Init 时返回 nil。
+func Get() *Config { return cfg }
+
+// SetForTest 仅用于单元测试替换全局配置，返回恢复函数（defer reset()）。
+// 使用该函数的单测不要开启 t.Parallel()。
+func SetForTest(mock *Config) (reset func()) {
+	prev := cfg
+	cfg = mock
+	return func() { cfg = prev }
+}
+
+func load(path string) (*Config, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read config file %s: %w", path, err)
+	}
+	var c Config
+	if err := yaml.Unmarshal(data, &c); err != nil {
+		return nil, fmt.Errorf("unmarshal config yaml: %w", err)
+	}
+
+	applyEnvOverrides(&c)
+	applyDefaults(&c)
+
+	if c.Database.DSN == "" {
+		return nil, fmt.Errorf("database.dsn is required")
+	}
+	if c.Auth.JWTSecret == "" {
+		return nil, fmt.Errorf("auth.jwt_secret (or FORGEFLOW_JWT_SECRET) is required")
+	}
+	return &c, nil
+}
+
+func applyEnvOverrides(c *Config) {
+	if v := os.Getenv("FORGEFLOW_ENV"); v != "" {
+		c.Env = v
+	}
+	if v := os.Getenv("FORGEFLOW_SERVER_ADDR"); v != "" {
+		c.Server.Addr = v
+	}
+	if v := os.Getenv("FORGEFLOW_DB_DSN"); v != "" {
+		c.Database.DSN = v
+	}
+	if v := os.Getenv("FORGEFLOW_JWT_SECRET"); v != "" {
+		c.Auth.JWTSecret = v
+	}
+}
+
+func applyDefaults(c *Config) {
+	if c.Env == "" {
+		c.Env = "dev"
+	}
+	if c.Server.Addr == "" {
+		c.Server.Addr = ":8080"
+	}
+	if c.Server.RateLimitRPS <= 0 {
+		c.Server.RateLimitRPS = 100
+	}
+	if c.Server.RateLimitBurst <= 0 {
+		c.Server.RateLimitBurst = 200
+	}
+	if c.Auth.JWTIssuer == "" {
+		c.Auth.JWTIssuer = "forgeflow"
+	}
+	if c.Auth.JWTTTLHours <= 0 {
+		c.Auth.JWTTTLHours = 24
+	}
+}

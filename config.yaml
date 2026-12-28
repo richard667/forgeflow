@@ -1,0 +1,21 @@
+# 本地开发默认配置；生产环境敏感项必须通过环境变量覆盖：
+# FORGEFLOW_ENV / FORGEFLOW_SERVER_ADDR / FORGEFLOW_DB_DSN / FORGEFLOW_JWT_SECRET
+env: dev
+
+server:
+  addr: ":8080"
+  read_timeout_sec: 15
+  write_timeout_sec: 30
+  request_timeout_sec: 20
+  shutdown_timeout_sec: 10
+  rate_limit_rps: 100
+  rate_limit_burst: 200
+
+database:
+  dsn: "postgres://postgres:postgres@127.0.0.1:5433/forgeflow?sslmode=disable"
+  max_conns: 20
+
+auth:
+  jwt_secret: "" # 必须通过 FORGEFLOW_JWT_SECRET 注入，或仅在本地非 prod 临时覆盖
+  jwt_issuer: "forgeflow"
+  jwt_ttl_hours: 24

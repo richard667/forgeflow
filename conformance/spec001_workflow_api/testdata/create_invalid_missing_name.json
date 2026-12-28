@@ -1,0 +1,7 @@
+{
+  "key": "invalid-missing-name",
+  "description": "缺少必填 name 字段",
+  "definition": {
+    "stages": []
+  }
+}

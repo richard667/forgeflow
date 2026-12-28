@@ -1,0 +1,52 @@
+# Spec: Workflow 模板管理与健康检查 HTTP API
+
+## Status
+Partially implemented (B1-B6 与 E1-E4 已实现并编写黑盒契约测试，待接入 PostgreSQL 环境执行验证)
+
+## Scope
+本 spec 定义 forgeflow 的服务探针接口与 Workflow 模板（定义）管理 HTTP API 的可观察契约，包括路由、鉴权、请求校验、响应壳、cursor 分页与错误码语义。
+
+**不定义**：
+- Workflow 实际触发执行、DAG 节点调度与状态机流转（见 [002-workflow-execution.md](002-workflow-execution.md)）。
+- 内部数据库索引实现、日志措辞与代码组织细节。
+- 多副本分布式限流与跨节点缓存失效机制（当前为单副本架构）。
+
+## Goal
+为研发团队提供稳定、类型明确且向后兼容的 Workflow 模板管理接口，以及可被部署平台探活的 liveness/readiness 探针。
+
+## Behavior
+- **B1**: `GET /healthz` 无需鉴权，服务进程存活时返回 HTTP `200` 及 `{ "code": 0, "message": "ok", "request_id": "...", "data": { "status": "alive" } }`。
+- **B2**: `GET /readyz` 无需鉴权，数据库连接可用时返回 HTTP `200` 及 `data.status = "ready"`。
+- **B3**: `POST /api/v1/workflows` 携带有效 Bearer JWT 与合法 JSON 请求体（含唯一 `key`、非空 `name`、合法 `definition`）时，创建初始状态为 `draft`、版本为 `1` 的 Workflow 模板，返回 HTTP `201` 及包含 `id`、`key`、`status`、`version`、`created_at` 的 DTO。
+- **B4**: `GET /api/v1/workflows/:id` 携带有效 Bearer JWT 查询已存在模板时，返回 HTTP `200` 及完整模板 DTO（响应头与响应体均携带一致的 `request_id`）。
+- **B5**: `GET /api/v1/workflows` 支持可选过滤（`status`、`keyword`）与 keyset cursor 分页（`cursor`、`limit`），按 `(created_at DESC, id DESC)` 严格排序，返回 `items`（空结果必须为 `[]` 而非 `null`）与 `next_cursor`。
+- **B6**: `PUT /api/v1/workflows/:id` 更新模板名称、描述、状态或 `definition` 时，`version` 自增 1 并返回 HTTP `200` 与更新后的 DTO。
+
+## Errors
+- **E1**: `GET /readyz` 在数据库连接不可用时返回 HTTP `503` 及业务错误码 `100503`（Service Unavailable）。
+- **E2**: 调用 `/api/v1/workflows*` 未携带或携带无效/过期 Bearer JWT 时，返回 HTTP `401` 及业务错误码 `100401`。
+- **E3**: 创建/更新 Workflow 时缺失必填字段（如 `key`、`name`）或 `definition` 非合法 JSON 对象时，返回 HTTP `400` 及业务错误码 `100400`。
+- **E4**: 查询或更新不存在的 Workflow ID 时，返回 HTTP `404` 及业务错误码 `100404`；创建重复 `key` 时返回 HTTP `409` 及业务错误码 `100409`。
+
+## Examples
+创建 Workflow 模板请求（静态样例见 `conformance/spec001_workflow_api/testdata/create_valid.json`）：
+```json
+{
+  "key": "backend-release",
+  "name": "后端服务发布流程",
+  "description": "代码检查 -> 单测 -> 人工审批 -> 生产发布",
+  "definition": {
+    "stages": [
+      { "key": "ci", "name": "CI 检查", "type": "task" },
+      { "key": "approve", "name": "发布审批", "type": "approval", "depends_on": ["ci"] },
+      { "key": "deploy", "name": "生产部署", "type": "task", "depends_on": ["approve"] }
+    ]
+  }
+}
+```
+
+## Conformance
+- [workflow_api_test.go](../../conformance/spec001_workflow_api/workflow_api_test.go)
+
+## Related Specs
+- [002-workflow-execution.md](002-workflow-execution.md)

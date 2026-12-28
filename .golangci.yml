@@ -1,0 +1,23 @@
+run:
+  timeout: 5m
+
+linters:
+  enable:
+    - errcheck
+    - govet
+    - ineffassign
+    - revive
+    - staticcheck
+    - unused
+
+linters-settings:
+  revive:
+    rules:
+      - name: exported
+      - name: unexported-return
+      - name: error-strings
+      - name: context-as-argument
+
+issues:
+  exclude-dirs:
+    - dal/gen

@@ -1,0 +1,5 @@
+{
+  "key": "invalid-definition",
+  "name": "非法 definition 类型",
+  "definition": ["not-an-object"]
+}

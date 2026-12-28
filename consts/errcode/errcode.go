@@ -1,0 +1,86 @@
+package errcode
+
+import (
+	"errors"
+	"net/http"
+)
+
+// 业务错误码定义（按模块分段，统一在此管理）。
+const (
+	CodeOK                 = 0
+	CodeInvalidParam       = 100400
+	CodeUnauthorized       = 100401
+	CodeForbidden          = 100403
+	CodeNotFound           = 100404
+	CodeConflict           = 100409
+	CodeTooManyRequests    = 100429
+	CodeInternal           = 100500
+	CodeServiceUnavailable = 100503
+	CodeGatewayTimeout     = 100504
+)
+
+// Error 表示携带业务错误码与对应 HTTP 状态码的领域错误。
+type Error struct {
+	Code       int
+	HTTPStatus int
+	Message    string
+	Err        error
+}
+
+// Error 实现 error 接口。
+func (e *Error) Error() string {
+	if e.Err != nil {
+		return e.Message + ": " + e.Err.Error()
+	}
+	return e.Message
+}
+
+// Unwrap 支持 errors.Is 与 errors.As 解包底层原因。
+func (e *Error) Unwrap() error { return e.Err }
+
+// New 构造不带底层包装的业务错误。
+func New(code, httpStatus int, msg string) *Error {
+	return &Error{Code: code, HTTPStatus: httpStatus, Message: msg}
+}
+
+// Wrap 构造包装底层错误的业务错误。
+func Wrap(code, httpStatus int, msg string, err error) *Error {
+	return &Error{Code: code, HTTPStatus: httpStatus, Message: msg, Err: err}
+}
+
+// 预定义常用业务错误构造函数。
+func InvalidParam(msg string) *Error {
+	return New(CodeInvalidParam, http.StatusBadRequest, msg)
+}
+
+// Unauthorized 返回鉴权失败错误。
+func Unauthorized(msg string) *Error {
+	return New(CodeUnauthorized, http.StatusUnauthorized, msg)
+}
+
+// NotFound 返回资源不存在错误。
+func NotFound(msg string) *Error {
+	return New(CodeNotFound, http.StatusNotFound, msg)
+}
+
+// Conflict 返回资源冲突错误。
+func Conflict(msg string) *Error {
+	return New(CodeConflict, http.StatusConflict, msg)
+}
+
+// ServiceUnavailable 返回服务未就绪错误。
+func ServiceUnavailable(msg string, err error) *Error {
+	return Wrap(CodeServiceUnavailable, http.StatusServiceUnavailable, msg, err)
+}
+
+// FromError 从任意 error 提取业务错误；非业务错误统一映射为 500 内部错误。
+func FromError(err error) *Error {
+	if err == nil {
+		return nil
+	}
+	var bizErr *Error
+	if errors.As(err, &bizErr) {
+		return bizErr
+	}
+	return Wrap(CodeInternal, http.StatusInternalServerError, "internal server error", err)
+}

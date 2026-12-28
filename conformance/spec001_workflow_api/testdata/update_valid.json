@@ -1,0 +1,13 @@
+{
+  "name": "后端服务发布流程 v2",
+  "description": "增加灰度验证阶段",
+  "status": "active",
+  "definition": {
+    "stages": [
+      { "key": "ci", "name": "CI 检查", "type": "task" },
+      { "key": "canary", "name": "灰度发布", "type": "task", "depends_on": ["ci"] },
+      { "key": "approve", "name": "全量审批", "type": "approval", "depends_on": ["canary"] },
+      { "key": "deploy", "name": "生产全量", "type": "task", "depends_on": ["approve"] }
+    ]
+  }
+}
