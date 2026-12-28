@@ -345,7 +345,7 @@ func (e *agentExecutor) Execute(ctx context.Context, ec *StepExecContext) StepEx
 				ec.Attempt = attemptNum
 				return StepExecResult{Status: consts.StepStatusFailed, ErrorMessage: fmt.Sprintf("render output_file: %v", rErr)}
 			}
-			fullOut, cleanedOut, pErr := ir.ResolveWorkspacePath(ec.WorkspaceDir, renderedOut)
+			fullOut, cleanedOut, pErr := ir.ResolveWorkspaceWritePath(ec.WorkspaceDir, renderedOut)
 			if pErr != nil {
 				ec.Attempt = attemptNum
 				return StepExecResult{Status: consts.StepStatusFailed, ErrorMessage: fmt.Sprintf("resolve output_file: %v", pErr)}
@@ -609,6 +609,17 @@ func (s *runService) handlePushBack(
 		logger.Error(ctx, "push_back transaction failed", zap.Int64("run_id", runRow.ID), zap.Error(err))
 		return false
 	}
+
+	// F03: 立即取消所有被重置下游步骤的旧修订本地协程并从 inFlight 摘除，防止与并行步骤触发永久死锁。
+	ctrl := s.getOrCreateController(runRow.ID)
+	ctrl.mu.Lock()
+	for _, dk := range descKeys {
+		if fl, ok := ctrl.inFlight[dk]; ok && fl.revision < newRev {
+			fl.cancel()
+			delete(ctrl.inFlight, dk)
+		}
+	}
+	ctrl.mu.Unlock()
 
 	// R09: 使用独立预算上下文尝试生成澄清追问（支持 model_ref 与 assistant_ref），失败不回滚已提交的打回状态。
 	if targetDef, ok := def.StepMap[pb.TargetStepKey]; ok && targetDef.ChatWith != nil {

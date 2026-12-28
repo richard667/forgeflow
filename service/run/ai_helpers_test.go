@@ -1,12 +1,17 @@
 package run
 
 import (
+	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/richard667/forgeflow/consts/errcode"
+	"github.com/richard667/forgeflow/pkg/llm"
 	"github.com/richard667/forgeflow/pkg/proxy"
+	assistantsvc "github.com/richard667/forgeflow/service/assistant"
 	"github.com/richard667/forgeflow/service/ir"
 )
 
@@ -117,5 +122,107 @@ func TestIsCLIAgentChat_R02LegacySnapshotCompatibility(t *testing.T) {
 	}
 	if !isCLIAgentChat(modern) {
 		t.Fatalf("expected modern CLI agent snapshot to use CLI worker branch")
+	}
+}
+
+func TestResolveLLMRequestForStep_F05NoDuplicateAssistantSystemPrompt(t *testing.T) {
+	t.Setenv("TEST_ASST_KEY", "sk-f05-test")
+	prevResolver := resolveAssistantRuntime
+	defer func() { resolveAssistantRuntime = prevResolver }()
+
+	resolveAssistantRuntime = func(_ context.Context, key string) (assistantsvc.RuntimeConfig, error) {
+		return assistantsvc.RuntimeConfig{
+			Assistant:   assistantsvc.Assistant{Key: key, APIKeyEnv: "TEST_ASST_KEY"},
+			APIKeyPlain: "sk-decrypted-f05",
+		}, nil
+	}
+
+	raw := json.RawMessage(`{
+		"schema_version": "v1",
+		"steps": [
+			{
+				"key": "clarify",
+				"name": "Clarify",
+				"type": "chat",
+				"with": {
+					"assistant_ref": "req-helper",
+					"output_file": "artifacts/spec.md"
+				}
+			}
+		]
+	}`)
+	composedSys := "You are the platform assistant.\n\n### Skill: Grill Me\nAsk deep questions."
+	_, def, err := ir.ResolveWorkflowBindings(
+		raw,
+		nil,
+		nil,
+		func(key string) (*ir.ResolvedAssistantMeta, error) {
+			return &ir.ResolvedAssistantMeta{
+				Key:          key,
+				Name:         "Helper",
+				Provider:     "openai_compatible",
+				Model:        "gpt-4o-mini",
+				APIKeyEnv:    "TEST_ASST_KEY",
+				SystemPrompt: composedSys,
+			}, nil
+		},
+	)
+	if err != nil {
+		t.Fatalf("ResolveWorkflowBindings failed: %v", err)
+	}
+
+	cw := def.Steps[0].ChatWith
+	if cw.SystemPrompt != "" {
+		t.Fatalf("[F05] expected with.system_prompt to remain empty when frozen in def.Assistants, got %q", cw.SystemPrompt)
+	}
+
+	// 1. Fresh snapshot with chatFormatInstruction
+	req, err := resolveLLMRequestForStep(context.Background(), def, cw.ModelRef, cw.AssistantRef, cw.SystemPrompt+chatFormatInstruction, []llm.Message{
+		{Role: "user", Content: "hi"},
+	}, false)
+	if err != nil {
+		t.Fatalf("resolveLLMRequestForStep failed: %v", err)
+	}
+	if cnt := strings.Count(req.System, "### Skill: Grill Me"); cnt != 1 {
+		t.Fatalf("[F05] expected Skill content once in req.System, got %d times:\n%s", cnt, req.System)
+	}
+	if cnt := strings.Count(req.System, "You are the platform assistant."); cnt != 1 {
+		t.Fatalf("[F05] expected base system prompt once in req.System, got %d times:\n%s", cnt, req.System)
+	}
+	if !strings.Contains(req.System, "assistant_message") {
+		t.Fatalf("[F05] expected chatFormatInstruction preserved in req.System")
+	}
+
+	// 2. Legacy snapshot that already had composedSys copied into with.system_prompt
+	legacyReq, err := resolveLLMRequestForStep(context.Background(), def, cw.ModelRef, cw.AssistantRef, composedSys+chatFormatInstruction, []llm.Message{
+		{Role: "user", Content: "hi"},
+	}, false)
+	if err != nil {
+		t.Fatalf("legacy resolveLLMRequestForStep failed: %v", err)
+	}
+	if cnt := strings.Count(legacyReq.System, "### Skill: Grill Me"); cnt != 1 {
+		t.Fatalf("[F05] expected Skill content once on legacy snapshot, got %d times:\n%s", cnt, legacyReq.System)
+	}
+
+	// 3. Decryption / non-NotFound error must be propagated, never swallowed
+	resolveAssistantRuntime = func(_ context.Context, _ string) (assistantsvc.RuntimeConfig, error) {
+		return assistantsvc.RuntimeConfig{}, errcode.ServiceUnavailable("failed to decrypt assistant credentials", nil)
+	}
+	if _, err := resolveLLMRequestForStep(context.Background(), def, cw.ModelRef, cw.AssistantRef, "", nil, false); err == nil || !strings.Contains(err.Error(), "decrypt") {
+		t.Fatalf("[F05] expected decrypt error propagated, got %v", err)
+	}
+
+	// 4. NotFound with valid frozen APIKeyEnv falls back cleanly
+	resolveAssistantRuntime = func(_ context.Context, _ string) (assistantsvc.RuntimeConfig, error) {
+		return assistantsvc.RuntimeConfig{}, errcode.NotFound("assistant deleted")
+	}
+	if fbReq, err := resolveLLMRequestForStep(context.Background(), def, cw.ModelRef, cw.AssistantRef, "", nil, false); err != nil || fbReq.APIKeyEnv != "TEST_ASST_KEY" {
+		t.Fatalf("[F05] expected NotFound fallback to frozen APIKeyEnv, got req=%+v err=%v", fbReq, err)
+	}
+
+	// 5. Missing both encrypted key and env var must fail explicitly (no anonymous request)
+	t.Setenv("TEST_ASST_KEY", "")
+	if _, err := resolveLLMRequestForStep(context.Background(), def, cw.ModelRef, cw.AssistantRef, "", nil, false); err == nil {
+		t.Fatalf("[F05/F11] expected error when assistant has no available credentials")
 	}
 }

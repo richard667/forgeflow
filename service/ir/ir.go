@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -826,22 +827,102 @@ func ValidateSafeRelPath(raw string) (string, error) {
 	return cleaned, nil
 }
 
-// ResolveWorkspacePath 将相对路径安全解析至工作区根目录内，防止符号链接或路径穿越逃逸。
-func ResolveWorkspacePath(workspaceDir, relPath string) (string, string, error) {
+// ResolveRealPath 尽最大可能解析绝对路径的真实物理路径（若尾部子目录尚未存在，解析最深已存在祖先后再拼回）。
+func ResolveRealPath(rawPath string) (string, error) {
+	absPath, err := filepath.Abs(rawPath)
+	if err != nil {
+		return "", err
+	}
+	cur := filepath.Clean(absPath)
+	var tail []string
+	for {
+		real, evalErr := filepath.EvalSymlinks(cur)
+		if evalErr == nil {
+			for i := len(tail) - 1; i >= 0; i-- {
+				real = filepath.Join(real, tail[i])
+			}
+			return filepath.Clean(real), nil
+		}
+		if !os.IsNotExist(evalErr) {
+			return "", evalErr
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return filepath.Clean(absPath), nil
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
+}
+
+func isPathWithinRoot(realRoot, candidate string) bool {
+	rel, err := filepath.Rel(realRoot, candidate)
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+func resolveWorkspacePathInternal(workspaceDir, relPath string, forWrite bool) (string, string, error) {
 	cleaned, err := ValidateSafeRelPath(relPath)
 	if err != nil {
 		return "", "", err
 	}
-	absRoot, err := filepath.Abs(workspaceDir)
+	realRoot, err := ResolveRealPath(workspaceDir)
 	if err != nil {
 		return "", "", fmt.Errorf("resolve workspace root: %w", err)
 	}
-	full := filepath.Join(absRoot, filepath.FromSlash(cleaned))
-	rel, err := filepath.Rel(absRoot, full)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+
+	segs := strings.Split(cleaned, "/")
+	cur := realRoot
+	for i, seg := range segs {
+		next := filepath.Join(cur, seg)
+		info, lErr := os.Lstat(next)
+		if lErr != nil {
+			if os.IsNotExist(lErr) {
+				finalPath := next
+				if i+1 < len(segs) {
+					finalPath = filepath.Join(append([]string{next}, segs[i+1:]...)...)
+				}
+				if !isPathWithinRoot(realRoot, finalPath) {
+					return "", "", fmt.Errorf("path %q escapes workspace", relPath)
+				}
+				return finalPath, cleaned, nil
+			}
+			return "", "", fmt.Errorf("stat workspace path %q: %w", relPath, lErr)
+		}
+
+		if info.Mode()&os.ModeSymlink != 0 {
+			if forWrite && i == len(segs)-1 {
+				return "", "", fmt.Errorf("path %q is a symlink and cannot be written", relPath)
+			}
+			resolved, sErr := filepath.EvalSymlinks(next)
+			if sErr != nil {
+				return "", "", fmt.Errorf("path %q contains unresolvable symlink: %w", relPath, sErr)
+			}
+			if !isPathWithinRoot(realRoot, resolved) {
+				return "", "", fmt.Errorf("path %q escapes workspace via symlink", relPath)
+			}
+			cur = resolved
+			continue
+		}
+		cur = next
+	}
+
+	if !isPathWithinRoot(realRoot, cur) {
 		return "", "", fmt.Errorf("path %q escapes workspace", relPath)
 	}
-	return full, cleaned, nil
+	return cur, cleaned, nil
+}
+
+// ResolveWorkspacePath 将相对路径安全解析至工作区根目录内，并逐级校验符号链接不逃逸出工作区（F02）。
+func ResolveWorkspacePath(workspaceDir, relPath string) (string, string, error) {
+	return resolveWorkspacePathInternal(workspaceDir, relPath, false)
+}
+
+// ResolveWorkspaceWritePath 将相对写入路径安全解析至工作区根目录内：除防符号链接逃逸外，同时禁止目标本身为符号链接（F02）。
+func ResolveWorkspaceWritePath(workspaceDir, relPath string) (string, string, error) {
+	return resolveWorkspacePathInternal(workspaceDir, relPath, true)
 }
 
 // RenderTemplate 渲染模板中的 ${params.<k>} 与 ${steps.<step_key>.outputs.<k>} 占位符。
@@ -1002,9 +1083,6 @@ func ResolveWorkflowBindings(
 							assistantCache[agentRef] = meta
 							delete(withMap, "agent_ref")
 							withMap["assistant_ref"] = agentRef
-							if curSys, _ := withMap["system_prompt"].(string); strings.TrimSpace(curSys) == "" && meta.SystemPrompt != "" {
-								withMap["system_prompt"] = meta.SystemPrompt
-							}
 							continue
 						}
 					}
@@ -1026,21 +1104,17 @@ func ResolveWorkflowBindings(
 		}
 
 		if assistantRef := stepAssistantRef(s); assistantRef != "" {
-			meta, hit := assistantCache[assistantRef]
-			if !hit {
+			if _, hit := assistantCache[assistantRef]; !hit {
 				if lookupAssistant == nil {
 					return nil, nil, fmt.Errorf("definition.steps[%d].with.assistant_ref: assistant resolver not configured", i)
 				}
-				var lErr error
-				meta, lErr = lookupAssistant(assistantRef)
+				meta, lErr := lookupAssistant(assistantRef)
 				if lErr != nil {
 					return nil, nil, fmt.Errorf("definition.steps[%d].with.assistant_ref: %w", i, lErr)
 				}
 				assistantCache[assistantRef] = meta
 			}
-			if curSys, _ := withMap["system_prompt"].(string); strings.TrimSpace(curSys) == "" && meta.SystemPrompt != "" {
-				withMap["system_prompt"] = meta.SystemPrompt
-			}
+			// F05: 小助手系统提示词（含 Skills）已统一冻结在 doc["assistants"][ref]，不再重复拷贝进 with.system_prompt。
 		}
 	}
 

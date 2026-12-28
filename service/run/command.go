@@ -11,11 +11,36 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/richard667/forgeflow/config"
 	"github.com/richard667/forgeflow/consts"
 	"github.com/richard667/forgeflow/dal"
 	"github.com/richard667/forgeflow/dal/gen"
 	"github.com/richard667/forgeflow/service/ir"
+	"github.com/richard667/forgeflow/utils"
 )
+
+func platformSecretsFromConfig() []string {
+	cfg := config.Get()
+	if cfg == nil {
+		return nil
+	}
+	secrets := make([]string, 0, 4+len(cfg.Auth.Users))
+	if cfg.Database.DSN != "" {
+		secrets = append(secrets, cfg.Database.DSN)
+	}
+	if cfg.Auth.JWTSecret != "" {
+		secrets = append(secrets, cfg.Auth.JWTSecret)
+	}
+	if cfg.Crypto.MasterKey != "" {
+		secrets = append(secrets, cfg.Crypto.MasterKey)
+	}
+	for _, pw := range cfg.Auth.Users {
+		if pw != "" {
+			secrets = append(secrets, pw)
+		}
+	}
+	return secrets
+}
 
 type commandExecutor struct{}
 
@@ -38,7 +63,7 @@ func (e *commandExecutor) Execute(ctx context.Context, ec *StepExecContext) Step
 	}
 
 	renderedEnv := make(map[string]string, len(cw.Env))
-	envList := os.Environ()
+	envList := utils.SanitizePlatformEnv(os.Environ(), platformSecretsFromConfig()...)
 	for k, v := range cw.Env {
 		rv, rErr := ir.RenderTemplate(v, ec.Params, ec.StepOutputs)
 		if rErr != nil {

@@ -21,6 +21,7 @@ import (
 	"github.com/richard667/forgeflow/dal"
 	"github.com/richard667/forgeflow/dal/gen"
 	"github.com/richard667/forgeflow/pkg/llm"
+	"github.com/richard667/forgeflow/service/ir"
 	skillsvc "github.com/richard667/forgeflow/service/skill"
 	"github.com/richard667/forgeflow/utils"
 )
@@ -870,13 +871,17 @@ func (s *assistantService) ListSpecs(ctx context.Context, in ListSpecsInput) (Li
 		if entry.IsDir() || !strings.HasSuffix(strings.ToLower(entry.Name()), ".md") {
 			continue
 		}
-		info, iErr := entry.Info()
-		if iErr != nil {
-			continue
-		}
 		fullPath := filepath.Join(absDir, entry.Name())
 		rel, rErr := filepath.Rel(absWs, fullPath)
 		if rErr != nil {
+			continue
+		}
+		// F02: 校验符号链接未逃逸出绑定工作区。
+		if _, _, sErr := ir.ResolveWorkspacePath(absWs, filepath.ToSlash(rel)); sErr != nil {
+			continue
+		}
+		info, iErr := entry.Info()
+		if iErr != nil {
 			continue
 		}
 		res.Items = append(res.Items, SpecFileInfo{
@@ -919,19 +924,9 @@ func (s *assistantService) WriteSpec(ctx context.Context, in WriteSpecInput) (Wr
 		rawName += ".md"
 	}
 
-	absWs, absDir, err := resolveSafeSpecDir(ws, sd)
+	absTarget, relToWs, err := resolveSafeSpecTargetForWrite(ws, sd, rawName)
 	if err != nil {
 		return WriteSpecResult{}, errcode.InvalidParam(err.Error())
-	}
-
-	cleanRel := filepath.Clean(rawName)
-	if cleanRel == "." || cleanRel == ".." || strings.HasPrefix(cleanRel, ".."+string(os.PathSeparator)) || strings.Contains(cleanRel, "..") {
-		return WriteSpecResult{}, errcode.InvalidParam("invalid filename: path traversal is not allowed")
-	}
-	absTarget := filepath.Join(absDir, cleanRel)
-	relToWs, err := filepath.Rel(absWs, absTarget)
-	if err != nil || relToWs == ".." || strings.HasPrefix(relToWs, ".."+string(os.PathSeparator)) {
-		return WriteSpecResult{}, errcode.InvalidParam("target path escapes bound workspace_path")
 	}
 
 	if err := os.MkdirAll(filepath.Dir(absTarget), 0o755); err != nil {
@@ -942,10 +937,31 @@ func (s *assistantService) WriteSpec(ctx context.Context, in WriteSpecInput) (Wr
 		return WriteSpecResult{}, fmt.Errorf("write spec file: %w", err)
 	}
 	return WriteSpecResult{
-		RelativePath: filepath.ToSlash(relToWs),
+		RelativePath: relToWs,
 		AbsolutePath: absTarget,
 		BytesWritten: len(data),
 	}, nil
+}
+
+func resolveSafeSpecTargetForWrite(workspacePath, specDir, rawName string) (string, string, error) {
+	absWs, _, err := resolveSafeSpecDir(workspacePath, specDir)
+	if err != nil {
+		return "", "", err
+	}
+	cleanName, err := ir.ValidateSafeRelPath(rawName)
+	if err != nil {
+		return "", "", fmt.Errorf("invalid filename: %w", err)
+	}
+	sd := strings.TrimSpace(specDir)
+	if sd == "" {
+		sd = "docs/specs"
+	}
+	cleanSD := filepath.ToSlash(filepath.Clean(sd))
+	combined := cleanName
+	if cleanSD != "" && cleanSD != "." {
+		combined = cleanSD + "/" + cleanName
+	}
+	return ir.ResolveWorkspaceWritePath(absWs, combined)
 }
 
 func sanitizeSpecDir(specDir string) (string, error) {
@@ -964,7 +980,7 @@ func resolveSafeSpecDir(workspacePath, specDir string) (string, string, error) {
 	if ws == "" {
 		return "", "", errors.New("workspace_path is empty")
 	}
-	absWs, err := filepath.Abs(ws)
+	realWs, err := ir.ResolveRealPath(ws)
 	if err != nil {
 		return "", "", fmt.Errorf("invalid workspace_path: %w", err)
 	}
@@ -975,16 +991,15 @@ func resolveSafeSpecDir(workspacePath, specDir string) (string, string, error) {
 	if filepath.IsAbs(sd) || strings.HasPrefix(sd, "/") || strings.HasPrefix(sd, `\`) {
 		return "", "", errors.New("spec_dir must be a relative path")
 	}
-	cleanSD := filepath.Clean(sd)
-	if cleanSD == ".." || strings.HasPrefix(cleanSD, ".."+string(os.PathSeparator)) {
-		return "", "", errors.New("spec_dir must not escape workspace_path")
+	cleanSD := filepath.ToSlash(filepath.Clean(sd))
+	if cleanSD == "." {
+		return realWs, realWs, nil
 	}
-	absDir := filepath.Join(absWs, cleanSD)
-	rel, err := filepath.Rel(absWs, absDir)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
-		return "", "", errors.New("spec_dir escapes workspace_path")
+	realDir, _, err := ir.ResolveWorkspacePath(realWs, cleanSD)
+	if err != nil {
+		return "", "", fmt.Errorf("spec_dir escapes workspace_path: %w", err)
 	}
-	return absWs, absDir, nil
+	return realWs, realDir, nil
 }
 
 func (s *assistantService) buildRuntimeConfig(ctx context.Context, row gen.Assistant) (RuntimeConfig, error) {

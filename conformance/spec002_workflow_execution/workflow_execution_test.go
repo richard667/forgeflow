@@ -1197,3 +1197,146 @@ func TestSpec002_B14_R10_R17_NonZeroExitCancelledAndLateLogsRejected(t *testing.
 	}
 	pollRunStatus(t, srv, token, run2.Data.ID, "cancelled")
 }
+
+func TestSpec002_B14_F04_CompleteWorkerTaskAtomicityIdempotencyAndLogs(t *testing.T) {
+	harness.ResetDB(t, "")
+	srv := harness.StartServer(t, "")
+	token := srv.SignToken(t, "admin")
+
+	// Enroll remote worker
+	st, _, raw := srv.DoJSON(t, http.MethodPost, "/api/v1/workers/enroll-tokens", token, []byte(`{"name":"f04-worker"}`))
+	if st != http.StatusCreated {
+		t.Fatalf("enroll token: %d %s", st, string(raw))
+	}
+	var et struct {
+		Data struct {
+			Token string `json:"token"`
+		} `json:"data"`
+	}
+	harness.MustDecodeJSON(t, raw, &et)
+	regBody, _ := json.Marshal(map[string]any{"enroll_token": et.Data.Token, "name": "f04-worker", "runtimes": []map[string]any{}})
+	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workers/enroll", "", regBody)
+	if st != http.StatusCreated {
+		t.Fatalf("enroll worker: %d %s", st, string(raw))
+	}
+	var enrolled struct {
+		Data struct {
+			WorkerID    int64  `json:"worker_id"`
+			WorkerToken string `json:"worker_token"`
+		} `json:"data"`
+	}
+	harness.MustDecodeJSON(t, raw, &enrolled)
+
+	def := map[string]any{
+		"schema_version": "v1",
+		"steps": []map[string]any{
+			{
+				"key":  "build",
+				"name": "Build",
+				"type": "command",
+				"with": map[string]any{"cmd": "echo build"},
+				"outputs": map[string]any{
+					"artifact": map[string]any{"from": "file", "path": "out/result.txt"},
+				},
+			},
+		},
+	}
+	wfBody, _ := json.Marshal(map[string]any{
+		"name":           "F04 Worker Complete WF",
+		"worker_id":      enrolled.Data.WorkerID,
+		"workspace_path": t.TempDir(),
+		"workspace_mode": "isolated_copy",
+		"definition":     def,
+	})
+	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workflows", token, wfBody)
+	if st != http.StatusCreated {
+		t.Fatalf("create wf: %d %s", st, string(raw))
+	}
+	var wf apiEnvelope[workflowDTO]
+	harness.MustDecodeJSON(t, raw, &wf)
+	actBody, _ := json.Marshal(map[string]any{
+		"name":           "F04 Worker Complete WF",
+		"status":         "active",
+		"worker_id":      enrolled.Data.WorkerID,
+		"workspace_path": t.TempDir(),
+		"workspace_mode": "isolated_copy",
+		"definition":     def,
+	})
+	st, _, raw = srv.DoJSON(t, http.MethodPut, fmt.Sprintf("/api/v1/workflows/%d", wf.Data.ID), token, actBody)
+	if st != http.StatusOK {
+		t.Fatalf("activate wf: %d %s", st, string(raw))
+	}
+
+	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/workflows/%d/runs", wf.Data.ID), token, []byte(`{}`))
+	if st != http.StatusCreated {
+		t.Fatalf("create run: %d %s", st, string(raw))
+	}
+	var run apiEnvelope[runDTO]
+	harness.MustDecodeJSON(t, raw, &run)
+
+	pollPath := fmt.Sprintf("/api/v1/workers/%d/poll", enrolled.Data.WorkerID)
+	st, _, raw = srv.DoJSON(t, http.MethodPost, pollPath, enrolled.Data.WorkerToken, []byte(`{"timeout_sec":5}`))
+	if st != http.StatusOK {
+		t.Fatalf("poll: %d %s", st, string(raw))
+	}
+	var p struct {
+		Data struct {
+			Task *struct {
+				ID int64 `json:"id"`
+			} `json:"task"`
+		} `json:"data"`
+	}
+	harness.MustDecodeJSON(t, raw, &p)
+	if p.Data.Task == nil {
+		t.Fatalf("expected polled task, got nil")
+	}
+	taskID := p.Data.Task.ID
+
+	// 1. Stream logs first
+	logsPath := fmt.Sprintf("/api/v1/workers/%d/tasks/%d/logs", enrolled.Data.WorkerID, taskID)
+	st, _, raw = srv.DoJSON(t, http.MethodPost, logsPath, enrolled.Data.WorkerToken, []byte(`{"stdout":"streamed-build-log\n","stderr":""}`))
+	if st != http.StatusOK {
+		t.Fatalf("upload logs: %d %s", st, string(raw))
+	}
+
+	// 2. Complete with invalid artifact path -> must return 400 AND leave task status as "running" (retryable!)
+	compPath := fmt.Sprintf("/api/v1/workers/%d/tasks/%d/complete", enrolled.Data.WorkerID, taskID)
+	badPayload := []byte(`{"status":"succeeded","exit_code":0,"artifacts":[{"path":"../evil.txt","content":"pwn"}]}`)
+	st, _, raw = srv.DoJSON(t, http.MethodPost, compPath, enrolled.Data.WorkerToken, badPayload)
+	if st != http.StatusBadRequest {
+		t.Fatalf("[F04] invalid artifact path expected 400, got %d body=%s", st, string(raw))
+	}
+	statusPath := fmt.Sprintf("/api/v1/workers/%d/tasks/%d/status", enrolled.Data.WorkerID, taskID)
+	st, _, raw = srv.DoJSON(t, http.MethodGet, statusPath, enrolled.Data.WorkerToken, nil)
+	if st != http.StatusOK || !strings.Contains(string(raw), `"status":"running"`) {
+		t.Fatalf("[F04] task must remain running after artifact validation error, got %d %s", st, string(raw))
+	}
+
+	// 3. Retry with valid artifact and empty stdout (must merge previously streamed stdout!)
+	goodPayload := []byte(`{"status":"succeeded","exit_code":0,"stdout":"","artifacts":[{"path":"out/result.txt","content":"build-ok-f04"}]}`)
+	st, _, raw = srv.DoJSON(t, http.MethodPost, compPath, enrolled.Data.WorkerToken, goodPayload)
+	if st != http.StatusOK {
+		t.Fatalf("[F04] valid complete retry expected 200, got %d body=%s", st, string(raw))
+	}
+
+	// 4. Idempotent duplicate completion with same status -> 200; conflicting status -> 409
+	st, _, raw = srv.DoJSON(t, http.MethodPost, compPath, enrolled.Data.WorkerToken, goodPayload)
+	if st != http.StatusOK {
+		t.Fatalf("[F04] idempotent duplicate complete expected 200, got %d body=%s", st, string(raw))
+	}
+	st, _, raw = srv.DoJSON(t, http.MethodPost, compPath, enrolled.Data.WorkerToken, []byte(`{"status":"failed"}`))
+	if st != http.StatusConflict {
+		t.Fatalf("[F04] conflicting terminal status expected 409, got %d body=%s", st, string(raw))
+	}
+
+	// 5. Run succeeds with streamed log and artifact readable
+	pollRunStatus(t, srv, token, run.Data.ID, "succeeded")
+	st, _, raw = srv.DoJSON(t, http.MethodGet, fmt.Sprintf("/api/v1/runs/%d/steps/build/logs", run.Data.ID), token, nil)
+	if st != http.StatusOK || !strings.Contains(string(raw), "streamed-build-log") {
+		t.Fatalf("[F04] expected merged streamed log, got %d %s", st, string(raw))
+	}
+	st, _, raw = srv.DoJSON(t, http.MethodGet, fmt.Sprintf("/api/v1/runs/%d/artifacts/out/result.txt", run.Data.ID), token, nil)
+	if st != http.StatusOK || string(raw) != "build-ok-f04" {
+		t.Fatalf("[F04] expected readable artifact, got %d %q", st, string(raw))
+	}
+}

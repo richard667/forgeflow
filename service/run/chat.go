@@ -517,7 +517,7 @@ func (s *runService) ConfirmChatStep(ctx context.Context, runID int64, stepKey, 
 		revertToWaiting()
 		return ChatConfirmDetail{}, errcode.InvalidParam(err.Error())
 	}
-	fullPath, cleanedRel, err := ir.ResolveWorkspacePath(runRow.WorkspaceDir, renderedOutFile)
+	fullPath, cleanedRel, err := ir.ResolveWorkspaceWritePath(runRow.WorkspaceDir, renderedOutFile)
 	if err != nil {
 		revertToWaiting()
 		return ChatConfirmDetail{}, errcode.InvalidParam(err.Error())

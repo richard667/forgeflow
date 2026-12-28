@@ -215,12 +215,17 @@ type RunService interface {
 	Shutdown(ctx context.Context)
 }
 
+type stepFlight struct {
+	revision int32
+	cancel   context.CancelFunc
+}
+
 type runController struct {
 	mu          sync.Mutex
 	workspaceMu sync.Mutex
 	ctx         context.Context
 	cancel      context.CancelFunc
-	inFlight    map[string]bool
+	inFlight    map[string]stepFlight
 }
 
 type runService struct {
@@ -325,7 +330,7 @@ func (s *runService) getOrCreateController(runID int64) *runController {
 	ctrl := &runController{
 		ctx:      rctx,
 		cancel:   rcancel,
-		inFlight: make(map[string]bool),
+		inFlight: make(map[string]stepFlight),
 	}
 	s.controllers[runID] = ctrl
 	return ctrl
@@ -983,8 +988,16 @@ func (s *runService) dispatch(runID int64) {
 	for i := range def.Steps {
 		stepDef := &def.Steps[i]
 		sr := stepByKey[stepDef.Key]
-		if consts.StepStatus(sr.Status) != consts.StepStatusPending || ctrl.inFlight[stepDef.Key] {
+		if consts.StepStatus(sr.Status) != consts.StepStatusPending {
 			continue
+		}
+		if fl, busy := ctrl.inFlight[stepDef.Key]; busy {
+			if fl.revision >= sr.Revision {
+				continue
+			}
+			// F03: 旧修订在途协程已被新修订取代，立即取消并摘除，防止新修订永久卡死在 pending。
+			fl.cancel()
+			delete(ctrl.inFlight, stepDef.Key)
 		}
 		allDepsSucceeded := true
 		for _, dep := range stepDef.DependsOn {
@@ -1041,13 +1054,14 @@ func (s *runService) dispatch(runID int64) {
 			continue
 		}
 		stepByKey[key] = updated
-		ctrl.inFlight[key] = true
+		stepCtx, stepCancel := context.WithCancel(ctrl.ctx)
+		ctrl.inFlight[key] = stepFlight{revision: updated.Revision, cancel: stepCancel}
 		startedCount++
 
 		// 深拷贝上游 outputs 快照，确保并行协程无共享 map 竞争。
 		outputsSnap := cloneNestedMap(stepOutputs)
 		paramsSnap := cloneFlatMap(params)
-		s.launchStep(ctrl, runRow, def, stepDef, updated, paramsSnap, outputsSnap)
+		s.launchStep(stepCtx, stepCancel, ctrl, runRow, def, stepDef, updated, paramsSnap, outputsSnap)
 	}
 
 	// 4. 根据全部步骤当前状态计算 Run 状态并持久化（Spec 002 B5 & B6）。
@@ -1160,6 +1174,8 @@ func (s *runService) recomputeAndPersistRunState(
 }
 
 func (s *runService) launchStep(
+	stepCtx context.Context,
+	stepCancel context.CancelFunc,
 	ctrl *runController,
 	runRow gen.WorkflowRun,
 	def *ir.Definition,
@@ -1168,17 +1184,27 @@ func (s *runService) launchStep(
 	params map[string]any,
 	stepOutputs map[string]map[string]any,
 ) {
+	releaseFlight := func() bool {
+		ctrl.mu.Lock()
+		defer ctrl.mu.Unlock()
+		if cur, ok := ctrl.inFlight[stepDef.Key]; ok && cur.revision == stepRow.Revision {
+			delete(ctrl.inFlight, stepDef.Key)
+			return true
+		}
+		return false
+	}
+
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
 		defer func() {
-			ctrl.mu.Lock()
-			delete(ctrl.inFlight, stepDef.Key)
-			ctrl.mu.Unlock()
+			stepCancel()
+			releaseFlight()
 		}()
 
 		exec, ok := s.executors[stepDef.Type]
 		if !ok {
+			releaseFlight()
 			s.finishStep(runRow.ID, def, stepDef, stepRow, StepExecResult{
 				Status:       consts.StepStatusFailed,
 				ErrorMessage: fmt.Sprintf("executor for step type %q is not registered", stepDef.Type),
@@ -1202,11 +1228,19 @@ func (s *runService) launchStep(
 			WorkspaceMu:   &ctrl.workspaceMu,
 			DispatchTask:  s.dispatchWorkerTask,
 		}
-		res := exec.Execute(ctrl.ctx, execCtx)
+		res := exec.Execute(stepCtx, execCtx)
 		stepRow.Attempt = execCtx.Attempt
 
-		// 若运行期间 Run 已被取消，直接退出不覆盖 cancelled 状态。
+		released := releaseFlight()
+		// 若运行期间整个 Run 已被取消，直接退出不覆盖 cancelled 状态。
 		if ctrl.ctx.Err() != nil {
+			return
+		}
+		// F03: 若仅本步骤旧修订被评审打回取消，不回写陈旧状态，并兜底触发一次调度推进新修订。
+		if stepCtx.Err() != nil {
+			if released {
+				s.scheduleAsync(runRow.ID)
+			}
 			return
 		}
 		s.finishStep(runRow.ID, def, stepDef, stepRow, res)
@@ -1286,6 +1320,10 @@ func (s *runService) finishStep(runID int64, def *ir.Definition, stepDef *ir.Ste
 		if errors.Is(err, pgx.ErrNoRows) {
 			logger.Info(dbCtx, "ignoring stale step completion (run terminal or revision superseded)",
 				zap.Int64("run_id", runID), zap.String("step_key", stepDef.Key), zap.Int32("revision", stepRow.Revision))
+			// F03: 若 Run 未终态（如旧修订被新修订取代），兜底触发一次调度避免新修订残留 pending。
+			if latestRun, gErr := dal.Get().GetRunByID(dbCtx, runID); gErr == nil && !consts.RunStatus(latestRun.Status).IsTerminal() {
+				s.scheduleAsync(runID)
+			}
 			return
 		}
 		logger.Error(dbCtx, "persist finished step state failed",

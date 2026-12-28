@@ -229,8 +229,11 @@ func TestResolveWorkflowBindings_R02LegacyAgentRefFallbackToAssistant(t *testing
 	if def.Steps[0].ChatWith.AssistantRef != "legacy-analyst" || def.Steps[0].ChatWith.AgentRef != "" {
 		t.Fatalf("expected agent_ref rewritten to assistant_ref, got %+v raw=%s", def.Steps[0].ChatWith, string(resolvedRaw))
 	}
-	if def.Steps[0].ChatWith.SystemPrompt != "Legacy system prompt" {
-		t.Fatalf("expected legacy system prompt injected, got %q", def.Steps[0].ChatWith.SystemPrompt)
+	if def.Steps[0].ChatWith.SystemPrompt != "" {
+		t.Fatalf("expected with.system_prompt not duplicated when assistant frozen, got %q", def.Steps[0].ChatWith.SystemPrompt)
+	}
+	if def.Assistants["legacy-analyst"].SystemPrompt != "Legacy system prompt" {
+		t.Fatalf("expected legacy system prompt frozen in def.Assistants, got %+v", def.Assistants["legacy-analyst"])
 	}
 }
 
@@ -260,5 +263,54 @@ func TestValidateDefinition_R30_R31_StepKeyAndOutputPathRefValidation(t *testing
 	}`)
 	if _, err := ValidateDefinition(rawBadRef); err == nil {
 		t.Fatalf("[R31] expected unknown step ref in outputs.path rejected")
+	}
+}
+
+func TestResolveWorkspacePath_F02RejectsSymlinkEscape(t *testing.T) {
+	ws := t.TempDir()
+	outside := t.TempDir()
+	secretFile := outside + "/secret.txt"
+	if err := os.WriteFile(secretFile, []byte("top-secret"), 0o600); err != nil {
+		t.Fatalf("write secret: %v", err)
+	}
+	if err := os.MkdirAll(ws+"/docs", 0o750); err != nil {
+		t.Fatalf("mkdir docs: %v", err)
+	}
+	// Symlink to external file
+	if err := os.Symlink(secretFile, ws+"/docs/leak.txt"); err != nil {
+		t.Fatalf("symlink file: %v", err)
+	}
+	// Symlink to external directory
+	if err := os.Symlink(outside, ws+"/out"); err != nil {
+		t.Fatalf("symlink dir: %v", err)
+	}
+	// Dangling symlink to non-existent external file
+	if err := os.Symlink(outside+"/new-outside.txt", ws+"/dangling.txt"); err != nil {
+		t.Fatalf("symlink dangling: %v", err)
+	}
+
+	for _, bad := range []string{"docs/leak.txt", "out/secret.txt", "out/nonexistent.txt", "dangling.txt"} {
+		if _, _, err := ResolveWorkspacePath(ws, bad); err == nil {
+			t.Fatalf("[F02] expected ResolveWorkspacePath(%q) to reject symlink escape, got nil", bad)
+		}
+	}
+
+	// Normal non-existent nested file inside workspace must still succeed
+	if _, rel, err := ResolveWorkspacePath(ws, "docs/new/spec.md"); err != nil || rel != "docs/new/spec.md" {
+		t.Fatalf("[F02] expected normal nested path allowed, got rel=%q err=%v", rel, err)
+	}
+
+	// Internal symlink allowed for read, rejected for write
+	if err := os.WriteFile(ws+"/inside.txt", []byte("ok"), 0o600); err != nil {
+		t.Fatalf("write inside: %v", err)
+	}
+	if err := os.Symlink(ws+"/inside.txt", ws+"/inside_link.txt"); err != nil {
+		t.Fatalf("symlink internal: %v", err)
+	}
+	if _, _, err := ResolveWorkspacePath(ws, "inside_link.txt"); err != nil {
+		t.Fatalf("[F02] expected internal symlink readable, got err=%v", err)
+	}
+	if _, _, err := ResolveWorkspaceWritePath(ws, "inside_link.txt"); err == nil {
+		t.Fatalf("[F02] expected ResolveWorkspaceWritePath to reject writing through symlink")
 	}
 }

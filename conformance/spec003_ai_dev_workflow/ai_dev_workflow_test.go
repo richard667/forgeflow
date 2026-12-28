@@ -1017,3 +1017,160 @@ func TestSpec003_B5_B8_R13_R14_StaleDraftAndFailOnRejectGate(t *testing.T) {
 		t.Fatalf("[R13] expected fresh summarized spec, got %d %q", st, string(raw))
 	}
 }
+
+func TestSpec003_B8_F03_PushBackWithParallelStepDoesNotDeadlock(t *testing.T) {
+	harness.ResetDB(t, "")
+	ws := t.TempDir()
+
+	var reviewCalls int32
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Messages []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		allText := ""
+		for _, m := range body.Messages {
+			allText += m.Role + ":" + m.Content + "\n"
+		}
+		var content string
+		switch {
+		case strings.Contains(allText, "ReviewParallelSpec"):
+			c := atomic.AddInt32(&reviewCalls, 1)
+			if c == 1 {
+				content = `{"approved":false,"comments":"need revision 2"}`
+			} else {
+				content = `{"approved":true,"comments":"looks good now"}`
+			}
+		default:
+			content = `{"assistant_message":"Draft ready","ready_to_complete":true,"draft_spec":"# Parallel Spec"}`
+		}
+		w.Header().Set("Content-Type", "application/json")
+		resp, _ := json.Marshal(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"content": content}}},
+		})
+		_, _ = w.Write(resp)
+	}))
+	defer mockLLM.Close()
+
+	srv := harness.StartServerWithOptions(t, harness.ServerOptions{
+		Env: []string{"TEST_LLM_KEY=test-f03-key"},
+	})
+	token := srv.SignToken(t, "admin")
+
+	// clarify -> parallel(review [on_reject: clarify], slow_cmd [sleeps 3s before writing marker])
+	def := map[string]any{
+		"schema_version": "v1",
+		"workspace":      ws,
+		"models": map[string]any{
+			"m1": map[string]any{
+				"provider":    "openai_compatible",
+				"model":       "gpt-4o-mini",
+				"base_url":    mockLLM.URL + "/v1",
+				"api_key_env": "TEST_LLM_KEY",
+			},
+		},
+		"steps": []map[string]any{
+			{
+				"key":  "clarify",
+				"name": "Clarify",
+				"type": "chat",
+				"with": map[string]any{
+					"model_ref":     "m1",
+					"system_prompt": "Clarify",
+					"output_file":   "artifacts/spec.md",
+				},
+				"outputs": map[string]any{
+					"spec": map[string]any{"from": "file", "path": "artifacts/spec.md"},
+				},
+			},
+			{
+				"key":        "review",
+				"name":       "Review",
+				"type":       "agent",
+				"depends_on": []string{"clarify"},
+				"with": map[string]any{
+					"model_ref":     "m1",
+					"system_prompt": "Review",
+					"prompt":        "ReviewParallelSpec",
+					"input_files":   []string{"artifacts/spec.md"},
+					"output_format": "json",
+					"on_reject":     map[string]any{"target_step_key": "clarify", "max_revisions": 3},
+				},
+				"outputs": map[string]any{
+					"approved": map[string]any{"from": "json", "path": "$.approved"},
+					"comments": map[string]any{"from": "json", "path": "$.comments"},
+				},
+			},
+			{
+				"key":        "slow_cmd",
+				"name":       "Slow Parallel Step",
+				"type":       "command",
+				"depends_on": []string{"clarify"},
+				"with": map[string]any{
+					// rev 1 sleeps 2s; rev 2 (after push_back) completes fast once rev 1 is cancelled!
+					"cmd": "if [ ! -f rev1_started ]; then touch rev1_started; sleep 2; echo slow-rev1; else echo fast-rev2; fi",
+				},
+			},
+		},
+	}
+
+	wfBody, _ := json.Marshal(map[string]any{"name": "F03 PushBack Parallel WF", "definition": def})
+	st, _, raw := srv.DoJSON(t, http.MethodPost, "/api/v1/workflows", token, wfBody)
+	if st != http.StatusCreated {
+		t.Fatalf("create wf: %d %s", st, string(raw))
+	}
+	var wf apiEnvelope[workflowDTO]
+	harness.MustDecodeJSON(t, raw, &wf)
+	actBody, _ := json.Marshal(map[string]any{"name": "F03 PushBack Parallel WF", "status": "active", "definition": def})
+	st, _, raw = srv.DoJSON(t, http.MethodPut, fmt.Sprintf("/api/v1/workflows/%d", wf.Data.ID), token, actBody)
+	if st != http.StatusOK {
+		t.Fatalf("activate wf: %d %s", st, string(raw))
+	}
+
+	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/workflows/%d/runs", wf.Data.ID), token, []byte(`{}`))
+	if st != http.StatusCreated {
+		t.Fatalf("create run: %d %s", st, string(raw))
+	}
+	var run apiEnvelope[runDTO]
+	harness.MustDecodeJSON(t, raw, &run)
+
+	// Rev 1: wait for clarify -> confirm -> review rejects while slow_cmd (rev 1) is sleeping
+	pollRunStatus(t, srv, token, run.Data.ID, "waiting_input")
+	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/runs/%d/steps/clarify/confirm", run.Data.ID), token, []byte(`{"spec_content":"# Spec rev 1"}`))
+	if st != http.StatusOK {
+		t.Fatalf("confirm rev 1: %d %s", st, string(raw))
+	}
+
+	// Wait for push_back to reset clarify to waiting_input (revision 2)
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		st, _, raw = srv.DoJSON(t, http.MethodGet, fmt.Sprintf("/api/v1/runs/%d", run.Data.ID), token, nil)
+		if st == http.StatusOK {
+			var detail apiEnvelope[runDTO]
+			harness.MustDecodeJSON(t, raw, &detail)
+			clarify := findStep(t, detail.Data, "clarify")
+			if clarify.Revision == 2 && clarify.Status == "waiting_input" {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("[F03] timed out waiting for clarify revision=2 waiting_input")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	// Immediately confirm rev 2 -> review approves & slow_cmd (rev 2) MUST start and succeed without deadlocking!
+	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/runs/%d/steps/clarify/confirm", run.Data.ID), token, []byte(`{"spec_content":"# Spec rev 2"}`))
+	if st != http.StatusOK {
+		t.Fatalf("confirm rev 2: %d %s", st, string(raw))
+	}
+
+	done := pollRunStatus(t, srv, token, run.Data.ID, "succeeded")
+	slow := findStep(t, done, "slow_cmd")
+	if slow.Status != "succeeded" || slow.Revision != 2 {
+		t.Fatalf("[F03] expected slow_cmd revision=2 succeeded, got %+v", slow)
+	}
+}

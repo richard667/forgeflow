@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/richard667/forgeflow/pkg/discovery"
+	"github.com/richard667/forgeflow/utils"
 )
 
 // SkillFile 描述物化到工作区的 Skill 附属文件。
@@ -383,12 +384,11 @@ func collectOutputFileArtifacts(workDir string, outputFiles []string, outputFile
 	}
 	artifacts := make([]ArtifactUpload, 0, len(list))
 	for _, rel := range list {
-		clean := filepath.ToSlash(filepath.Clean(rel))
-		if seen[clean] || clean == "." || strings.HasPrefix(clean, "../") || filepath.IsAbs(rel) {
+		full, clean, err := resolveSafeWorkPath(workDir, rel, false)
+		if err != nil || seen[clean] {
 			continue
 		}
 		seen[clean] = true
-		full := filepath.Join(workDir, filepath.FromSlash(clean))
 		if data, err := os.ReadFile(full); err == nil {
 			artifacts = append(artifacts, ArtifactUpload{Path: clean, Content: string(data)})
 		}
@@ -396,25 +396,116 @@ func collectOutputFileArtifacts(workDir string, outputFiles []string, outputFile
 	return artifacts
 }
 
-// sanitizeChildEnv 剥离平台敏感服务端环境变量（R40），保留宿主机 CLI 登录态与常规开发工具环境。
+// sanitizeChildEnv 剥离平台敏感服务端环境变量（F01 / R40），保留宿主机 CLI 登录态与常规开发工具环境。
 func sanitizeChildEnv(env []string) []string {
-	out := make([]string, 0, len(env))
-	for _, kv := range env {
-		idx := strings.IndexByte(kv, '=')
-		if idx <= 0 {
-			continue
-		}
-		k := strings.ToUpper(kv[:idx])
-		if strings.HasPrefix(k, "FORGEFLOW_JWT") ||
-			strings.HasPrefix(k, "FORGEFLOW_DB") ||
-			strings.HasPrefix(k, "FORGEFLOW_DATABASE") ||
-			strings.HasPrefix(k, "FORGEFLOW_ASSISTANT_MASTER") ||
-			k == "TEST_DATABASE_URL" {
-			continue
-		}
-		out = append(out, kv)
+	return utils.SanitizePlatformEnv(env)
+}
+
+func validateSafeRelPath(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", fmt.Errorf("path must not be empty")
 	}
-	return out
+	if strings.ContainsRune(trimmed, '\\') {
+		return "", fmt.Errorf("invalid path %q: backslashes are not allowed", raw)
+	}
+	if strings.HasPrefix(trimmed, "/") || filepath.IsAbs(trimmed) {
+		return "", fmt.Errorf("invalid path %q: absolute path is forbidden", raw)
+	}
+	for _, seg := range strings.Split(trimmed, "/") {
+		if seg == ".." {
+			return "", fmt.Errorf("invalid path %q: path traversal '..' is forbidden", raw)
+		}
+	}
+	cleaned := filepath.ToSlash(filepath.Clean(trimmed))
+	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.HasPrefix(cleaned, "/") {
+		return "", fmt.Errorf("invalid path %q: escapes workspace", raw)
+	}
+	return cleaned, nil
+}
+
+func resolveRealPathBestEffort(rawPath string) (string, error) {
+	absPath, err := filepath.Abs(rawPath)
+	if err != nil {
+		return "", err
+	}
+	cur := filepath.Clean(absPath)
+	var tail []string
+	for {
+		real, evalErr := filepath.EvalSymlinks(cur)
+		if evalErr == nil {
+			for i := len(tail) - 1; i >= 0; i-- {
+				real = filepath.Join(real, tail[i])
+			}
+			return filepath.Clean(real), nil
+		}
+		if !os.IsNotExist(evalErr) {
+			return "", evalErr
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return filepath.Clean(absPath), nil
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
+}
+
+func isWithinWorkRoot(realRoot, candidate string) bool {
+	rel, err := filepath.Rel(realRoot, candidate)
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+func resolveSafeWorkPath(workDir, relPath string, forWrite bool) (string, string, error) {
+	cleaned, err := validateSafeRelPath(relPath)
+	if err != nil {
+		return "", "", err
+	}
+	realRoot, err := resolveRealPathBestEffort(workDir)
+	if err != nil {
+		return "", "", fmt.Errorf("resolve workdir: %w", err)
+	}
+	segs := strings.Split(cleaned, "/")
+	cur := realRoot
+	for i, seg := range segs {
+		next := filepath.Join(cur, seg)
+		info, lErr := os.Lstat(next)
+		if lErr != nil {
+			if os.IsNotExist(lErr) {
+				finalPath := next
+				if i+1 < len(segs) {
+					finalPath = filepath.Join(append([]string{next}, segs[i+1:]...)...)
+				}
+				if !isWithinWorkRoot(realRoot, finalPath) {
+					return "", "", fmt.Errorf("path %q escapes workspace", relPath)
+				}
+				return finalPath, cleaned, nil
+			}
+			return "", "", lErr
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			if forWrite && i == len(segs)-1 {
+				return "", "", fmt.Errorf("path %q is a symlink and cannot be written", relPath)
+			}
+			resolved, sErr := filepath.EvalSymlinks(next)
+			if sErr != nil {
+				return "", "", fmt.Errorf("path %q contains unresolvable symlink: %w", relPath, sErr)
+			}
+			if !isWithinWorkRoot(realRoot, resolved) {
+				return "", "", fmt.Errorf("path %q escapes workspace via symlink", relPath)
+			}
+			cur = resolved
+			continue
+		}
+		cur = next
+	}
+	if !isWithinWorkRoot(realRoot, cur) {
+		return "", "", fmt.Errorf("path %q escapes workspace", relPath)
+	}
+	return cur, cleaned, nil
 }
 
 type overlayFileRecord struct {
@@ -436,42 +527,58 @@ type OverlayState struct {
 func (o *OverlayState) mkdirAllTracked(dir string) error {
 	cleanDir := filepath.Clean(dir)
 	cleanRoot := filepath.Clean(o.WorkDir)
-	var missing []string
-	cur := cleanDir
-	for {
-		if _, err := os.Stat(cur); err == nil {
-			break
-		} else if !os.IsNotExist(err) {
-			return err
-		}
-		missing = append(missing, cur)
-		parent := filepath.Dir(cur)
-		if parent == cur || cur == cleanRoot {
-			break
-		}
-		cur = parent
+	rel, err := filepath.Rel(cleanRoot, cleanDir)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("overlay directory %q escapes workspace", dir)
 	}
-	for i := len(missing) - 1; i >= 0; i-- {
-		if err := os.Mkdir(missing[i], 0o750); err != nil {
-			if os.IsExist(err) {
-				continue
-			}
-			return err
+	if rel == "." {
+		return nil
+	}
+	cur := cleanRoot
+	for _, seg := range strings.Split(filepath.ToSlash(rel), "/") {
+		if seg == "" || seg == "." {
+			continue
 		}
-		o.CreatedDirs = append(o.CreatedDirs, missing[i])
+		cur = filepath.Join(cur, seg)
+		info, lErr := os.Lstat(cur)
+		switch {
+		case lErr == nil:
+			if info.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("refusing to traverse symlink %q during overlay injection", cur)
+			}
+			if !info.IsDir() {
+				return fmt.Errorf("existing non-directory %q blocks overlay directory creation", cur)
+			}
+		case os.IsNotExist(lErr):
+			if mkErr := os.Mkdir(cur, 0o750); mkErr != nil {
+				if os.IsExist(mkErr) {
+					continue
+				}
+				return mkErr
+			}
+			o.CreatedDirs = append(o.CreatedDirs, cur)
+		default:
+			return lErr
+		}
 	}
 	return nil
 }
 
 func (o *OverlayState) writeFileTracked(path string, content []byte, perm os.FileMode) error {
 	cleanPath := filepath.Clean(path)
+	if !isWithinWorkRoot(o.WorkDir, cleanPath) {
+		return fmt.Errorf("overlay file %q escapes workspace", path)
+	}
 	if o.recorded == nil {
 		o.recorded = make(map[string]bool)
 	}
 	if !o.recorded[cleanPath] {
-		info, err := os.Stat(cleanPath)
+		info, err := os.Lstat(cleanPath)
 		switch {
 		case err == nil:
+			if info.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("refusing to overwrite symlink %q during overlay injection", cleanPath)
+			}
 			if info.IsDir() {
 				return fmt.Errorf("cannot overwrite existing directory %q with injected file", cleanPath)
 			}
@@ -499,10 +606,14 @@ func (o *OverlayState) writeFileTracked(path string, content []byte, perm os.Fil
 }
 
 // InjectAgentOverlay 将 Agent 绑定的 Skills（.claude/skills 与 .agents/skills）和 AGENTS.md 临时物化到工作区。
-// 仅记录本次新建的目录与写入的文件；已存在文件会完整备份内容与权限，清理时无损还原，绝不误删仓库原有文件（R03）。
+// 仅记录本次新建的目录与写入的文件；已存在文件会完整备份内容与权限，拒绝穿越符号链接，清理时无损还原（R03 / F02）。
 func InjectAgentOverlay(workDir string, prof *AgentProfile) (st *OverlayState, retErr error) {
+	realRoot, err := resolveRealPathBestEffort(workDir)
+	if err != nil {
+		return nil, fmt.Errorf("resolve workdir for overlay: %w", err)
+	}
 	st = &OverlayState{
-		WorkDir:  filepath.Clean(workDir),
+		WorkDir:  realRoot,
 		recorded: make(map[string]bool),
 	}
 	if prof == nil {
@@ -515,11 +626,15 @@ func InjectAgentOverlay(workDir string, prof *AgentProfile) (st *OverlayState, r
 	}()
 
 	for _, sk := range prof.Skills {
+		skKey := strings.TrimSpace(sk.Key)
+		if skKey == "" || skKey == "." || skKey == ".." || strings.ContainsAny(skKey, `/\`) {
+			return st, fmt.Errorf("invalid skill key %q for overlay injection", sk.Key)
+		}
 		for _, rootRel := range []string{
-			filepath.Join(".claude", "skills", sk.Key),
-			filepath.Join(".agents", "skills", sk.Key),
+			filepath.Join(".claude", "skills", skKey),
+			filepath.Join(".agents", "skills", skKey),
 		} {
-			skillDir := filepath.Join(workDir, rootRel)
+			skillDir := filepath.Join(realRoot, rootRel)
 			if err := st.mkdirAllTracked(skillDir); err != nil {
 				return st, err
 			}
@@ -529,7 +644,11 @@ func InjectAgentOverlay(workDir string, prof *AgentProfile) (st *OverlayState, r
 				return st, err
 			}
 			for _, f := range sk.Files {
-				fPath := filepath.Join(skillDir, filepath.FromSlash(f.Path))
+				cleanRel, vErr := validateSafeRelPath(f.Path)
+				if vErr != nil {
+					return st, fmt.Errorf("invalid skill file path %q: %w", f.Path, vErr)
+				}
+				fPath := filepath.Join(skillDir, filepath.FromSlash(cleanRel))
 				if err := st.mkdirAllTracked(filepath.Dir(fPath)); err != nil {
 					return st, err
 				}
@@ -541,13 +660,21 @@ func InjectAgentOverlay(workDir string, prof *AgentProfile) (st *OverlayState, r
 	}
 
 	if strings.TrimSpace(prof.AgentsMD) != "" {
-		target := filepath.Join(workDir, "AGENTS.md")
-		if orig, err := os.ReadFile(target); err == nil {
+		target := filepath.Join(realRoot, "AGENTS.md")
+		info, lErr := os.Lstat(target)
+		if lErr == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				return st, fmt.Errorf("refusing to overwrite symlink %q during overlay injection", target)
+			}
+			orig, rErr := os.ReadFile(target)
+			if rErr != nil {
+				return st, rErr
+			}
 			merged := string(orig) + "\n\n<!-- forgeflow-injected-agents-md -->\n" + prof.AgentsMD + "\n"
 			if wErr := st.writeFileTracked(target, []byte(merged), 0o600); wErr != nil {
 				return st, wErr
 			}
-		} else if os.IsNotExist(err) {
+		} else if os.IsNotExist(lErr) {
 			if wErr := st.writeFileTracked(target, []byte(prof.AgentsMD), 0o600); wErr != nil {
 				return st, wErr
 			}
@@ -684,10 +811,37 @@ func (r *Runner) runCLIAgentTask(ctx context.Context, workDir string, task *Task
 
 	artifacts := collectOutputFileArtifacts(workDir, task.OutputFiles, task.OutputFile)
 	if strings.TrimSpace(task.OutputFile) != "" && len(artifacts) == 0 && strings.TrimSpace(stdout) != "" {
-		outTarget := filepath.Join(workDir, filepath.FromSlash(task.OutputFile))
-		_ = os.MkdirAll(filepath.Dir(outTarget), 0o750)
-		_ = os.WriteFile(outTarget, []byte(stdout), 0o600)
-		artifacts = append(artifacts, ArtifactUpload{Path: task.OutputFile, Content: stdout})
+		outTarget, cleanOut, pErr := resolveSafeWorkPath(workDir, task.OutputFile, true)
+		if pErr != nil {
+			return TaskCompletion{
+				Status:       "failed",
+				ExitCode:     &exitCode,
+				Stdout:       stdout,
+				Stderr:       stderr,
+				ErrorMessage: fmt.Sprintf("invalid output_file %q: %v", task.OutputFile, pErr),
+			}
+		}
+		if prof.PermissionMode != "readonly" {
+			if err := os.MkdirAll(filepath.Dir(outTarget), 0o750); err != nil {
+				return TaskCompletion{
+					Status:       "failed",
+					ExitCode:     &exitCode,
+					Stdout:       stdout,
+					Stderr:       stderr,
+					ErrorMessage: fmt.Sprintf("mkdir output_file %q: %v", cleanOut, err),
+				}
+			}
+			if err := os.WriteFile(outTarget, []byte(stdout), 0o600); err != nil {
+				return TaskCompletion{
+					Status:       "failed",
+					ExitCode:     &exitCode,
+					Stdout:       stdout,
+					Stderr:       stderr,
+					ErrorMessage: fmt.Sprintf("write output_file %q: %v", cleanOut, err),
+				}
+			}
+		}
+		artifacts = append(artifacts, ArtifactUpload{Path: cleanOut, Content: stdout})
 	}
 
 	return TaskCompletion{
@@ -785,11 +939,10 @@ func buildCLITaskPrompt(workDir string, task *TaskPayload) (string, error) {
 		b.WriteString("请按照工作区中的 AGENTS.md 与 Skills 规范完成本次任务。")
 	}
 	for _, rel := range task.InputFiles {
-		clean := filepath.ToSlash(filepath.Clean(strings.TrimSpace(rel)))
-		if clean == "" || clean == "." || strings.HasPrefix(clean, "../") || filepath.IsAbs(rel) {
-			return "", fmt.Errorf("invalid input_file path %q", rel)
+		full, clean, err := resolveSafeWorkPath(workDir, rel, false)
+		if err != nil {
+			return "", fmt.Errorf("invalid input_file path %q: %w", rel, err)
 		}
-		full := filepath.Join(workDir, filepath.FromSlash(clean))
 		data, err := os.ReadFile(full)
 		if err != nil {
 			return "", fmt.Errorf("required input_file %q missing or unreadable: %w", clean, err)
@@ -906,6 +1059,10 @@ func copyDirClean(src, dst string) error {
 		if d.IsDir() {
 			return os.MkdirAll(target, 0o750)
 		}
+		// F02: 跳过符号链接与非普通文件，避免复制仓库外敏感文件或被断链中断任务。
+		if d.Type()&os.ModeSymlink != 0 || !d.Type().IsRegular() {
+			return nil
+		}
 		data, err := os.ReadFile(path)
 		if err != nil {
 			return err
@@ -929,6 +1086,9 @@ func snapshotDirHashes(root string) map[string]string {
 			if d.Name() == ".git" || d.Name() == "node_modules" {
 				return filepath.SkipDir
 			}
+			return nil
+		}
+		if d.Type()&os.ModeSymlink != 0 || !d.Type().IsRegular() {
 			return nil
 		}
 		rel, err := filepath.Rel(root, p)

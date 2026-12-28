@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/richard667/forgeflow/consts"
 	"github.com/richard667/forgeflow/consts/errcode"
 	"github.com/richard667/forgeflow/dal"
 	"github.com/richard667/forgeflow/dal/gen"
@@ -366,7 +367,7 @@ func (s *runService) GetWorkerTaskStatus(ctx context.Context, workerID, taskID i
 	return row.Status, nil
 }
 
-// CompleteWorkerTask 接收 Worker 上报的任务终态结果、落盘回传产物并唤醒对应步骤协程（Spec 002 B14）。
+// CompleteWorkerTask 接收 Worker 上报的任务终态结果：先校验并落盘产物、合并流式日志，再原子提交 DB 终态（支持幂等重报，F04 / Spec 002 B14）。
 func (s *runService) CompleteWorkerTask(ctx context.Context, workerID, taskID int64, comp WorkerTaskCompletion) error {
 	st := strings.TrimSpace(comp.Status)
 	if st == "" {
@@ -377,62 +378,143 @@ func (s *runService) CompleteWorkerTask(ctx context.Context, workerID, taskID in
 	default:
 		return errcode.InvalidParam(fmt.Sprintf("invalid completion status: %q", st))
 	}
+	comp.Status = st
 
-	resBytes, err := json.Marshal(comp)
-	if err != nil {
-		return fmt.Errorf("marshal worker task completion: %w", err)
-	}
-
-	row, err := dal.Get().CompleteWorkerTask(ctx, gen.CompleteWorkerTaskParams{
+	existing, err := dal.Get().GetWorkerTaskByID(ctx, gen.GetWorkerTaskByIDParams{
 		ID:       taskID,
 		WorkerID: workerID,
-		Status:   st,
-		Result:   resBytes,
 	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return errcode.NotFound("worker task not found or already completed")
+			return errcode.NotFound("worker task not found")
 		}
-		return fmt.Errorf("complete worker task: %w", err)
+		return fmt.Errorf("load worker task: %w", err)
 	}
 
-	// 将流式上报的累计日志并入最终结果对象。
-	if comp.Stdout == "" && row.Stdout != "" {
-		comp.Stdout = row.Stdout
-	} else if comp.Stdout != "" && row.Stdout != "" && !strings.Contains(comp.Stdout, row.Stdout) {
-		comp.Stdout = row.Stdout + comp.Stdout
-	}
-	if comp.Stderr == "" && row.Stderr != "" {
-		comp.Stderr = row.Stderr
-	} else if comp.Stderr != "" && row.Stderr != "" && !strings.Contains(comp.Stderr, row.Stderr) {
-		comp.Stderr = row.Stderr + comp.Stderr
+	// F04: 若任务已终态，相同终态视为幂等重报（200），冲突终态返回 409。
+	if existing.Status == "succeeded" || existing.Status == "failed" || existing.Status == "cancelled" {
+		if existing.Status == st {
+			stored := decodeStoredWorkerCompletion(existing)
+			s.notifyTaskWaiter(existing.ID, stored)
+			return nil
+		}
+		return errcode.Conflict(fmt.Sprintf("worker task already terminal with status %q", existing.Status))
 	}
 
-	// R15: 若 Worker 回传了产物文件，按工作区模式安全落盘（非 in_place 写入独立 Run 归档目录，不污染源仓库；写入失败返回错误）。
+	runRow, rErr := dal.Get().GetRunByID(ctx, existing.RunID)
+	if rErr != nil {
+		if errors.Is(rErr, pgx.ErrNoRows) {
+			return errcode.NotFound("run for worker task not found")
+		}
+		return fmt.Errorf("load run for worker task: %w", rErr)
+	}
+	if consts.RunStatus(runRow.Status).IsTerminal() {
+		return errcode.Conflict("run is already in terminal state")
+	}
+
+	// F04/R15: 先校验全部产物路径并落盘，再提交 DB 终态，杜绝 checkDBTerminal 抢读到未落盘产物或失败后不可重试。
 	if len(comp.Artifacts) > 0 {
-		runRow, rErr := dal.Get().GetRunByID(ctx, row.RunID)
-		if rErr != nil {
-			return fmt.Errorf("load run for worker artifacts: %w", rErr)
-		}
 		targetRoot := runArtifactRoot(runRow.ID, runRow.WorkspaceDir, runRow.WorkspaceMode, runRow.WorkerID != nil)
 		if targetRoot != "" {
+			type resolvedArtifact struct {
+				fullPath string
+				relPath  string
+				content  string
+			}
+			resolved := make([]resolvedArtifact, 0, len(comp.Artifacts))
 			for _, art := range comp.Artifacts {
-				fullPath, _, pErr := ir.ResolveWorkspacePath(targetRoot, art.Path)
+				fullPath, cleaned, pErr := ir.ResolveWorkspaceWritePath(targetRoot, art.Path)
 				if pErr != nil {
 					return errcode.InvalidParam(fmt.Sprintf("invalid uploaded artifact path %q: %v", art.Path, pErr))
 				}
-				if mkErr := os.MkdirAll(filepath.Dir(fullPath), 0o750); mkErr != nil {
-					return fmt.Errorf("mkdir for uploaded artifact %q: %w", art.Path, mkErr)
+				resolved = append(resolved, resolvedArtifact{
+					fullPath: fullPath,
+					relPath:  cleaned,
+					content:  art.Content,
+				})
+			}
+			for _, art := range resolved {
+				if mkErr := os.MkdirAll(filepath.Dir(art.fullPath), 0o750); mkErr != nil {
+					return fmt.Errorf("mkdir for uploaded artifact %q: %w", art.relPath, mkErr)
 				}
-				if wErr := os.WriteFile(fullPath, []byte(art.Content), 0o600); wErr != nil {
-					return fmt.Errorf("write uploaded artifact %q: %w", art.Path, wErr)
+				if wErr := os.WriteFile(art.fullPath, []byte(art.content), 0o600); wErr != nil {
+					return fmt.Errorf("write uploaded artifact %q: %w", art.relPath, wErr)
 				}
 			}
 		}
 	}
 
-	s.notifyTaskWaiter(row.ID, comp)
+	finalComp := comp
+	err = dal.WithTx(ctx, func(q gen.Querier) error {
+		fresh, lErr := q.GetWorkerTaskByID(ctx, gen.GetWorkerTaskByIDParams{
+			ID:       taskID,
+			WorkerID: workerID,
+		})
+		if lErr != nil {
+			if errors.Is(lErr, pgx.ErrNoRows) {
+				return errcode.NotFound("worker task not found")
+			}
+			return fmt.Errorf("reload worker task in tx: %w", lErr)
+		}
+		if fresh.Status == "succeeded" || fresh.Status == "failed" || fresh.Status == "cancelled" {
+			if fresh.Status == st {
+				finalComp = decodeStoredWorkerCompletion(fresh)
+				return nil
+			}
+			return errcode.Conflict(fmt.Sprintf("worker task already terminal with status %q", fresh.Status))
+		}
+
+		// F04: 先合并流式累计日志，再序列化存入 worker_tasks.result，确保 DB 兜底路径不丢日志。
+		merged := mergeWorkerTaskLogs(comp, fresh.Stdout, fresh.Stderr)
+		resBytes, mErr := json.Marshal(merged)
+		if mErr != nil {
+			return fmt.Errorf("marshal worker task completion: %w", mErr)
+		}
+		if _, cErr := q.CompleteWorkerTask(ctx, gen.CompleteWorkerTaskParams{
+			ID:       taskID,
+			WorkerID: workerID,
+			Status:   st,
+			Result:   resBytes,
+		}); cErr != nil {
+			if errors.Is(cErr, pgx.ErrNoRows) {
+				return errcode.Conflict("worker task cannot be completed (run terminal or already updated)")
+			}
+			return fmt.Errorf("complete worker task: %w", cErr)
+		}
+		finalComp = merged
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
+	s.notifyTaskWaiter(taskID, finalComp)
 	return nil
+}
+
+func mergeWorkerTaskLogs(comp WorkerTaskCompletion, streamedStdout, streamedStderr string) WorkerTaskCompletion {
+	if comp.Stdout == "" && streamedStdout != "" {
+		comp.Stdout = streamedStdout
+	} else if comp.Stdout != "" && streamedStdout != "" && !strings.Contains(comp.Stdout, streamedStdout) {
+		comp.Stdout = streamedStdout + comp.Stdout
+	}
+	if comp.Stderr == "" && streamedStderr != "" {
+		comp.Stderr = streamedStderr
+	} else if comp.Stderr != "" && streamedStderr != "" && !strings.Contains(comp.Stderr, streamedStderr) {
+		comp.Stderr = streamedStderr + comp.Stderr
+	}
+	return comp
+}
+
+func decodeStoredWorkerCompletion(row gen.WorkerTask) WorkerTaskCompletion {
+	var comp WorkerTaskCompletion
+	if len(row.Result) > 0 {
+		_ = json.Unmarshal(row.Result, &comp)
+	}
+	if comp.Status == "" {
+		comp.Status = row.Status
+	}
+	return mergeWorkerTaskLogs(comp, row.Stdout, row.Stderr)
 }
 
 // runArtifactRoot 返回服务端存放/校验 Run 产物的目录：非 in_place 的 Worker Run 使用独立归档目录，避免污染源仓库且隔离并发运行（R15）。
@@ -474,6 +556,37 @@ func toWorkerTaskDTO(r gen.WorkerTask) *WorkerTaskDTO {
 	}
 }
 
+// resolveAssistantRuntime 可在单测中替换以解耦数据库依赖，默认调用 AssistantService 解析运行时密钥与配置。
+var resolveAssistantRuntime = func(ctx context.Context, key string) (assistantsvc.RuntimeConfig, error) {
+	return assistantsvc.NewAssistantService().ResolveRuntimeConfig(ctx, key)
+}
+
+func composeStepSystemPrompt(basePrompt, stepOverride string) string {
+	base := strings.TrimSpace(basePrompt)
+	override := strings.TrimSpace(stepOverride)
+	if override == "" {
+		return base
+	}
+	if base == "" {
+		return override
+	}
+	// F05: 避免与旧快照中已拷贝进 with.system_prompt 的基础系统提示词/Skills 重复拼接。
+	if override == base || strings.HasPrefix(override, base) {
+		return override
+	}
+	return base + "\n\n" + override
+}
+
+func hasResolvedCredentials(plainKey, apiKeyEnv string) bool {
+	if strings.TrimSpace(plainKey) != "" {
+		return true
+	}
+	if envName := strings.TrimSpace(apiKeyEnv); envName != "" && strings.TrimSpace(os.Getenv(envName)) != "" {
+		return true
+	}
+	return false
+}
+
 // resolveLLMRequestForStep 统一解析步骤的 LLM 调用配置：优先支持 AI 小助手（assistant_ref，内存解密密钥+拼装 Skills），兼容原有 model_ref。
 func resolveLLMRequestForStep(
 	ctx context.Context,
@@ -485,24 +598,30 @@ func resolveLLMRequestForStep(
 	jsonMode bool,
 ) (llm.Request, error) {
 	if ref := strings.TrimSpace(assistantRef); ref != "" {
-		// R23: 优先使用 Run 创建时冻结在 definition_snapshot 中的非敏感配置与 Skills，仅动态加载受控凭据。
+		// R23/F05: 优先使用 Run 创建时冻结在 definition_snapshot 中的非敏感配置与 Skills，仅动态加载受控凭据。
 		if frozen, hasFrozen := def.Assistants[ref]; hasFrozen && strings.TrimSpace(frozen.Provider) != "" && strings.TrimSpace(frozen.Model) != "" {
 			plainKey := ""
 			apiKeyEnv := frozen.APIKeyEnv
-			if rtCfg, rErr := assistantsvc.NewAssistantService().ResolveRuntimeConfig(ctx, ref); rErr == nil {
+			if rtCfg, rErr := resolveAssistantRuntime(ctx, ref); rErr == nil {
 				plainKey = rtCfg.APIKeyPlain
 				if apiKeyEnv == "" {
 					apiKeyEnv = rtCfg.Assistant.APIKeyEnv
 				}
-			}
-			sysPrompt := frozen.SystemPrompt
-			if override := strings.TrimSpace(stepSystemPrompt); override != "" && override != strings.TrimSpace(frozen.SystemPrompt) {
-				if sysPrompt != "" {
-					sysPrompt = sysPrompt + "\n\n" + override
-				} else {
-					sysPrompt = override
+			} else {
+				var bizErr *errcode.Error
+				isNotFound := errors.As(rErr, &bizErr) && bizErr.Code == errcode.CodeNotFound
+				if !isNotFound {
+					return llm.Request{}, rErr
+				}
+				// 若小助手已被删除但快照保留有效 APIKeyEnv 且宿主机已设置，则允许回退；否则明确报错。
+				if !hasResolvedCredentials("", apiKeyEnv) {
+					return llm.Request{}, errcode.ServiceUnavailable("assistant credentials unavailable", rErr)
 				}
 			}
+			if !hasResolvedCredentials(plainKey, apiKeyEnv) {
+				return llm.Request{}, errcode.ServiceUnavailable("assistant credentials unavailable: missing api_key or api_key_env", nil)
+			}
+			sysPrompt := composeStepSystemPrompt(frozen.SystemPrompt, stepSystemPrompt)
 			return llm.Request{
 				Provider:    frozen.Provider,
 				Model:       frozen.Model,
@@ -517,18 +636,14 @@ func resolveLLMRequestForStep(
 			}, nil
 		}
 
-		rtCfg, err := assistantsvc.NewAssistantService().ResolveRuntimeConfig(ctx, ref)
+		rtCfg, err := resolveAssistantRuntime(ctx, ref)
 		if err != nil {
 			return llm.Request{}, err
 		}
-		sysPrompt := rtCfg.SystemPrompt
-		if override := strings.TrimSpace(stepSystemPrompt); override != "" && override != strings.TrimSpace(rtCfg.Assistant.SystemPrompt) {
-			if sysPrompt != "" {
-				sysPrompt = sysPrompt + "\n\n" + override
-			} else {
-				sysPrompt = override
-			}
+		if !hasResolvedCredentials(rtCfg.APIKeyPlain, rtCfg.Assistant.APIKeyEnv) {
+			return llm.Request{}, errcode.ServiceUnavailable("assistant credentials unavailable: missing api_key or api_key_env", nil)
 		}
+		sysPrompt := composeStepSystemPrompt(rtCfg.SystemPrompt, stepSystemPrompt)
 		var maxTok *int
 		if rtCfg.Assistant.MaxTokens != nil {
 			v := int(*rtCfg.Assistant.MaxTokens)

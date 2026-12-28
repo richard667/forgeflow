@@ -776,4 +776,24 @@ func TestSpec006_B6_WorkspaceSpecListAndWrite(t *testing.T) {
 	if st != http.StatusServiceUnavailable {
 		t.Fatalf("[R24] missing credentials expected 503, got %d body=%s", st, string(raw))
 	}
+
+	// F02: WriteSpec MUST reject symlinked spec_dir or symlinked target .md escaping workspace (400)
+	outsideDir := t.TempDir()
+	symlinkWS := t.TempDir()
+	if err := os.Symlink(outsideDir, filepath.Join(symlinkWS, "docs")); err != nil {
+		t.Fatalf("symlink docs: %v", err)
+	}
+	symWriteBody, _ := json.Marshal(map[string]any{
+		"workspace_path": symlinkWS,
+		"spec_dir":       "docs/specs",
+		"filename":       "escape.md",
+		"content":        "# Escape\n",
+	})
+	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/assistants/%d/specs", customAsst.Data.ID), token, symWriteBody)
+	if st != http.StatusBadRequest {
+		t.Fatalf("[F02] symlinked spec_dir write expected 400, got %d body=%s", st, string(raw))
+	}
+	if _, err := os.Stat(filepath.Join(outsideDir, "specs", "escape.md")); !os.IsNotExist(err) {
+		t.Fatalf("[F02] spec file escaped workspace via symlink!")
+	}
 }

@@ -23,6 +23,7 @@ import (
 	"github.com/richard667/forgeflow/pkg/llm"
 	"github.com/richard667/forgeflow/pkg/proxy"
 	"github.com/richard667/forgeflow/service/ir"
+	"github.com/richard667/forgeflow/utils"
 )
 
 type harnessExecutor struct{}
@@ -563,25 +564,16 @@ func buildIsolatedHarnessEnv(
 		}
 	}
 
-	baseEnv := make([]string, 0, len(os.Environ())+12)
-	for _, kv := range os.Environ() {
+	allBlockedSecrets := append(append([]string(nil), blockedSecrets...), platformSecretsFromConfig()...)
+	sanitizedEnv := utils.SanitizePlatformEnv(os.Environ(), allBlockedSecrets...)
+	baseEnv := make([]string, 0, len(sanitizedEnv)+12)
+	for _, kv := range sanitizedEnv {
 		idx := strings.IndexByte(kv, '=')
 		if idx <= 0 {
 			continue
 		}
 		k := kv[:idx]
-		v := kv[idx+1:]
 		if blockedEnvNames[k] {
-			continue
-		}
-		containsSecret := false
-		for _, sec := range blockedSecrets {
-			if sec != "" && strings.Contains(v, sec) {
-				containsSecret = true
-				break
-			}
-		}
-		if containsSecret {
 			continue
 		}
 		// 清除常见模型密钥环境变量，防止泄露到 CLI 子进程。

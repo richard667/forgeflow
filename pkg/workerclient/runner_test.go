@@ -258,3 +258,96 @@ func TestWorkerHelpers_R20_R40_MissingInputDeletionsAndEnvSanitization(t *testin
 		t.Fatalf("[R40] expected non-platform CLI env preserved, got %s", joined)
 	}
 }
+
+func TestF01_WorkerCommandAndCLIStripPlatformSecrets(t *testing.T) {
+	t.Setenv("FORGEFLOW_MASTER_KEY", "master-key-worker-f01")
+	t.Setenv("FORGEFLOW_DB_DSN", "postgres://worker-secret")
+	t.Setenv("FORGEFLOW_JWT_SECRET", "jwt-worker-f01")
+	t.Setenv("FORGEFLOW_ADMIN_USER", "rootadmin")
+	t.Setenv("FORGEFLOW_ADMIN_PASSWORD", "admin-worker-f01")
+	t.Setenv("TEST_DATABASE_URL", "postgres://test-worker-f01")
+	t.Setenv("WORKER_NORMAL_VAR", "keep-worker-f01")
+
+	workDir := t.TempDir()
+	r := &Runner{}
+	cmdComp := r.runCommandTask(context.Background(), workDir, &TaskPayload{Cmd: "env"})
+	if cmdComp.Status != "succeeded" {
+		t.Fatalf("[F01] worker command failed: %+v", cmdComp)
+	}
+	for _, forbidden := range []string{
+		"FORGEFLOW_MASTER_KEY", "master-key-worker-f01",
+		"FORGEFLOW_DB_DSN", "FORGEFLOW_JWT_SECRET",
+		"FORGEFLOW_ADMIN_USER", "FORGEFLOW_ADMIN_PASSWORD", "admin-worker-f01",
+		"TEST_DATABASE_URL",
+	} {
+		if strings.Contains(cmdComp.Stdout, forbidden) {
+			t.Fatalf("[F01] worker command leaked %q", forbidden)
+		}
+	}
+	if !strings.Contains(cmdComp.Stdout, "WORKER_NORMAL_VAR=keep-worker-f01") {
+		t.Fatalf("[F01] worker command dropped normal env")
+	}
+
+	cliOut, _, code, _, err := invokeCLI(context.Background(), workDir, "", "env", &AgentProfile{CLIType: "claude"}, "", "hi", "")
+	if err != nil || code != 0 {
+		t.Fatalf("[F01] worker invokeCLI failed: code=%d err=%v", code, err)
+	}
+	for _, forbidden := range []string{
+		"FORGEFLOW_MASTER_KEY", "master-key-worker-f01",
+		"FORGEFLOW_ADMIN_PASSWORD", "admin-worker-f01",
+	} {
+		if strings.Contains(cliOut, forbidden) {
+			t.Fatalf("[F01] worker invokeCLI leaked %q", forbidden)
+		}
+	}
+}
+
+func TestF02_WorkerSymlinkSafety(t *testing.T) {
+	outside := t.TempDir()
+	secretPath := filepath.Join(outside, "secret.txt")
+	if err := os.WriteFile(secretPath, []byte("outside-secret"), 0o600); err != nil {
+		t.Fatalf("write secret: %v", err)
+	}
+
+	// 1. copyDirClean must skip external symlinks & broken symlinks without failing or copying outside files
+	src := t.TempDir()
+	dst := t.TempDir()
+	if err := os.WriteFile(filepath.Join(src, "safe.txt"), []byte("safe"), 0o600); err != nil {
+		t.Fatalf("write safe: %v", err)
+	}
+	if err := os.Symlink(secretPath, filepath.Join(src, "ext_link.txt")); err != nil {
+		t.Fatalf("symlink ext: %v", err)
+	}
+	if err := os.Symlink(filepath.Join(outside, "does-not-exist.txt"), filepath.Join(src, "broken_link.txt")); err != nil {
+		t.Fatalf("symlink broken: %v", err)
+	}
+	if err := copyDirClean(src, dst); err != nil {
+		t.Fatalf("[F02] copyDirClean failed on repo with symlinks: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dst, "ext_link.txt")); !os.IsNotExist(err) {
+		t.Fatalf("[F02] copyDirClean copied external symlink target into workspace!")
+	}
+	if data, err := os.ReadFile(filepath.Join(dst, "safe.txt")); err != nil || string(data) != "safe" {
+		t.Fatalf("[F02] safe file missing after copyDirClean: err=%v data=%q", err, string(data))
+	}
+
+	// 2. InjectAgentOverlay must reject external symlink at .agents/skills/demo
+	ws := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(ws, ".agents", "skills"), 0o750); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.Symlink(outside, filepath.Join(ws, ".agents", "skills", "demo")); err != nil {
+		t.Fatalf("symlink demo: %v", err)
+	}
+	_, err := InjectAgentOverlay(ws, &AgentProfile{
+		Key:     "coder",
+		CLIType: "claude",
+		Skills:  []MaterializedSkill{{Key: "demo", Content: "# pwn"}},
+	})
+	if err == nil {
+		t.Fatalf("[F02] InjectAgentOverlay allowed writing through external symlink!")
+	}
+	if _, statErr := os.Stat(filepath.Join(outside, "SKILL.md")); !os.IsNotExist(statErr) {
+		t.Fatalf("[F02] InjectAgentOverlay wrote SKILL.md outside workspace!")
+	}
+}

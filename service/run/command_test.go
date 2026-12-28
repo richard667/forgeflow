@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -78,5 +79,69 @@ func TestExtractStepOutputs(t *testing.T) {
 	}
 	if len(arts) != 1 || arts[0] != "artifacts/report.json" {
 		t.Fatalf("unexpected artifacts: %+v", arts)
+	}
+}
+
+func TestCommandAndHarnessEnv_F01StripsPlatformSecrets(t *testing.T) {
+	t.Setenv("FORGEFLOW_MASTER_KEY", "master-secret-f01")
+	t.Setenv("FORGEFLOW_DB_DSN", "postgres://user:pass@127.0.0.1:5432/prod")
+	t.Setenv("FORGEFLOW_JWT_SECRET", "jwt-secret-f01")
+	t.Setenv("FORGEFLOW_ADMIN_USER", "superadmin")
+	t.Setenv("FORGEFLOW_ADMIN_PASSWORD", "admin-pass-f01")
+	t.Setenv("TEST_DATABASE_URL", "postgres://test-db-f01")
+	t.Setenv("SAFE_DEV_FLAG", "keep-me-f01")
+
+	ws := t.TempDir()
+	exec := &commandExecutor{}
+	res := exec.Execute(context.Background(), &StepExecContext{
+		RunID:        1,
+		StepRunID:    1,
+		WorkspaceDir: ws,
+		Step: &ir.StepDef{
+			Key:         "env_check",
+			Type:        consts.StepTypeCommand,
+			CommandWith: &ir.CommandWith{Cmd: "env"},
+		},
+		Params:      map[string]any{},
+		StepOutputs: map[string]map[string]any{},
+	})
+	if res.Status != consts.StepStatusSucceeded {
+		t.Fatalf("[F01] command failed: %+v", res)
+	}
+	for _, forbidden := range []string{
+		"FORGEFLOW_MASTER_KEY",
+		"master-secret-f01",
+		"FORGEFLOW_DB_DSN",
+		"FORGEFLOW_JWT_SECRET",
+		"jwt-secret-f01",
+		"FORGEFLOW_ADMIN_USER",
+		"FORGEFLOW_ADMIN_PASSWORD",
+		"admin-pass-f01",
+		"TEST_DATABASE_URL",
+	} {
+		if strings.Contains(res.Stdout, forbidden) {
+			t.Fatalf("[F01] local commandExecutor leaked %q into child env", forbidden)
+		}
+	}
+	if !strings.Contains(res.Stdout, "SAFE_DEV_FLAG=keep-me-f01") {
+		t.Fatalf("[F01] expected normal env SAFE_DEV_FLAG preserved")
+	}
+
+	harnessEnv := strings.Join(buildIsolatedHarnessEnv("claude", nil, ir.ModelConfig{}, false, nil, "", nil, nil), "\n")
+	for _, forbidden := range []string{
+		"FORGEFLOW_MASTER_KEY",
+		"master-secret-f01",
+		"FORGEFLOW_DB_DSN",
+		"FORGEFLOW_JWT_SECRET",
+		"FORGEFLOW_ADMIN_PASSWORD",
+		"admin-pass-f01",
+		"TEST_DATABASE_URL",
+	} {
+		if strings.Contains(harnessEnv, forbidden) {
+			t.Fatalf("[F01] harnessExecutor leaked %q into child env", forbidden)
+		}
+	}
+	if !strings.Contains(harnessEnv, "SAFE_DEV_FLAG=keep-me-f01") {
+		t.Fatalf("[F01] expected normal env preserved in harness")
 	}
 }
