@@ -1,0 +1,446 @@
+package run
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/richard667/forgeflow/consts/errcode"
+	"github.com/richard667/forgeflow/dal"
+	"github.com/richard667/forgeflow/dal/gen"
+	"github.com/richard667/forgeflow/pkg/llm"
+	assistantsvc "github.com/richard667/forgeflow/service/assistant"
+	"github.com/richard667/forgeflow/service/ir"
+)
+
+// WorkerChatTurn 表示下发给 Worker 的历史对话消息条目（用于 CLI Session Resume 失败时兜底拼接）。
+type WorkerChatTurn struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+}
+
+// WorkerArtifactUpload 表示 Worker 上传回 Server 的文本产物文件。
+type WorkerArtifactUpload struct {
+	Path    string `json:"path"`
+	Content string `json:"content"`
+}
+
+// WorkerTaskPayload 表示 Server 下发给 Worker 的自包含步骤执行载荷（Spec 002 B14 / Spec 003 B12）。
+type WorkerTaskPayload struct {
+	WorkspacePath string                       `json:"workspace_path"`
+	WorkspaceMode string                       `json:"workspace_mode"`
+	Cmd           string                       `json:"cmd,omitempty"`
+	Env           map[string]string            `json:"env,omitempty"`
+	Prompt        string                       `json:"prompt,omitempty"`
+	SystemPrompt  string                       `json:"system_prompt,omitempty"`
+	InputFiles    []string                     `json:"input_files,omitempty"`
+	WritePaths    []string                     `json:"write_paths,omitempty"`
+	OutputFile    string                       `json:"output_file,omitempty"`
+	OutputFormat  string                       `json:"output_format,omitempty"`
+	SessionID     string                       `json:"session_id,omitempty"`
+	History       []WorkerChatTurn             `json:"history,omitempty"`
+	TimeoutSec    int                          `json:"timeout_sec,omitempty"`
+	AgentProfile  *ir.MaterializedAgentProfile `json:"agent_profile,omitempty"`
+}
+
+// WorkerTaskDTO 表示 Worker 长轮询领取到的任务对象。
+type WorkerTaskDTO struct {
+	ID            int64                        `json:"id"`
+	WorkerID      int64                        `json:"worker_id"`
+	RunID         int64                        `json:"run_id"`
+	StepRunID     int64                        `json:"step_run_id"`
+	StepKey       string                       `json:"step_key"`
+	Type          string                       `json:"type"`
+	Status        string                       `json:"status"`
+	WorkspacePath string                       `json:"workspace_path"`
+	WorkspaceMode string                       `json:"workspace_mode"`
+	Cmd           string                       `json:"cmd,omitempty"`
+	Env           map[string]string            `json:"env,omitempty"`
+	Prompt        string                       `json:"prompt,omitempty"`
+	SystemPrompt  string                       `json:"system_prompt,omitempty"`
+	InputFiles    []string                     `json:"input_files,omitempty"`
+	WritePaths    []string                     `json:"write_paths,omitempty"`
+	OutputFile    string                       `json:"output_file,omitempty"`
+	OutputFormat  string                       `json:"output_format,omitempty"`
+	SessionID     string                       `json:"session_id,omitempty"`
+	History       []WorkerChatTurn             `json:"history,omitempty"`
+	TimeoutSec    int                          `json:"timeout_sec,omitempty"`
+	AgentProfile  *ir.MaterializedAgentProfile `json:"agent_profile,omitempty"`
+}
+
+// WorkerTaskCompletion 表示 Worker 上报的任务终态结果。
+type WorkerTaskCompletion struct {
+	Status       string                 `json:"status"` // succeeded | failed | cancelled
+	ExitCode     *int32                 `json:"exit_code,omitempty"`
+	Stdout       string                 `json:"stdout,omitempty"`
+	Stderr       string                 `json:"stderr,omitempty"`
+	OutputText   string                 `json:"output_text,omitempty"`
+	OutputJSON   any                    `json:"output_json,omitempty"`
+	ChangedFiles []string               `json:"changed_files,omitempty"`
+	SessionID    string                 `json:"session_id,omitempty"`
+	ErrorMessage string                 `json:"error_message,omitempty"`
+	Artifacts    []WorkerArtifactUpload `json:"artifacts,omitempty"`
+}
+
+// DispatchWorkerTaskFunc 定义将步骤任务派发至绑定 Worker 并等待完成的函数签名。
+type DispatchWorkerTaskFunc func(
+	ctx context.Context,
+	workerID int64,
+	runID int64,
+	stepRunID int64,
+	stepKey string,
+	taskType string,
+	payload WorkerTaskPayload,
+) (WorkerTaskCompletion, error)
+
+func (s *runService) workerNotifyChan(workerID int64) chan struct{} {
+	s.workerMu.Lock()
+	defer s.workerMu.Unlock()
+	ch, ok := s.workerNotify[workerID]
+	if !ok {
+		ch = make(chan struct{}, 1)
+		s.workerNotify[workerID] = ch
+	}
+	return ch
+}
+
+func (s *runService) signalWorker(workerID int64) {
+	ch := s.workerNotifyChan(workerID)
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
+}
+
+func (s *runService) registerTaskWaiter(taskID int64) chan WorkerTaskCompletion {
+	s.workerMu.Lock()
+	defer s.workerMu.Unlock()
+	ch := make(chan WorkerTaskCompletion, 1)
+	s.taskWaiters[taskID] = ch
+	return ch
+}
+
+func (s *runService) unregisterTaskWaiter(taskID int64) {
+	s.workerMu.Lock()
+	delete(s.taskWaiters, taskID)
+	s.workerMu.Unlock()
+}
+
+func (s *runService) notifyTaskWaiter(taskID int64, comp WorkerTaskCompletion) {
+	s.workerMu.Lock()
+	ch, ok := s.taskWaiters[taskID]
+	s.workerMu.Unlock()
+	if ok {
+		select {
+		case ch <- comp:
+		default:
+		}
+	}
+}
+
+// dispatchWorkerTask 创建持久化 worker_tasks 任务、唤醒长轮询 Worker 并等待结果或取消。
+func (s *runService) dispatchWorkerTask(
+	ctx context.Context,
+	workerID int64,
+	runID int64,
+	stepRunID int64,
+	stepKey string,
+	taskType string,
+	payload WorkerTaskPayload,
+) (WorkerTaskCompletion, error) {
+	payloadBytes, err := json.Marshal(payload)
+	if err != nil {
+		return WorkerTaskCompletion{}, fmt.Errorf("marshal worker task payload: %w", err)
+	}
+
+	taskRow, err := dal.Get().CreateWorkerTask(ctx, gen.CreateWorkerTaskParams{
+		WorkerID:  workerID,
+		RunID:     runID,
+		StepRunID: stepRunID,
+		StepKey:   stepKey,
+		TaskType:  taskType,
+		Payload:   payloadBytes,
+	})
+	if err != nil {
+		return WorkerTaskCompletion{}, fmt.Errorf("create worker task: %w", err)
+	}
+
+	waitCh := s.registerTaskWaiter(taskRow.ID)
+	defer s.unregisterTaskWaiter(taskRow.ID)
+
+	// 立即唤醒正在长轮询的 Worker。
+	s.signalWorker(workerID)
+
+	waitCtx := ctx
+	var cancel context.CancelFunc
+	if payload.TimeoutSec > 0 {
+		waitCtx, cancel = context.WithTimeout(ctx, time.Duration(payload.TimeoutSec)*time.Second)
+		defer cancel()
+	}
+
+	select {
+	case comp := <-waitCh:
+		return comp, nil
+	case <-waitCtx.Done():
+		bgCtx, bgCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = dal.Get().CancelWorkerTask(bgCtx, taskRow.ID)
+		bgCancel()
+		if errors.Is(waitCtx.Err(), context.DeadlineExceeded) {
+			return WorkerTaskCompletion{
+				Status:       "failed",
+				ErrorMessage: "worker task execution timed out",
+			}, nil
+		}
+		return WorkerTaskCompletion{Status: "cancelled"}, ctx.Err()
+	}
+}
+
+// PollWorkerTask 供 Worker 通过 HTTP 长轮询领取分配给自己的下一个待执行步骤任务（Spec 002 B14）。
+func (s *runService) PollWorkerTask(ctx context.Context, workerID int64, timeoutSec int) (*WorkerTaskDTO, error) {
+	if workerID <= 0 {
+		return nil, errcode.InvalidParam("invalid worker id")
+	}
+	if timeoutSec <= 0 {
+		timeoutSec = 10
+	}
+	if timeoutSec > 15 {
+		timeoutSec = 15
+	}
+
+	tryClaim := func() (*WorkerTaskDTO, error) {
+		row, err := dal.Get().ClaimNextWorkerTask(ctx, workerID)
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil, nil
+			}
+			return nil, fmt.Errorf("claim worker task: %w", err)
+		}
+		return toWorkerTaskDTO(row), nil
+	}
+
+	if dto, err := tryClaim(); err != nil || dto != nil {
+		return dto, err
+	}
+
+	notifyCh := s.workerNotifyChan(workerID)
+	deadline := time.NewTimer(time.Duration(timeoutSec) * time.Second)
+	defer deadline.Stop()
+	ticker := time.NewTicker(400 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, nil
+		case <-deadline.C:
+			return tryClaim()
+		case <-notifyCh:
+			if dto, err := tryClaim(); err != nil || dto != nil {
+				return dto, err
+			}
+		case <-ticker.C:
+			if dto, err := tryClaim(); err != nil || dto != nil {
+				return dto, err
+			}
+		}
+	}
+}
+
+// AppendWorkerTaskLogs 接收 Worker 分批上传的日志并实时同步到 step_attempts 供前端和日志接口可读（Spec 002 B14）。
+func (s *runService) AppendWorkerTaskLogs(ctx context.Context, workerID, taskID int64, stdout, stderr string) error {
+	row, err := dal.Get().AppendWorkerTaskLogs(ctx, gen.AppendWorkerTaskLogsParams{
+		ID:       taskID,
+		WorkerID: workerID,
+		Stdout:   stdout,
+		Stderr:   stderr,
+	})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return errcode.NotFound("worker task not found")
+		}
+		return fmt.Errorf("append worker task logs: %w", err)
+	}
+
+	// 同步写入最新 step_attempt，保证 GET /api/v1/runs/:id/steps/:step_key/logs 实时可见。
+	if sr, sErr := dal.Get().GetStepRun(ctx, gen.GetStepRunParams{
+		RunID:   row.RunID,
+		StepKey: row.StepKey,
+	}); sErr == nil {
+		now := time.Now().UTC()
+		_, _ = dal.Get().UpsertStepAttempt(ctx, gen.UpsertStepAttemptParams{
+			RunID:        row.RunID,
+			StepKey:      row.StepKey,
+			Revision:     sr.Revision,
+			Attempt:      maxInt32(sr.Attempt, 1),
+			Status:       sr.Status,
+			Stdout:       row.Stdout,
+			Stderr:       row.Stderr,
+			ExitCode:     nil,
+			Artifacts:    []byte(`[]`),
+			Outputs:      []byte(`{}`),
+			ErrorMessage: nil,
+			StartedAt:    derefTime(sr.StartedAt, now),
+			FinishedAt:   nil,
+		})
+	}
+	return nil
+}
+
+// GetWorkerTaskStatus 供 Worker 查询任务当前状态及取消信号（Spec 002 B14）。
+func (s *runService) GetWorkerTaskStatus(ctx context.Context, workerID, taskID int64) (string, error) {
+	row, err := dal.Get().GetWorkerTaskByID(ctx, gen.GetWorkerTaskByIDParams{
+		ID:       taskID,
+		WorkerID: workerID,
+	})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return "", errcode.NotFound("worker task not found")
+		}
+		return "", fmt.Errorf("get worker task status: %w", err)
+	}
+	return row.Status, nil
+}
+
+// CompleteWorkerTask 接收 Worker 上报的任务终态结果、落盘回传产物并唤醒对应步骤协程（Spec 002 B14）。
+func (s *runService) CompleteWorkerTask(ctx context.Context, workerID, taskID int64, comp WorkerTaskCompletion) error {
+	st := strings.TrimSpace(comp.Status)
+	if st == "" {
+		st = "succeeded"
+	}
+	switch st {
+	case "succeeded", "failed", "cancelled":
+	default:
+		return errcode.InvalidParam(fmt.Sprintf("invalid completion status: %q", st))
+	}
+
+	resBytes, err := json.Marshal(comp)
+	if err != nil {
+		return fmt.Errorf("marshal worker task completion: %w", err)
+	}
+
+	row, err := dal.Get().CompleteWorkerTask(ctx, gen.CompleteWorkerTaskParams{
+		ID:       taskID,
+		WorkerID: workerID,
+		Status:   st,
+		Result:   resBytes,
+	})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return errcode.NotFound("worker task not found or already completed")
+		}
+		return fmt.Errorf("complete worker task: %w", err)
+	}
+
+	// 将流式上报的累计日志并入最终结果对象。
+	if comp.Stdout == "" && row.Stdout != "" {
+		comp.Stdout = row.Stdout
+	} else if comp.Stdout != "" && row.Stdout != "" && !strings.Contains(comp.Stdout, row.Stdout) {
+		comp.Stdout = row.Stdout + comp.Stdout
+	}
+	if comp.Stderr == "" && row.Stderr != "" {
+		comp.Stderr = row.Stderr
+	} else if comp.Stderr != "" && row.Stderr != "" && !strings.Contains(comp.Stderr, row.Stderr) {
+		comp.Stderr = row.Stderr + comp.Stderr
+	}
+
+	// 若 Worker 回传了产物文件，安全落盘至 Server 侧 Run 工作区，确保 GET /runs/:id/artifacts/*path 可直接读取。
+	if len(comp.Artifacts) > 0 {
+		if runRow, rErr := dal.Get().GetRunByID(ctx, row.RunID); rErr == nil && runRow.WorkspaceDir != "" {
+			for _, art := range comp.Artifacts {
+				if fullPath, _, pErr := ir.ResolveWorkspacePath(runRow.WorkspaceDir, art.Path); pErr == nil {
+					if mkErr := os.MkdirAll(filepath.Dir(fullPath), 0o750); mkErr == nil {
+						_ = os.WriteFile(fullPath, []byte(art.Content), 0o600)
+					}
+				}
+			}
+		}
+	}
+
+	s.notifyTaskWaiter(row.ID, comp)
+	return nil
+}
+
+func toWorkerTaskDTO(r gen.WorkerTask) *WorkerTaskDTO {
+	var p WorkerTaskPayload
+	if len(r.Payload) > 0 {
+		_ = json.Unmarshal(r.Payload, &p)
+	}
+	return &WorkerTaskDTO{
+		ID:            r.ID,
+		WorkerID:      r.WorkerID,
+		RunID:         r.RunID,
+		StepRunID:     r.StepRunID,
+		StepKey:       r.StepKey,
+		Type:          r.TaskType,
+		Status:        r.Status,
+		WorkspacePath: p.WorkspacePath,
+		WorkspaceMode: p.WorkspaceMode,
+		Cmd:           p.Cmd,
+		Env:           p.Env,
+		Prompt:        p.Prompt,
+		SystemPrompt:  p.SystemPrompt,
+		InputFiles:    p.InputFiles,
+		WritePaths:    p.WritePaths,
+		OutputFile:    p.OutputFile,
+		OutputFormat:  p.OutputFormat,
+		SessionID:     p.SessionID,
+		History:       p.History,
+		TimeoutSec:    p.TimeoutSec,
+		AgentProfile:  p.AgentProfile,
+	}
+}
+
+// resolveLLMRequestForStep 统一解析步骤的 LLM 调用配置：优先支持 AI 小助手（assistant_ref，内存解密密钥+拼装 Skills），兼容原有 model_ref。
+func resolveLLMRequestForStep(
+	ctx context.Context,
+	def *ir.Definition,
+	modelRef string,
+	assistantRef string,
+	stepSystemPrompt string,
+	msgs []llm.Message,
+	jsonMode bool,
+) (llm.Request, error) {
+	if ref := strings.TrimSpace(assistantRef); ref != "" {
+		rtCfg, err := assistantsvc.NewAssistantService().ResolveRuntimeConfig(ctx, ref)
+		if err != nil {
+			return llm.Request{}, err
+		}
+		sysPrompt := rtCfg.SystemPrompt
+		if override := strings.TrimSpace(stepSystemPrompt); override != "" && override != strings.TrimSpace(rtCfg.Assistant.SystemPrompt) {
+			if sysPrompt != "" {
+				sysPrompt = sysPrompt + "\n\n" + override
+			} else {
+				sysPrompt = override
+			}
+		}
+		var maxTok *int
+		if rtCfg.Assistant.MaxTokens != nil {
+			v := int(*rtCfg.Assistant.MaxTokens)
+			maxTok = &v
+		}
+		return llm.Request{
+			Provider:    rtCfg.Assistant.Provider,
+			Model:       rtCfg.Assistant.Model,
+			BaseURL:     rtCfg.Assistant.BaseURL,
+			APIKey:      rtCfg.APIKeyPlain,
+			APIKeyEnv:   rtCfg.Assistant.APIKeyEnv,
+			System:      sysPrompt,
+			Messages:    msgs,
+			Temperature: rtCfg.Assistant.Temperature,
+			MaxTokens:   maxTok,
+			JSONMode:    jsonMode,
+		}, nil
+	}
+
+	modelCfg, ok := def.Models[modelRef]
+	if !ok {
+		return llm.Request{}, fmt.Errorf("model_ref %q not found", modelRef)
+	}
+	return buildLLMRequest(modelCfg, stepSystemPrompt, msgs, jsonMode), nil
+}

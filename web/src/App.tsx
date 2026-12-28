@@ -3,9 +3,12 @@ import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom'
 import { api, clearAuth, getToken } from './api/client'
 import { Layout } from './components/Layout'
 import { AgentListPage } from './pages/AgentListPage'
+import { AssistantPage } from './pages/AssistantPage'
 import { LoginPage } from './pages/LoginPage'
 import { RunDetailPage } from './pages/RunDetailPage'
 import { RunHistoryPage } from './pages/RunHistoryPage'
+import { SkillListPage } from './pages/SkillListPage'
+import { WorkerListPage } from './pages/WorkerListPage'
 import { WorkflowEditorPage } from './pages/WorkflowEditorPage'
 import { WorkflowListPage } from './pages/WorkflowListPage'
 
@@ -55,7 +58,10 @@ export function App() {
           <Route index element={<Navigate to="/workflows" replace />} />
           <Route path="workflows" element={<WorkflowListPage />} />
           <Route path="workflows/:id" element={<WorkflowEditorPage />} />
+          <Route path="workers" element={<WorkerListPage />} />
+          <Route path="skills" element={<SkillListPage />} />
           <Route path="agents" element={<AgentListPage />} />
+          <Route path="assistants" element={<AssistantPage />} />
           <Route path="runs" element={<RunHistoryPage />} />
           <Route path="runs/:id" element={<RunDetailPage />} />
         </Route>

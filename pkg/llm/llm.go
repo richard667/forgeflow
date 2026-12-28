@@ -26,6 +26,7 @@ type Request struct {
 	Provider    string
 	Model       string
 	BaseURL     string
+	APIKey      string // 仅限服务端内存中解密后的临时凭据（如 AI 小助手），禁止落盘或打印
 	APIKeyEnv   string
 	System      string
 	Messages    []Message
@@ -34,9 +35,26 @@ type Request struct {
 	JSONMode    bool
 }
 
-// Response 定义一次 LLM 推理调用的统一文本输出。
+// ToolCall 表示模型在推理过程中产生的一次工具调用轨迹。
+type ToolCall struct {
+	ID        string `json:"id,omitempty"`
+	Name      string `json:"name"`
+	Arguments string `json:"arguments,omitempty"`
+	Result    string `json:"result,omitempty"`
+}
+
+// StreamEvent 表示实时流式推理过程中的单个增量事件。
+type StreamEvent struct {
+	Type     string    // thinking | tool_call | delta
+	Content  string    // thinking 或 delta 文本增量
+	ToolCall *ToolCall // tool_call 事件携带的工具调用信息
+}
+
+// Response 定义一次 LLM 推理调用的统一文本、思考过程与工具调用输出。
 type Response struct {
-	Content string
+	Content   string
+	Thinking  string
+	ToolCalls []ToolCall
 }
 
 // MissingAPIKeyError 表示运行期 api_key_env 指定的环境变量缺失或为空（Spec 003 E2）。
@@ -65,6 +83,7 @@ func (e *UpstreamError) Error() string {
 // Client 定义统一 LLM 推理客户端接口（支持 openai_compatible / anthropic / huggingface）。
 type Client interface {
 	Chat(ctx context.Context, req Request) (Response, error)
+	ChatStream(ctx context.Context, req Request, onEvent func(StreamEvent)) (Response, error)
 }
 
 var (
@@ -109,9 +128,13 @@ func NewHTTPClient(hc *http.Client) Client {
 
 // Chat 根据 req.Provider 路由到对应协议端点并执行脱敏错误处理。
 func (c *httpClient) Chat(ctx context.Context, req Request) (Response, error) {
-	apiKey, err := ResolveAPIKey(req.APIKeyEnv)
-	if err != nil {
-		return Response{}, err
+	apiKey := strings.TrimSpace(req.APIKey)
+	if apiKey == "" {
+		var err error
+		apiKey, err = ResolveAPIKey(req.APIKeyEnv)
+		if err != nil {
+			return Response{}, err
+		}
 	}
 
 	switch req.Provider {
@@ -215,7 +238,16 @@ func (c *httpClient) callOpenAICompatible(ctx context.Context, baseURL, apiKey s
 	var parsed struct {
 		Choices []struct {
 			Message struct {
-				Content string `json:"content"`
+				Content          string `json:"content"`
+				ReasoningContent string `json:"reasoning_content"`
+				Reasoning        string `json:"reasoning"`
+				ToolCalls        []struct {
+					ID       string `json:"id"`
+					Function struct {
+						Name      string `json:"name"`
+						Arguments string `json:"arguments"`
+					} `json:"function"`
+				} `json:"tool_calls"`
 			} `json:"message"`
 		} `json:"choices"`
 	}
@@ -225,7 +257,28 @@ func (c *httpClient) callOpenAICompatible(ctx context.Context, baseURL, apiKey s
 	if len(parsed.Choices) == 0 {
 		return Response{}, errors.New("empty choices in openai response")
 	}
-	return Response{Content: parsed.Choices[0].Message.Content}, nil
+	msg := parsed.Choices[0].Message
+	thinking := msg.ReasoningContent
+	if thinking == "" {
+		thinking = msg.Reasoning
+	}
+	content := msg.Content
+	if thinking == "" {
+		extractedThink, cleaned := splitInlineThinkTags(content)
+		if extractedThink != "" {
+			thinking = extractedThink
+			content = cleaned
+		}
+	}
+	toolCalls := make([]ToolCall, 0, len(msg.ToolCalls))
+	for _, tc := range msg.ToolCalls {
+		toolCalls = append(toolCalls, ToolCall{
+			ID:        tc.ID,
+			Name:      tc.Function.Name,
+			Arguments: tc.Function.Arguments,
+		})
+	}
+	return Response{Content: content, Thinking: thinking, ToolCalls: toolCalls}, nil
 }
 
 func (c *httpClient) callAnthropic(ctx context.Context, baseURL, apiKey string, req Request) (Response, error) {
@@ -292,23 +345,37 @@ func (c *httpClient) callAnthropic(ctx context.Context, baseURL, apiKey string, 
 
 	var parsed struct {
 		Content []struct {
-			Type string `json:"type"`
-			Text string `json:"text"`
+			Type     string          `json:"type"`
+			Text     string          `json:"text"`
+			Thinking string          `json:"thinking"`
+			ID       string          `json:"id"`
+			Name     string          `json:"name"`
+			Input    json.RawMessage `json:"input"`
 		} `json:"content"`
 	}
 	if err := json.Unmarshal(rawResp, &parsed); err != nil {
 		return Response{}, fmt.Errorf("decode anthropic response: %w", err)
 	}
-	var sb strings.Builder
+	var sb, thinkSB strings.Builder
+	var toolCalls []ToolCall
 	for _, blk := range parsed.Content {
-		if blk.Type == "" || blk.Type == "text" {
+		switch blk.Type {
+		case "thinking":
+			thinkSB.WriteString(blk.Thinking)
+		case "tool_use":
+			toolCalls = append(toolCalls, ToolCall{
+				ID:        blk.ID,
+				Name:      blk.Name,
+				Arguments: string(blk.Input),
+			})
+		default:
 			sb.WriteString(blk.Text)
 		}
 	}
-	if sb.Len() == 0 {
+	if sb.Len() == 0 && len(toolCalls) == 0 {
 		return Response{}, errors.New("empty text content in anthropic response")
 	}
-	return Response{Content: sb.String()}, nil
+	return Response{Content: sb.String(), Thinking: thinkSB.String(), ToolCalls: toolCalls}, nil
 }
 
 func (c *httpClient) do(httpReq *http.Request, apiKey string) ([]byte, int, error) {

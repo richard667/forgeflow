@@ -15,6 +15,45 @@ type Config struct {
 	Server   ServerConfig   `yaml:"server"`
 	Database DatabaseConfig `yaml:"database"`
 	Auth     AuthConfig     `yaml:"auth"`
+	Worker   WorkerConfig   `yaml:"worker"`
+	Crypto   CryptoConfig   `yaml:"crypto"`
+}
+
+// WorkerConfig 定义内置本地 Worker 与远程 Worker 心跳/接入参数。
+type WorkerConfig struct {
+	BuiltinLocal        *bool             `yaml:"builtin_local"`
+	HeartbeatTimeoutSec int               `yaml:"heartbeat_timeout_sec"`
+	PublicURL           string            `yaml:"public_url"`
+	WorkRoot            string            `yaml:"work_root"`
+	CustomCLIs          []CustomCLIConfig `yaml:"custom_clis"`
+}
+
+// CustomCLIConfig 定义 Worker 上声明的自定义 CLI 适配器。
+type CustomCLIConfig struct {
+	CLIType       string `yaml:"cli_type"`
+	BinaryPath    string `yaml:"binary_path"`
+	CustomCommand string `yaml:"custom_command"`
+}
+
+// CryptoConfig 定义平台敏感数据（如 AI 小助手 API Key）加密主密钥配置。
+type CryptoConfig struct {
+	MasterKey string `yaml:"master_key"`
+}
+
+// IsBuiltinLocalEnabled 返回是否启用内置本地 Worker（默认开启，除非显式设为 false）。
+func (w WorkerConfig) IsBuiltinLocalEnabled() bool {
+	if w.BuiltinLocal == nil {
+		return true
+	}
+	return *w.BuiltinLocal
+}
+
+// HeartbeatTimeout 返回判定 Worker 离线的超时时长（默认 45 秒）。
+func (w WorkerConfig) HeartbeatTimeout() time.Duration {
+	if w.HeartbeatTimeoutSec <= 0 {
+		return 45 * time.Second
+	}
+	return time.Duration(w.HeartbeatTimeoutSec) * time.Second
 }
 
 // ServerConfig 定义 HTTP 服务与单副本限流/超时参数。
@@ -142,6 +181,16 @@ func applyEnvOverrides(c *Config) {
 		}
 		c.Auth.Users[u] = p
 	}
+	if v := os.Getenv("FORGEFLOW_MASTER_KEY"); v != "" {
+		c.Crypto.MasterKey = v
+	}
+	if v := os.Getenv("FORGEFLOW_PUBLIC_URL"); v != "" {
+		c.Worker.PublicURL = v
+	}
+	if v := os.Getenv("FORGEFLOW_BUILTIN_WORKER"); v != "" {
+		enabled := v == "true" || v == "1"
+		c.Worker.BuiltinLocal = &enabled
+	}
 }
 
 func applyDefaults(c *Config) {
@@ -167,5 +216,12 @@ func applyDefaults(c *Config) {
 		c.Auth.Users = map[string]string{
 			"admin": "admin123",
 		}
+	}
+	if c.Crypto.MasterKey == "" {
+		// 非生产环境默认从 JWT Secret 派生稳定加密主密钥，避免开箱报错；生产环境建议配置 FORGEFLOW_MASTER_KEY。
+		c.Crypto.MasterKey = c.Auth.JWTSecret
+	}
+	if c.Worker.WorkRoot == "" {
+		c.Worker.WorkRoot = "/tmp/forgeflow-workspaces"
 	}
 }

@@ -16,20 +16,26 @@ INSERT INTO workflows (
     description,
     status,
     definition,
+    worker_id,
+    workspace_path,
+    workspace_mode,
     created_by
 ) VALUES (
-    $1, $2, $3, $4, $5, $6
+    $1, $2, $3, $4, $5, $6, $7, $8, $9
 )
-RETURNING id, key, name, description, status, definition, version, created_by, created_at, updated_at
+RETURNING id, key, name, description, status, definition, version, created_by, created_at, updated_at, worker_id, workspace_path, workspace_mode
 `
 
 type CreateWorkflowParams struct {
-	Key         string
-	Name        string
-	Description string
-	Status      int16
-	Definition  []byte
-	CreatedBy   string
+	Key           string
+	Name          string
+	Description   string
+	Status        int16
+	Definition    []byte
+	WorkerID      *int64
+	WorkspacePath string
+	WorkspaceMode string
+	CreatedBy     string
 }
 
 func (q *Queries) CreateWorkflow(ctx context.Context, arg CreateWorkflowParams) (Workflow, error) {
@@ -39,6 +45,9 @@ func (q *Queries) CreateWorkflow(ctx context.Context, arg CreateWorkflowParams) 
 		arg.Description,
 		arg.Status,
 		arg.Definition,
+		arg.WorkerID,
+		arg.WorkspacePath,
+		arg.WorkspaceMode,
 		arg.CreatedBy,
 	)
 	var i Workflow
@@ -53,6 +62,9 @@ func (q *Queries) CreateWorkflow(ctx context.Context, arg CreateWorkflowParams) 
 		&i.CreatedBy,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.WorkerID,
+		&i.WorkspacePath,
+		&i.WorkspaceMode,
 	)
 	return i, err
 }
@@ -71,7 +83,7 @@ func (q *Queries) DeleteWorkflow(ctx context.Context, id int64) (int64, error) {
 }
 
 const getWorkflowByID = `-- name: GetWorkflowByID :one
-SELECT id, key, name, description, status, definition, version, created_by, created_at, updated_at
+SELECT id, key, name, description, status, definition, version, created_by, created_at, updated_at, worker_id, workspace_path, workspace_mode
 FROM workflows
 WHERE id = $1
 `
@@ -90,12 +102,15 @@ func (q *Queries) GetWorkflowByID(ctx context.Context, id int64) (Workflow, erro
 		&i.CreatedBy,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.WorkerID,
+		&i.WorkspacePath,
+		&i.WorkspaceMode,
 	)
 	return i, err
 }
 
 const getWorkflowByKey = `-- name: GetWorkflowByKey :one
-SELECT id, key, name, description, status, definition, version, created_by, created_at, updated_at
+SELECT id, key, name, description, status, definition, version, created_by, created_at, updated_at, worker_id, workspace_path, workspace_mode
 FROM workflows
 WHERE key = $1
 `
@@ -114,6 +129,9 @@ func (q *Queries) GetWorkflowByKey(ctx context.Context, key string) (Workflow, e
 		&i.CreatedBy,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.WorkerID,
+		&i.WorkspacePath,
+		&i.WorkspaceMode,
 	)
 	return i, err
 }
@@ -125,18 +143,24 @@ SET
     description = $3,
     status = $4,
     definition = $5,
+    worker_id = $6,
+    workspace_path = $7,
+    workspace_mode = $8,
     version = version + 1,
     updated_at = NOW()
 WHERE id = $1
-RETURNING id, key, name, description, status, definition, version, created_by, created_at, updated_at
+RETURNING id, key, name, description, status, definition, version, created_by, created_at, updated_at, worker_id, workspace_path, workspace_mode
 `
 
 type UpdateWorkflowParams struct {
-	ID          int64
-	Name        string
-	Description string
-	Status      int16
-	Definition  []byte
+	ID            int64
+	Name          string
+	Description   string
+	Status        int16
+	Definition    []byte
+	WorkerID      *int64
+	WorkspacePath string
+	WorkspaceMode string
 }
 
 func (q *Queries) UpdateWorkflow(ctx context.Context, arg UpdateWorkflowParams) (Workflow, error) {
@@ -146,6 +170,9 @@ func (q *Queries) UpdateWorkflow(ctx context.Context, arg UpdateWorkflowParams) 
 		arg.Description,
 		arg.Status,
 		arg.Definition,
+		arg.WorkerID,
+		arg.WorkspacePath,
+		arg.WorkspaceMode,
 	)
 	var i Workflow
 	err := row.Scan(
@@ -159,6 +186,9 @@ func (q *Queries) UpdateWorkflow(ctx context.Context, arg UpdateWorkflowParams) 
 		&i.CreatedBy,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.WorkerID,
+		&i.WorkspacePath,
+		&i.WorkspaceMode,
 	)
 	return i, err
 }

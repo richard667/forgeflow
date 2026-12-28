@@ -15,7 +15,6 @@ import (
 	"github.com/richard667/forgeflow/consts/errcode"
 	"github.com/richard667/forgeflow/dal"
 	"github.com/richard667/forgeflow/dal/gen"
-	"github.com/richard667/forgeflow/service/ir"
 	"github.com/richard667/forgeflow/utils"
 )
 
@@ -27,34 +26,43 @@ const (
 
 // Workflow 表示领域层的 Workflow 模板模型（与 dal/gen 持久层模型解耦）。
 type Workflow struct {
-	ID          int64
-	Key         string
-	Name        string
-	Description string
-	Status      consts.WorkflowStatus
-	Definition  json.RawMessage
-	Version     int32
-	CreatedBy   string
-	CreatedAt   time.Time
-	UpdatedAt   time.Time
+	ID            int64
+	Key           string
+	Name          string
+	Description   string
+	Status        consts.WorkflowStatus
+	Definition    json.RawMessage
+	Version       int32
+	WorkerID      *int64
+	WorkspacePath string
+	WorkspaceMode string
+	CreatedBy     string
+	CreatedAt     time.Time
+	UpdatedAt     time.Time
 }
 
 // CreateInput 定义创建 Workflow 模板的输入参数。
 type CreateInput struct {
-	Key         string
-	Name        string
-	Description string
-	Definition  json.RawMessage
-	CreatedBy   string
+	Key           string
+	Name          string
+	Description   string
+	Definition    json.RawMessage
+	WorkerID      *int64
+	WorkspacePath string
+	WorkspaceMode string
+	CreatedBy     string
 }
 
 // UpdateInput 定义更新 Workflow 模板的输入参数。
 type UpdateInput struct {
-	ID          int64
-	Name        string
-	Description string
-	Status      consts.WorkflowStatus
-	Definition  json.RawMessage
+	ID            int64
+	Name          string
+	Description   string
+	Status        consts.WorkflowStatus
+	Definition    json.RawMessage
+	WorkerID      *int64
+	WorkspacePath string
+	WorkspaceMode string
 }
 
 // ListFilter 定义动态查询与游标分页条件。
@@ -86,19 +94,35 @@ func NewWorkflowService() WorkflowService {
 	return &workflowService{}
 }
 
-// Create 创建初始状态为 draft、版本为 1 的 Workflow 模板。
+// Create 创建初始状态为 draft、版本为 1 的 Workflow 模板；key 留空时自动生成全局唯一随机 key。
 func (s *workflowService) Create(ctx context.Context, in CreateInput) (Workflow, error) {
+	key := strings.TrimSpace(in.Key)
+	if key == "" {
+		key = utils.GenerateRandomKey("wf")
+	} else if len(key) < 2 || len(key) > 64 {
+		return Workflow{}, errcode.InvalidParam("key must be 2-64 chars")
+	}
 	if err := validateJSONObject(in.Definition); err != nil {
 		return Workflow{}, errcode.InvalidParam(err.Error())
 	}
+	wsMode, err := NormalizeWorkspaceMode(in.WorkspaceMode)
+	if err != nil {
+		return Workflow{}, errcode.InvalidParam(err.Error())
+	}
+	if _, err := LookupBoundWorkerMeta(ctx, in.WorkerID); err != nil {
+		return Workflow{}, err
+	}
 
 	row, err := dal.Get().CreateWorkflow(ctx, gen.CreateWorkflowParams{
-		Key:         strings.TrimSpace(in.Key),
-		Name:        strings.TrimSpace(in.Name),
-		Description: strings.TrimSpace(in.Description),
-		Status:      int16(consts.WorkflowStatusDraft),
-		Definition:  in.Definition,
-		CreatedBy:   in.CreatedBy,
+		Key:           key,
+		Name:          strings.TrimSpace(in.Name),
+		Description:   strings.TrimSpace(in.Description),
+		Status:        int16(consts.WorkflowStatusDraft),
+		Definition:    in.Definition,
+		WorkerID:      in.WorkerID,
+		WorkspacePath: strings.TrimSpace(in.WorkspacePath),
+		WorkspaceMode: wsMode,
+		CreatedBy:     in.CreatedBy,
 	})
 	if err != nil {
 		if isUniqueViolation(err) {
@@ -141,7 +165,9 @@ func (s *workflowService) List(ctx context.Context, filter ListFilter) (ListResu
 
 	psql := sq.StatementBuilder.PlaceholderFormat(sq.Dollar)
 	qb := psql.Select(
-		"id", "key", "name", "description", "status", "definition", "version", "created_by", "created_at", "updated_at",
+		"id", "key", "name", "description", "status", "definition", "version",
+		"worker_id", "workspace_path", "workspace_mode",
+		"created_by", "created_at", "updated_at",
 	).From("workflows")
 
 	if filter.Status != nil {
@@ -180,7 +206,8 @@ func (s *workflowService) List(ctx context.Context, filter ListFilter) (ListResu
 		var r gen.Workflow
 		if err := rows.Scan(
 			&r.ID, &r.Key, &r.Name, &r.Description, &r.Status,
-			&r.Definition, &r.Version, &r.CreatedBy, &r.CreatedAt, &r.UpdatedAt,
+			&r.Definition, &r.Version, &r.WorkerID, &r.WorkspacePath, &r.WorkspaceMode,
+			&r.CreatedBy, &r.CreatedAt, &r.UpdatedAt,
 		); err != nil {
 			return ListResult{}, fmt.Errorf("scan workflow row: %w", err)
 		}
@@ -214,42 +241,28 @@ func (s *workflowService) Update(ctx context.Context, in UpdateInput) (Workflow,
 	if err := validateJSONObject(in.Definition); err != nil {
 		return Workflow{}, errcode.InvalidParam(err.Error())
 	}
+	wsMode, err := NormalizeWorkspaceMode(in.WorkspaceMode)
+	if err != nil {
+		return Workflow{}, errcode.InvalidParam(err.Error())
+	}
+	if _, err := LookupBoundWorkerMeta(ctx, in.WorkerID); err != nil {
+		return Workflow{}, err
+	}
 	if in.Status == consts.WorkflowStatusActive {
-		if _, _, err := ir.ResolveAgentRefs(in.Definition, func(key string) (*ir.ResolvedAgent, error) {
-			a, gErr := dal.Get().GetAgentByKey(ctx, key)
-			if gErr != nil {
-				if errors.Is(gErr, pgx.ErrNoRows) {
-					return nil, fmt.Errorf("agent %q not found", key)
-				}
-				return nil, gErr
-			}
-			var maxTok *int
-			if a.MaxTokens != nil {
-				v := int(*a.MaxTokens)
-				maxTok = &v
-			}
-			return &ir.ResolvedAgent{
-				Key:                 a.Key,
-				Provider:            a.Provider,
-				Model:               a.Model,
-				BaseURL:             a.BaseUrl,
-				APIKeyEnv:           a.ApiKeyEnv,
-				Temperature:         a.Temperature,
-				MaxTokens:           maxTok,
-				SystemPrompt:        a.SystemPrompt,
-				DefaultOutputFormat: a.DefaultOutputFormat,
-			}, nil
-		}); err != nil {
-			return Workflow{}, errcode.InvalidParam(err.Error())
+		if _, _, err := ResolveBindingsFromDAL(ctx, in.WorkerID, in.Definition); err != nil {
+			return Workflow{}, err
 		}
 	}
 
 	row, err := dal.Get().UpdateWorkflow(ctx, gen.UpdateWorkflowParams{
-		ID:          in.ID,
-		Name:        strings.TrimSpace(in.Name),
-		Description: strings.TrimSpace(in.Description),
-		Status:      int16(in.Status),
-		Definition:  in.Definition,
+		ID:            in.ID,
+		Name:          strings.TrimSpace(in.Name),
+		Description:   strings.TrimSpace(in.Description),
+		Status:        int16(in.Status),
+		Definition:    in.Definition,
+		WorkerID:      in.WorkerID,
+		WorkspacePath: strings.TrimSpace(in.WorkspacePath),
+		WorkspaceMode: wsMode,
 	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -264,16 +277,19 @@ func toDomain(r gen.Workflow) Workflow {
 	def := make(json.RawMessage, len(r.Definition))
 	copy(def, r.Definition)
 	return Workflow{
-		ID:          r.ID,
-		Key:         r.Key,
-		Name:        r.Name,
-		Description: r.Description,
-		Status:      consts.WorkflowStatus(r.Status),
-		Definition:  def,
-		Version:     r.Version,
-		CreatedBy:   r.CreatedBy,
-		CreatedAt:   r.CreatedAt,
-		UpdatedAt:   r.UpdatedAt,
+		ID:            r.ID,
+		Key:           r.Key,
+		Name:          r.Name,
+		Description:   r.Description,
+		Status:        consts.WorkflowStatus(r.Status),
+		Definition:    def,
+		Version:       r.Version,
+		WorkerID:      r.WorkerID,
+		WorkspacePath: r.WorkspacePath,
+		WorkspaceMode: r.WorkspaceMode,
+		CreatedBy:     r.CreatedBy,
+		CreatedAt:     r.CreatedAt,
+		UpdatedAt:     r.UpdatedAt,
 	}
 }
 

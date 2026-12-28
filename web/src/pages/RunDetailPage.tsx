@@ -1,4 +1,13 @@
-import { Background, Controls, ReactFlow, ReactFlowProvider } from '@xyflow/react'
+import {
+  Background,
+  Controls,
+  ReactFlow,
+  ReactFlowProvider,
+  useEdgesState,
+  useNodesState,
+  useReactFlow,
+  type Edge,
+} from '@xyflow/react'
 import {
   ArrowLeft,
   Check,
@@ -9,7 +18,7 @@ import {
   Terminal,
   X,
 } from 'lucide-react'
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import ReactMarkdown from 'react-markdown'
 import { useNavigate, useParams } from 'react-router-dom'
 import remarkGfm from 'remark-gfm'
@@ -22,9 +31,64 @@ import type {
   StepLogsDetail,
   WorkflowDTO,
 } from '../types/workflow'
-import { definitionToGraph } from '../utils/graph'
+import { definitionToGraph, type FlowNode } from '../utils/graph'
 
 const nodeTypes = { workflowStep: WorkflowStepNode }
+
+function RunDAGCanvas({
+  graphNodes,
+  graphEdges,
+  selectedStepKey,
+  onSelectStep,
+}: {
+  graphNodes: FlowNode[]
+  graphEdges: Edge[]
+  selectedStepKey: string | null
+  onSelectStep: (stepKey: string) => void
+}) {
+  const [nodes, setNodes, onNodesChange] = useNodesState<FlowNode>([])
+  const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>([])
+  const { fitView } = useReactFlow()
+  const fittedKeyRef = useRef('')
+
+  useEffect(() => {
+    setNodes((prev) => {
+      const prevMap = new Map(prev.map((n) => [n.id, n]))
+      return graphNodes.map((n) => {
+        const existing = prevMap.get(n.id)
+        return {
+          ...n,
+          measured: existing?.measured,
+          selected: n.id === selectedStepKey,
+        }
+      })
+    })
+    setEdges(graphEdges)
+
+    const layoutKey = graphNodes.map((n) => n.id).join(',')
+    if (layoutKey && layoutKey !== fittedKeyRef.current) {
+      fittedKeyRef.current = layoutKey
+      setTimeout(() => void fitView({ padding: 0.25 }), 60)
+    }
+  }, [graphNodes, graphEdges, selectedStepKey, setNodes, setEdges, fitView])
+
+  return (
+    <ReactFlow
+      nodes={nodes}
+      edges={edges}
+      nodeTypes={nodeTypes}
+      onNodesChange={onNodesChange}
+      onEdgesChange={onEdgesChange}
+      nodesDraggable={false}
+      nodesConnectable={false}
+      onNodeClick={(_, n) => onSelectStep(n.id)}
+      fitView
+    >
+      <Background gap={18} color="#cbd5e1" />
+      <Controls showInteractive={false} />
+    </ReactFlow>
+  )
+}
 
 export function RunDetailPage() {
   const { id } = useParams<{ id: string }>()
@@ -250,20 +314,39 @@ export function RunDetailPage() {
       {/* 上半部：只读 DAG 监控画布 */}
       <div className="h-[38%] min-h-[240px] border-b border-slate-200 bg-slate-50">
         <ReactFlowProvider>
-          <ReactFlow
-            nodes={graph.nodes.map((n) => ({ ...n, selected: n.id === selectedStepKey }))}
-            edges={graph.edges}
-            nodeTypes={nodeTypes}
-            nodesDraggable={false}
-            nodesConnectable={false}
-            onNodeClick={(_, n) => setSelectedStepKey(n.id)}
-            fitView
-          >
-            <Background gap={18} color="#cbd5e1" />
-            <Controls showInteractive={false} />
-          </ReactFlow>
+          <RunDAGCanvas
+            graphNodes={graph.nodes}
+            graphEdges={graph.edges}
+            selectedStepKey={selectedStepKey}
+            onSelectStep={setSelectedStepKey}
+          />
         </ReactFlowProvider>
       </div>
+
+      {/* 步骤快捷切换栏 */}
+      {run.steps.length > 0 && (
+        <div className="flex items-center gap-2 overflow-x-auto border-b border-slate-200 bg-slate-50/70 px-5 py-2">
+          <span className="shrink-0 text-[11px] font-semibold uppercase tracking-wide text-slate-400">步骤列表:</span>
+          {run.steps.map((s) => {
+            const active = s.step_key === selectedStepKey
+            return (
+              <button
+                key={s.step_key}
+                type="button"
+                onClick={() => setSelectedStepKey(s.step_key)}
+                className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition ${
+                  active
+                    ? 'border-indigo-400 bg-indigo-50 text-indigo-800 shadow-2xs'
+                    : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                }`}
+              >
+                <span className="font-mono">{s.step_key}</span>
+                <StatusBadge status={s.status} />
+              </button>
+            )
+          })}
+        </div>
+      )}
 
       {/* 下半部：节点交互与观测面板 */}
       <div className="min-h-0 flex-1 overflow-auto bg-white p-5">
@@ -361,7 +444,7 @@ export function RunDetailPage() {
                         value={chatInput}
                         onChange={(e) => setChatInput(e.target.value)}
                         onKeyDown={(e) => {
-                          if (e.key === 'Enter' && !e.shiftKey) {
+                          if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                             e.preventDefault()
                             void handleSendChat()
                           }

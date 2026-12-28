@@ -1,15 +1,22 @@
-import { Plus, Trash2, X } from 'lucide-react'
+import { Plus, Server, Trash2, X } from 'lucide-react'
 import { useState } from 'react'
-import type { ModelConfig, ModelProvider } from '../types/workflow'
+import type { ModelConfig, ModelProvider, WorkerDTO, WorkspaceMode } from '../types/workflow'
 
 interface GlobalSettingsModalProps {
   open: boolean
+  workerId: number | null
+  workspacePath: string
+  workspaceMode: WorkspaceMode
+  workers: WorkerDTO[]
   workspace: string
   models: Record<string, ModelConfig>
   params: Record<string, unknown>
   outputs: Record<string, string>
   onClose: () => void
   onSave: (next: {
+    workerId: number | null
+    workspacePath: string
+    workspaceMode: WorkspaceMode
     workspace: string
     models: Record<string, ModelConfig>
     params: Record<string, unknown>
@@ -19,6 +26,10 @@ interface GlobalSettingsModalProps {
 
 export function GlobalSettingsModal({
   open,
+  workerId,
+  workspacePath,
+  workspaceMode,
+  workers,
   workspace,
   models,
   params,
@@ -26,7 +37,9 @@ export function GlobalSettingsModal({
   onClose,
   onSave,
 }: GlobalSettingsModalProps) {
-  const [ws, setWs] = useState(workspace)
+  const [selectedWorkerId, setSelectedWorkerId] = useState<number | null>(workerId)
+  const [wsPath, setWsPath] = useState(workspacePath || workspace)
+  const [wsMode, setWsMode] = useState<WorkspaceMode>(workspaceMode || 'isolated_copy')
   const [modelList, setModelList] = useState<Array<{ alias: string; cfg: ModelConfig }>>(
     Object.entries(models).map(([alias, cfg]) => ({ alias, cfg: { ...cfg } })),
   )
@@ -52,38 +65,81 @@ export function GlobalSettingsModal({
     for (const item of outputList) {
       if (item.key.trim()) nextOutputs[item.key.trim()] = item.value
     }
-    onSave({ workspace: ws.trim(), models: nextModels, params: nextParams, outputs: nextOutputs })
+    onSave({
+      workerId: selectedWorkerId,
+      workspacePath: wsPath.trim(),
+      workspaceMode: wsMode,
+      workspace: wsPath.trim(),
+      models: nextModels,
+      params: nextParams,
+      outputs: nextOutputs,
+    })
     onClose()
   }
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4">
-      <div className="flex max-h-[85vh] w-full max-w-3xl flex-col rounded-2xl bg-white shadow-xl">
+      <div className="flex max-h-[88vh] w-full max-w-3xl flex-col rounded-2xl bg-white shadow-xl">
         <div className="flex items-center justify-between border-b border-slate-200 px-6 py-4">
-          <h2 className="text-base font-bold text-slate-900">工作流全局配置（模型连接 / 默认参数 / 顶层产物）</h2>
+          <h2 className="text-base font-bold text-slate-900">工作流全局配置（执行节点绑定 / 工作区策略 / 模型与参数）</h2>
           <button type="button" onClick={onClose} className="text-slate-400 hover:text-slate-600">
             <X className="h-5 w-5" />
           </button>
         </div>
 
         <div className="flex-1 space-y-6 overflow-y-auto p-6 text-sm">
-          {/* Workspace */}
-          <div>
-            <label className="mb-1 block text-xs font-semibold uppercase text-slate-500">工作区路径（可选）</label>
-            <input
-              value={ws}
-              onChange={(e) => setWs(e.target.value)}
-              placeholder="留空则每次 Run 自动分配独立隔离工作目录"
-              className="w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-xs"
-            />
+          {/* Worker 绑定与工作目录策略 */}
+          <div className="rounded-xl border border-indigo-200 bg-indigo-50/40 p-4 space-y-3">
+            <div className="flex items-center gap-1.5 text-xs font-bold uppercase tracking-wide text-indigo-800">
+              <Server className="h-4 w-4" />
+              执行节点绑定与工作目录策略（Run 级单 Worker 亲和）
+            </div>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-700">绑定 Worker 节点（使用 CLI Agent 时必填）</label>
+                <select
+                  value={selectedWorkerId ?? ''}
+                  onChange={(e) => setSelectedWorkerId(e.target.value ? Number(e.target.value) : null)}
+                  className="w-full rounded-lg border border-indigo-200 bg-white px-3 py-2 text-xs"
+                >
+                  <option value="">不绑定（仅使用 AI 小助手 / Server 内置执行）</option>
+                  {workers.map((w) => (
+                    <option key={w.id} value={w.id}>
+                      {w.name} (#{w.id} · {w.status} · CLIs: {w.runtimes.map((r) => r.cli_type).join(',') || '无'})
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-700">目录并发隔离策略</label>
+                <select
+                  value={wsMode}
+                  onChange={(e) => setWsMode(e.target.value as WorkspaceMode)}
+                  className="w-full rounded-lg border border-indigo-200 bg-white px-3 py-2 text-xs"
+                >
+                  <option value="isolated_copy">隔离副本 (isolated_copy · 支持并发 Run)</option>
+                  <option value="git_worktree">Git Worktree (git_worktree · 并发隔离分支)</option>
+                  <option value="in_place">原地执行 (in_place · 同目录互斥防踩踏)</option>
+                </select>
+              </div>
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-medium text-slate-700">目标 Worker 基础工作目录路径（可选）</label>
+              <input
+                value={wsPath}
+                onChange={(e) => setWsPath(e.target.value)}
+                placeholder="例如 /Users/dev/code/my-project（留空则在 Worker work_root 下自动分配独立目录）"
+                className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs"
+              />
+            </div>
           </div>
 
           {/* Models */}
           <div className="space-y-2.5">
             <div className="flex items-center justify-between">
               <div>
-                <h3 className="text-xs font-semibold uppercase text-slate-500">模型连接声明 (models)</h3>
-                <p className="text-[11px] text-slate-400">仅允许填写 api_key_env 环境变量名，禁止明文密钥</p>
+                <h3 className="text-xs font-semibold uppercase text-slate-500">工作流内嵌模型声明 (models，可选)</h3>
+                <p className="text-[11px] text-slate-400">推荐优先使用独立 CLI Agent 或 AI 小助手；如需内嵌模型仅允许环境变量名</p>
               </div>
               <button
                 type="button"
@@ -93,10 +149,10 @@ export function GlobalSettingsModal({
                     {
                       alias: `model_${prev.length + 1}`,
                       cfg: {
-                        provider: 'huggingface',
-                        model: 'Qwen/Qwen2.5-Coder-32B-Instruct',
-                        base_url: 'https://router.huggingface.co/v1',
-                        api_key_env: 'HF_TOKEN',
+                        provider: 'openai_compatible',
+                        model: 'gpt-4o-mini',
+                        base_url: 'https://api.openai.com/v1',
+                        api_key_env: 'OPENAI_API_KEY',
                       },
                     },
                   ])
@@ -132,7 +188,6 @@ export function GlobalSettingsModal({
                   >
                     <option value="anthropic">anthropic</option>
                     <option value="openai_compatible">openai_compatible</option>
-                    <option value="huggingface">huggingface</option>
                   </select>
                   <div className="flex gap-1.5">
                     <input
@@ -162,7 +217,7 @@ export function GlobalSettingsModal({
                         list.map((x, i) => (i === idx ? { ...x, cfg: { ...x.cfg, model: e.target.value } } : x)),
                       )
                     }
-                    placeholder="模型 ID (如 claude-sonnet-4-20250514)"
+                    placeholder="模型 ID"
                     className="rounded-md border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs"
                   />
                   <input

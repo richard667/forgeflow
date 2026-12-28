@@ -9,36 +9,80 @@ import (
 )
 
 type Querier interface {
+	AppendWorkerTaskLogs(ctx context.Context, arg AppendWorkerTaskLogsParams) (WorkerTask, error)
 	CancelIncompleteStepRuns(ctx context.Context, runID int64) error
+	CancelWorkerTask(ctx context.Context, id int64) error
+	CancelWorkerTasksByRunID(ctx context.Context, runID int64) error
+	ClaimNextWorkerTask(ctx context.Context, workerID int64) (WorkerTask, error)
 	CompareAndSwapStepStatus(ctx context.Context, arg CompareAndSwapStepStatusParams) (WorkflowStepRun, error)
+	CompleteWorkerTask(ctx context.Context, arg CompleteWorkerTaskParams) (WorkerTask, error)
+	ConsumeWorkerEnrollToken(ctx context.Context, arg ConsumeWorkerEnrollTokenParams) (int64, error)
+	CountActiveInPlaceRuns(ctx context.Context, arg CountActiveInPlaceRunsParams) (int64, error)
 	CreateAgent(ctx context.Context, arg CreateAgentParams) (Agent, error)
+	CreateAssistant(ctx context.Context, arg CreateAssistantParams) (Assistant, error)
+	CreateAssistantMessage(ctx context.Context, arg CreateAssistantMessageParams) (AssistantMessage, error)
+	CreateAssistantSession(ctx context.Context, arg CreateAssistantSessionParams) (AssistantSession, error)
 	CreateChatMessage(ctx context.Context, arg CreateChatMessageParams) (WorkflowChatMessage, error)
 	CreateRun(ctx context.Context, arg CreateRunParams) (WorkflowRun, error)
+	CreateSkill(ctx context.Context, arg CreateSkillParams) (Skill, error)
 	CreateStepRun(ctx context.Context, arg CreateStepRunParams) (WorkflowStepRun, error)
+	CreateWorker(ctx context.Context, arg CreateWorkerParams) (Worker, error)
+	CreateWorkerEnrollToken(ctx context.Context, arg CreateWorkerEnrollTokenParams) (WorkerEnrollToken, error)
+	CreateWorkerTask(ctx context.Context, arg CreateWorkerTaskParams) (WorkerTask, error)
 	CreateWorkflow(ctx context.Context, arg CreateWorkflowParams) (Workflow, error)
 	DeleteAgent(ctx context.Context, id int64) (int64, error)
+	DeleteAgentSkills(ctx context.Context, agentID int64) error
+	DeleteAssistant(ctx context.Context, id int64) (int64, error)
+	DeleteAssistantSession(ctx context.Context, arg DeleteAssistantSessionParams) (int64, error)
+	DeleteAssistantSkills(ctx context.Context, assistantID int64) error
+	DeleteSkill(ctx context.Context, id int64) (int64, error)
+	DeleteWorker(ctx context.Context, id int64) (int64, error)
 	DeleteWorkflow(ctx context.Context, id int64) (int64, error)
 	GetAgentByID(ctx context.Context, id int64) (Agent, error)
 	GetAgentByKey(ctx context.Context, key string) (Agent, error)
+	GetAssistantByID(ctx context.Context, id int64) (Assistant, error)
+	GetAssistantByKey(ctx context.Context, key string) (Assistant, error)
+	GetAssistantSessionByID(ctx context.Context, arg GetAssistantSessionByIDParams) (AssistantSession, error)
+	GetBuiltinWorker(ctx context.Context) (Worker, error)
 	GetLatestDraftSpec(ctx context.Context, arg GetLatestDraftSpecParams) (*string, error)
 	GetLatestStepAttempt(ctx context.Context, arg GetLatestStepAttemptParams) (WorkflowStepAttempt, error)
 	GetLatestStepAttemptByRevision(ctx context.Context, arg GetLatestStepAttemptByRevisionParams) (WorkflowStepAttempt, error)
 	GetMaxChatTurn(ctx context.Context, arg GetMaxChatTurnParams) (int32, error)
 	GetRunByID(ctx context.Context, id int64) (WorkflowRun, error)
+	GetSkillByID(ctx context.Context, id int64) (Skill, error)
+	GetSkillByKey(ctx context.Context, key string) (Skill, error)
 	GetStepAttemptByRevisionAndAttempt(ctx context.Context, arg GetStepAttemptByRevisionAndAttemptParams) (WorkflowStepAttempt, error)
 	GetStepRun(ctx context.Context, arg GetStepRunParams) (WorkflowStepRun, error)
+	GetWorkerByID(ctx context.Context, id int64) (Worker, error)
+	GetWorkerEnrollTokenByHash(ctx context.Context, tokenHash string) (WorkerEnrollToken, error)
+	GetWorkerTaskByID(ctx context.Context, arg GetWorkerTaskByIDParams) (WorkerTask, error)
 	GetWorkflowByID(ctx context.Context, id int64) (Workflow, error)
 	GetWorkflowByKey(ctx context.Context, key string) (Workflow, error)
+	InsertAgentSkill(ctx context.Context, arg InsertAgentSkillParams) error
+	InsertAssistantSkill(ctx context.Context, arg InsertAssistantSkillParams) error
+	ListAgentSkills(ctx context.Context, agentID int64) ([]Skill, error)
+	ListAssistantMessages(ctx context.Context, sessionID int64) ([]AssistantMessage, error)
+	ListAssistantSessions(ctx context.Context, assistantID int64) ([]AssistantSession, error)
+	ListAssistantSkills(ctx context.Context, assistantID int64) ([]Skill, error)
 	ListChatMessages(ctx context.Context, arg ListChatMessagesParams) ([]WorkflowChatMessage, error)
+	ListSkillsByKeys(ctx context.Context, dollar_1 []string) ([]Skill, error)
 	ListStepAttempts(ctx context.Context, arg ListStepAttemptsParams) ([]WorkflowStepAttempt, error)
 	ListStepRunsByRunID(ctx context.Context, runID int64) ([]WorkflowStepRun, error)
 	MarkOrphanRunsFailed(ctx context.Context, errorMessage *string) error
 	MarkOrphanStepRunsFailed(ctx context.Context, errorMessage *string) error
 	ResetStepRunForRevision(ctx context.Context, arg ResetStepRunForRevisionParams) error
+	RevokeWorker(ctx context.Context, id int64) (Worker, error)
+	TouchAssistantSession(ctx context.Context, arg TouchAssistantSessionParams) (AssistantSession, error)
 	UpdateAgent(ctx context.Context, arg UpdateAgentParams) (Agent, error)
+	UpdateAssistant(ctx context.Context, arg UpdateAssistantParams) (Assistant, error)
+	UpdateAssistantSession(ctx context.Context, arg UpdateAssistantSessionParams) (AssistantSession, error)
+	UpdateBuiltinWorkerCredential(ctx context.Context, arg UpdateBuiltinWorkerCredentialParams) (Worker, error)
 	UpdateRunState(ctx context.Context, arg UpdateRunStateParams) (WorkflowRun, error)
 	UpdateRunWorkspace(ctx context.Context, arg UpdateRunWorkspaceParams) error
+	UpdateSkill(ctx context.Context, arg UpdateSkillParams) (Skill, error)
+	UpdateStepRunCLISessionID(ctx context.Context, arg UpdateStepRunCLISessionIDParams) error
 	UpdateStepRunState(ctx context.Context, arg UpdateStepRunStateParams) (WorkflowStepRun, error)
+	UpdateWorkerHeartbeat(ctx context.Context, arg UpdateWorkerHeartbeatParams) (Worker, error)
 	UpdateWorkflow(ctx context.Context, arg UpdateWorkflowParams) (Workflow, error)
 	UpsertStepAttempt(ctx context.Context, arg UpsertStepAttemptParams) (WorkflowStepAttempt, error)
 }

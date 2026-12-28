@@ -85,13 +85,60 @@ type ApprovalWith struct {
 	Message string `json:"message,omitempty"`
 }
 
-// ChatWith 定义 chat 节点专属配置（Spec 003 / Spec 004 agent_ref）。
+// MaterializedSkillFile 表示物化进 Run 快照的 Skill 附属文件。
+type MaterializedSkillFile struct {
+	Path    string `json:"path"`
+	Content string `json:"content"`
+}
+
+// MaterializedSkill 表示物化进 Run 快照的完整 Skill 资产。
+type MaterializedSkill struct {
+	Key         string                  `json:"key"`
+	Name        string                  `json:"name"`
+	Description string                  `json:"description,omitempty"`
+	Content     string                  `json:"content"`
+	Files       []MaterializedSkillFile `json:"files,omitempty"`
+}
+
+// MaterializedAgentProfile 表示物化进 Run 快照并下发给 Worker 的独立 CLI Agent 配置（无明文密钥）。
+type MaterializedAgentProfile struct {
+	Key            string              `json:"key"`
+	Name           string              `json:"name"`
+	BindingMode    string              `json:"binding_mode"`
+	WorkerID       *int64              `json:"worker_id,omitempty"`
+	CLIType        string              `json:"cli_type"`
+	NodeLabels     []string            `json:"node_labels,omitempty"`
+	AgentsMD       string              `json:"agents_md,omitempty"`
+	SystemPrompt   string              `json:"system_prompt,omitempty"`
+	PermissionMode string              `json:"permission_mode"`
+	ExtraArgs      []string            `json:"extra_args,omitempty"`
+	Skills         []MaterializedSkill `json:"skills,omitempty"`
+}
+
+// BoundWorkerMeta 表示 Workflow 绑定的目标 Worker 元信息，用于静态兼容性校验（Spec 003 B11）。
+type BoundWorkerMeta struct {
+	ID       int64
+	Name     string
+	Labels   []string
+	Runtimes []string // 已发现且可用的 cli_type 列表
+}
+
+// ResolvedAssistantMeta 表示从 AI 小助手模块解析的非敏感元信息（严禁包含明文 api_key）。
+type ResolvedAssistantMeta struct {
+	Key          string
+	Name         string
+	SystemPrompt string
+}
+
+// ChatWith 定义 chat 节点专属配置（Spec 003 B3-B6 / B11-B12）。
 type ChatWith struct {
-	AgentRef      string `json:"agent_ref,omitempty"`
-	ModelRef      string `json:"model_ref,omitempty"`
-	SystemPrompt  string `json:"system_prompt,omitempty"`
-	InitialPrompt string `json:"initial_prompt,omitempty"`
-	OutputFile    string `json:"output_file"`
+	AgentRef          string                    `json:"agent_ref,omitempty"`
+	AssistantRef      string                    `json:"assistant_ref,omitempty"`
+	ModelRef          string                    `json:"model_ref,omitempty"`
+	SystemPrompt      string                    `json:"system_prompt,omitempty"`
+	InitialPrompt     string                    `json:"initial_prompt,omitempty"`
+	OutputFile        string                    `json:"output_file"`
+	MaterializedAgent *MaterializedAgentProfile `json:"materialized_agent,omitempty"`
 }
 
 // OnRejectConfig 定义 agent 节点评审不通过打回续聊配置。
@@ -100,29 +147,19 @@ type OnRejectConfig struct {
 	MaxRevisions  int    `json:"max_revisions,omitempty"`
 }
 
-// AgentWith 定义 agent 节点专属配置（Spec 003 / Spec 004 agent_ref）。
+// AgentWith 定义 agent 节点专属配置（Spec 003 B7-B8 / B11-B12）。
 type AgentWith struct {
-	AgentRef     string          `json:"agent_ref,omitempty"`
-	ModelRef     string          `json:"model_ref,omitempty"`
-	SystemPrompt string          `json:"system_prompt,omitempty"`
-	Prompt       string          `json:"prompt,omitempty"`
-	InputFiles   []string        `json:"input_files,omitempty"`
-	OutputFile   string          `json:"output_file,omitempty"`
-	OutputFormat string          `json:"output_format,omitempty"`
-	OnReject     *OnRejectConfig `json:"on_reject,omitempty"`
-}
-
-// ResolvedAgent 表示从 Agent 管理模块查询并用于物化到 Run 快照的 Agent 配置。
-type ResolvedAgent struct {
-	Key                 string
-	Provider            string
-	Model               string
-	BaseURL             string
-	APIKeyEnv           string
-	Temperature         *float64
-	MaxTokens           *int
-	SystemPrompt        string
-	DefaultOutputFormat string
+	AgentRef          string                    `json:"agent_ref,omitempty"`
+	AssistantRef      string                    `json:"assistant_ref,omitempty"`
+	ModelRef          string                    `json:"model_ref,omitempty"`
+	SystemPrompt      string                    `json:"system_prompt,omitempty"`
+	Prompt            string                    `json:"prompt,omitempty"`
+	InputFiles        []string                  `json:"input_files,omitempty"`
+	OutputFile        string                    `json:"output_file,omitempty"`
+	OutputFormat      string                    `json:"output_format,omitempty"`
+	WritePaths        []string                  `json:"write_paths,omitempty"`
+	OnReject          *OnRejectConfig           `json:"on_reject,omitempty"`
+	MaterializedAgent *MaterializedAgentProfile `json:"materialized_agent,omitempty"`
 }
 
 // HarnessFallback 定义 harness 降级执行器条目。
@@ -131,14 +168,16 @@ type HarnessFallback struct {
 	ModelRef string `json:"model_ref,omitempty"`
 }
 
-// HarnessWith 定义 harness 节点专属配置（Spec 003）。
+// HarnessWith 定义 harness 节点专属配置（Spec 003 B9-B12）。
 type HarnessWith struct {
-	Provider   string            `json:"provider"`
-	Fallback   []HarnessFallback `json:"fallback,omitempty"`
-	ModelRef   string            `json:"model_ref,omitempty"`
-	InputFiles []string          `json:"input_files,omitempty"`
-	WritePaths []string          `json:"write_paths,omitempty"`
-	Prompt     string            `json:"prompt"`
+	AgentRef          string                    `json:"agent_ref,omitempty"`
+	Provider          string                    `json:"provider,omitempty"`
+	Fallback          []HarnessFallback         `json:"fallback,omitempty"`
+	ModelRef          string                    `json:"model_ref,omitempty"`
+	InputFiles        []string                  `json:"input_files,omitempty"`
+	WritePaths        []string                  `json:"write_paths,omitempty"`
+	Prompt            string                    `json:"prompt"`
+	MaterializedAgent *MaterializedAgentProfile `json:"materialized_agent,omitempty"`
 }
 
 // ValidateDefinition 对 workflows.definition 执行完整静态定义、DAG、模型、路径与引用预检。
@@ -374,12 +413,17 @@ func parseAndValidateStepWith(prefix string, s *StepDef, models map[string]Model
 		if err := json.Unmarshal(raw, &cw); err != nil {
 			return fmt.Errorf("%s.with: invalid chat config: %w", prefix, err)
 		}
-		if strings.TrimSpace(cw.AgentRef) == "" {
+		hasAgent := strings.TrimSpace(cw.AgentRef) != ""
+		hasAssistant := strings.TrimSpace(cw.AssistantRef) != ""
+		if hasAgent && hasAssistant {
+			return fmt.Errorf("%s.with: agent_ref and assistant_ref are mutually exclusive", prefix)
+		}
+		if !hasAgent && !hasAssistant {
 			if strings.TrimSpace(cw.ModelRef) == "" {
-				return fmt.Errorf("%s.with.model_ref: is required for chat step when agent_ref is not set", prefix)
+				return fmt.Errorf("%s.with.model_ref: is required for chat step when neither agent_ref nor assistant_ref is set", prefix)
 			}
 			if strings.TrimSpace(cw.SystemPrompt) == "" {
-				return fmt.Errorf("%s.with.system_prompt: is required for chat step when agent_ref is not set", prefix)
+				return fmt.Errorf("%s.with.system_prompt: is required for chat step when neither agent_ref nor assistant_ref is set", prefix)
 			}
 		}
 		if strings.TrimSpace(cw.ModelRef) != "" {
@@ -402,12 +446,17 @@ func parseAndValidateStepWith(prefix string, s *StepDef, models map[string]Model
 		if err := json.Unmarshal(raw, &aw); err != nil {
 			return fmt.Errorf("%s.with: invalid agent config: %w", prefix, err)
 		}
-		if strings.TrimSpace(aw.AgentRef) == "" {
+		hasAgent := strings.TrimSpace(aw.AgentRef) != ""
+		hasAssistant := strings.TrimSpace(aw.AssistantRef) != ""
+		if hasAgent && hasAssistant {
+			return fmt.Errorf("%s.with: agent_ref and assistant_ref are mutually exclusive", prefix)
+		}
+		if !hasAgent && !hasAssistant {
 			if strings.TrimSpace(aw.ModelRef) == "" {
-				return fmt.Errorf("%s.with.model_ref: is required for agent step when agent_ref is not set", prefix)
+				return fmt.Errorf("%s.with.model_ref: is required for agent step when neither agent_ref nor assistant_ref is set", prefix)
 			}
 			if strings.TrimSpace(aw.SystemPrompt) == "" && strings.TrimSpace(aw.Prompt) == "" {
-				return fmt.Errorf("%s.with: either system_prompt or prompt is required for agent step when agent_ref is not set", prefix)
+				return fmt.Errorf("%s.with: either system_prompt or prompt is required for agent step when neither agent_ref nor assistant_ref is set", prefix)
 			}
 		}
 		if strings.TrimSpace(aw.ModelRef) != "" {
@@ -423,6 +472,11 @@ func parseAndValidateStepWith(prefix string, s *StepDef, models map[string]Model
 				if _, err := ValidateSafeRelPath(f); err != nil {
 					return fmt.Errorf("%s.with.input_files[%d]: %w", prefix, idx, err)
 				}
+			}
+		}
+		for idx, wp := range aw.WritePaths {
+			if _, err := ValidateSafeRelPath(wp); err != nil {
+				return fmt.Errorf("%s.with.write_paths[%d]: %w", prefix, idx, err)
 			}
 		}
 		if aw.OutputFile != "" && !containsTemplateVar(aw.OutputFile) {
@@ -448,7 +502,7 @@ func parseAndValidateStepWith(prefix string, s *StepDef, models map[string]Model
 		if err := json.Unmarshal(raw, &hw); err != nil {
 			return fmt.Errorf("%s.with: invalid harness config: %w", prefix, err)
 		}
-		if !isValidHarnessProvider(hw.Provider) {
+		if strings.TrimSpace(hw.AgentRef) == "" && !isValidHarnessProvider(hw.Provider) {
 			return fmt.Errorf("%s.with.provider: unsupported harness provider %q", prefix, hw.Provider)
 		}
 		if strings.TrimSpace(hw.Prompt) == "" {
@@ -488,7 +542,7 @@ func parseAndValidateStepWith(prefix string, s *StepDef, models map[string]Model
 
 func isValidHarnessProvider(p string) bool {
 	switch p {
-	case "claude", "codex", "opencode":
+	case "claude", "codex", "opencode", "gemini":
 		return true
 	default:
 		return false
@@ -865,23 +919,28 @@ func PathMatchesWriteWhitelist(relFile string, writePaths []string) bool {
 	return false
 }
 
-// ResolveAgentRefs 校验工作流中所有 with.agent_ref 并将引用的自定义 Agent 配置物化至定义快照（Spec 004 B4/B5）。
-func ResolveAgentRefs(raw json.RawMessage, lookup func(key string) (*ResolvedAgent, error)) (json.RawMessage, *Definition, error) {
+// ResolveWorkflowBindings 校验工作流中的 with.agent_ref（独立 CLI Agent）与 with.assistant_ref（AI 小助手），
+// 检查目标 Worker 兼容性，并将非敏感配置物化锁定进 Run 定义快照（Spec 003 B11）。
+func ResolveWorkflowBindings(
+	raw json.RawMessage,
+	boundWorker *BoundWorkerMeta,
+	lookupAgent func(key string) (*MaterializedAgentProfile, error),
+	lookupAssistant func(key string) (*ResolvedAssistantMeta, error),
+) (json.RawMessage, *Definition, error) {
 	def, err := ValidateDefinition(raw)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	hasRef := false
+	hasBinding := false
 	for i := range def.Steps {
 		s := &def.Steps[i]
-		if (s.Type == consts.StepTypeAgent && s.AgentWith != nil && strings.TrimSpace(s.AgentWith.AgentRef) != "") ||
-			(s.Type == consts.StepTypeChat && s.ChatWith != nil && strings.TrimSpace(s.ChatWith.AgentRef) != "") {
-			hasRef = true
+		if stepAgentRef(s) != "" || stepAssistantRef(s) != "" {
+			hasBinding = true
 			break
 		}
 	}
-	if !hasRef {
+	if !hasBinding {
 		return raw, def, nil
 	}
 
@@ -889,51 +948,16 @@ func ResolveAgentRefs(raw json.RawMessage, lookup func(key string) (*ResolvedAge
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		return nil, nil, fmt.Errorf("definition: unmarshal raw document: %w", err)
 	}
-	modelsMap, ok := doc["models"].(map[string]any)
-	if !ok || modelsMap == nil {
-		modelsMap = make(map[string]any)
-		doc["models"] = modelsMap
-	}
 	rawSteps, ok := doc["steps"].([]any)
 	if !ok {
 		return nil, nil, errors.New("definition.steps: must be an array")
 	}
 
-	cache := make(map[string]*ResolvedAgent)
-	getAgent := func(key string) (*ResolvedAgent, error) {
-		if a, hit := cache[key]; hit {
-			return a, nil
-		}
-		a, err := lookup(key)
-		if err != nil {
-			return nil, err
-		}
-		cache[key] = a
-		return a, nil
-	}
+	agentCache := make(map[string]*MaterializedAgentProfile)
+	assistantCache := make(map[string]*ResolvedAssistantMeta)
 
 	for i := range def.Steps {
 		s := &def.Steps[i]
-		var agentRef string
-		switch s.Type {
-		case consts.StepTypeAgent:
-			if s.AgentWith != nil {
-				agentRef = strings.TrimSpace(s.AgentWith.AgentRef)
-			}
-		case consts.StepTypeChat:
-			if s.ChatWith != nil {
-				agentRef = strings.TrimSpace(s.ChatWith.AgentRef)
-			}
-		}
-		if agentRef == "" {
-			continue
-		}
-
-		resolved, lErr := getAgent(agentRef)
-		if lErr != nil {
-			return nil, nil, fmt.Errorf("definition.steps[%d].with.agent_ref: %w", i, lErr)
-		}
-
 		stepObj, _ := rawSteps[i].(map[string]any)
 		withMap, _ := stepObj["with"].(map[string]any)
 		if withMap == nil {
@@ -941,38 +965,47 @@ func ResolveAgentRefs(raw json.RawMessage, lookup func(key string) (*ResolvedAge
 			stepObj["with"] = withMap
 		}
 
-		// 若节点未显式覆盖 model_ref，则注入物化模型条目。
-		if curModelRef, _ := withMap["model_ref"].(string); strings.TrimSpace(curModelRef) == "" {
-			alias := "__agent_" + resolved.Key
-			modelEntry := map[string]any{
-				"provider": resolved.Provider,
-				"model":    resolved.Model,
+		if agentRef := stepAgentRef(s); agentRef != "" {
+			prof, hit := agentCache[agentRef]
+			if !hit {
+				if lookupAgent == nil {
+					return nil, nil, fmt.Errorf("definition.steps[%d].with.agent_ref: agent resolver not configured", i)
+				}
+				var lErr error
+				prof, lErr = lookupAgent(agentRef)
+				if lErr != nil {
+					return nil, nil, fmt.Errorf("definition.steps[%d].with.agent_ref: %w", i, lErr)
+				}
+				agentCache[agentRef] = prof
 			}
-			if resolved.BaseURL != "" {
-				modelEntry["base_url"] = resolved.BaseURL
+
+			if err := validateAgentWorkerCompatibility(boundWorker, prof); err != nil {
+				return nil, nil, fmt.Errorf("definition.steps[%d].with.agent_ref: %w", i, err)
 			}
-			if resolved.APIKeyEnv != "" {
-				modelEntry["api_key_env"] = resolved.APIKeyEnv
+
+			withMap["materialized_agent"] = prof
+			if s.Type == consts.StepTypeHarness {
+				if curProv, _ := withMap["provider"].(string); strings.TrimSpace(curProv) == "" {
+					withMap["provider"] = prof.CLIType
+				}
 			}
-			if resolved.Temperature != nil {
-				modelEntry["temperature"] = *resolved.Temperature
-			}
-			if resolved.MaxTokens != nil {
-				modelEntry["max_tokens"] = *resolved.MaxTokens
-			}
-			modelsMap[alias] = modelEntry
-			withMap["model_ref"] = alias
 		}
 
-		// 若节点未显式覆盖 system_prompt，继承自定义 Agent 的系统提示词。
-		if curSys, _ := withMap["system_prompt"].(string); strings.TrimSpace(curSys) == "" {
-			withMap["system_prompt"] = resolved.SystemPrompt
-		}
-
-		// agent 节点未显式设置 output_format 时继承默认输出格式。
-		if s.Type == consts.StepTypeAgent {
-			if curFmt, _ := withMap["output_format"].(string); strings.TrimSpace(curFmt) == "" && resolved.DefaultOutputFormat != "" {
-				withMap["output_format"] = resolved.DefaultOutputFormat
+		if assistantRef := stepAssistantRef(s); assistantRef != "" {
+			meta, hit := assistantCache[assistantRef]
+			if !hit {
+				if lookupAssistant == nil {
+					return nil, nil, fmt.Errorf("definition.steps[%d].with.assistant_ref: assistant resolver not configured", i)
+				}
+				var lErr error
+				meta, lErr = lookupAssistant(assistantRef)
+				if lErr != nil {
+					return nil, nil, fmt.Errorf("definition.steps[%d].with.assistant_ref: %w", i, lErr)
+				}
+				assistantCache[assistantRef] = meta
+			}
+			if curSys, _ := withMap["system_prompt"].(string); strings.TrimSpace(curSys) == "" && meta.SystemPrompt != "" {
+				withMap["system_prompt"] = meta.SystemPrompt
 			}
 		}
 	}
@@ -986,4 +1019,69 @@ func ResolveAgentRefs(raw json.RawMessage, lookup func(key string) (*ResolvedAge
 		return nil, nil, err
 	}
 	return resolvedRaw, resolvedDef, nil
+}
+
+func stepAgentRef(s *StepDef) string {
+	switch s.Type {
+	case consts.StepTypeChat:
+		if s.ChatWith != nil {
+			return strings.TrimSpace(s.ChatWith.AgentRef)
+		}
+	case consts.StepTypeAgent:
+		if s.AgentWith != nil {
+			return strings.TrimSpace(s.AgentWith.AgentRef)
+		}
+	case consts.StepTypeHarness:
+		if s.HarnessWith != nil {
+			return strings.TrimSpace(s.HarnessWith.AgentRef)
+		}
+	}
+	return ""
+}
+
+func stepAssistantRef(s *StepDef) string {
+	switch s.Type {
+	case consts.StepTypeChat:
+		if s.ChatWith != nil {
+			return strings.TrimSpace(s.ChatWith.AssistantRef)
+		}
+	case consts.StepTypeAgent:
+		if s.AgentWith != nil {
+			return strings.TrimSpace(s.AgentWith.AssistantRef)
+		}
+	}
+	return ""
+}
+
+func validateAgentWorkerCompatibility(w *BoundWorkerMeta, prof *MaterializedAgentProfile) error {
+	if w == nil || w.ID <= 0 {
+		return fmt.Errorf("workflow must bind a worker_id to use CLI agent %q", prof.Key)
+	}
+	if prof.BindingMode == "pinned" {
+		if prof.WorkerID == nil || *prof.WorkerID != w.ID {
+			return fmt.Errorf("CLI agent %q is pinned to a different worker than workflow worker_id=%d", prof.Key, w.ID)
+		}
+	}
+	if prof.BindingMode == "dynamic" && len(prof.NodeLabels) > 0 {
+		labelSet := make(map[string]bool, len(w.Labels))
+		for _, l := range w.Labels {
+			labelSet[l] = true
+		}
+		for _, req := range prof.NodeLabels {
+			if !labelSet[req] {
+				return fmt.Errorf("workflow worker %q (id=%d) is missing required label %q for agent %q", w.Name, w.ID, req, prof.Key)
+			}
+		}
+	}
+	hasRT := false
+	for _, rt := range w.Runtimes {
+		if rt == prof.CLIType {
+			hasRT = true
+			break
+		}
+	}
+	if !hasRT {
+		return fmt.Errorf("workflow worker %q (id=%d) does not have available CLI runtime %q required by agent %q", w.Name, w.ID, prof.CLIType, prof.Key)
+	}
+	return nil
 }

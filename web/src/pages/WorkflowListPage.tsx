@@ -19,10 +19,10 @@ export function WorkflowListPage() {
 
   const [createOpen, setCreateOpen] = useState(false)
   const [useAITemplate, setUseAITemplate] = useState(false)
-  const [newKey, setNewKey] = useState('')
   const [newName, setNewName] = useState('')
   const [newDesc, setNewDesc] = useState('')
   const [creating, setCreating] = useState(false)
+  const [createError, setCreateError] = useState('')
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -57,20 +57,21 @@ export function WorkflowListPage() {
 
   const openCreateModal = (aiPreset: boolean) => {
     setUseAITemplate(aiPreset)
-    const suffix = Math.floor(Date.now() / 1000) % 10000
-    setNewKey(aiPreset ? `ai-delivery-${suffix}` : `workflow-${suffix}`)
     setNewName(aiPreset ? 'AI 端到端研发交付流' : '新建研发工作流')
-    setNewDesc(aiPreset ? '需求对话写 Spec -> Spec Review -> 并行开发/测试方案 -> 双 Harness 并行编码 -> 部署测试' : '')
+    setNewDesc(aiPreset ? '直接读取绑定仓库中的 Spec 文件，自动执行 Review -> 并行设计 -> 双 Harness 并行编码/写测试 -> 部署测试' : '')
+    setCreateError('')
     setCreateOpen(true)
   }
 
   const handleCreate = async () => {
-    if (!newKey.trim() || !newName.trim()) return
+    if (!newName.trim()) {
+      setCreateError('请填写工作流名称')
+      return
+    }
     setCreating(true)
-    setError('')
+    setCreateError('')
     try {
       const wf = await api.createWorkflow({
-        key: newKey.trim(),
         name: newName.trim(),
         description: newDesc.trim(),
         definition: useAITemplate ? AI_DEV_WORKFLOW_TEMPLATE : { schema_version: 'v1', steps: [] },
@@ -78,7 +79,7 @@ export function WorkflowListPage() {
       setCreateOpen(false)
       navigate(`/workflows/${wf.id}`)
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : '创建失败')
+      setCreateError(err instanceof ApiError ? err.message : '创建失败')
     } finally {
       setCreating(false)
     }
@@ -243,20 +244,18 @@ export function WorkflowListPage() {
             <h2 className="text-lg font-bold text-slate-900">
               {useAITemplate ? '从 AI 端到端交付模板新建' : '新建空白工作流'}
             </h2>
+            {createError && (
+              <div role="alert" className="mt-3 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">
+                {createError}
+              </div>
+            )}
             <div className="mt-4 space-y-3">
               <div>
-                <label className="mb-1 block text-xs font-medium text-slate-600">唯一 Key</label>
-                <input
-                  value={newKey}
-                  onChange={(e) => setNewKey(e.target.value)}
-                  className="w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-sm focus:border-indigo-500 focus:outline-none"
-                />
-              </div>
-              <div>
-                <label className="mb-1 block text-xs font-medium text-slate-600">名称</label>
+                <label className="mb-1 block text-xs font-medium text-slate-600">工作流名称 *</label>
                 <input
                   value={newName}
                   onChange={(e) => setNewName(e.target.value)}
+                  placeholder="输入工作流名称（唯一 ID 自动生成）"
                   className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-indigo-500 focus:outline-none"
                 />
               </div>

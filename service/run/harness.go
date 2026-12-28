@@ -44,6 +44,75 @@ func (e *harnessExecutor) Execute(ctx context.Context, ec *StepExecContext) Step
 		return StepExecResult{Status: consts.StepStatusFailed, ErrorMessage: fmt.Sprintf("render harness prompt: %v", err)}
 	}
 
+	// Spec 003 B11/B12: 当 harness 节点绑定了独立 CLI Agent（agent_ref）或 Run 绑定了 Worker 时，派发至目标 Worker 执行。
+	if ec.WorkerID != nil && *ec.WorkerID > 0 && ec.DispatchTask != nil && (hw.MaterializedAgent != nil || hw.AgentRef != "") {
+		renderedIn := make([]string, 0, len(hw.InputFiles))
+		for _, rawIn := range hw.InputFiles {
+			rp, rErr := ir.RenderTemplate(rawIn, ec.Params, ec.StepOutputs)
+			if rErr != nil {
+				return StepExecResult{Status: consts.StepStatusFailed, ErrorMessage: fmt.Sprintf("render input_file %q: %v", rawIn, rErr)}
+			}
+			renderedIn = append(renderedIn, rp)
+		}
+		timeoutSec := 0
+		if ec.Step.TimeoutSec != nil {
+			timeoutSec = *ec.Step.TimeoutSec
+		}
+		comp, dErr := ec.DispatchTask(ctx, *ec.WorkerID, ec.RunID, ec.StepRunID, ec.Step.Key, "harness", WorkerTaskPayload{
+			WorkspacePath: ec.WorkspaceDir,
+			WorkspaceMode: ec.WorkspaceMode,
+			Prompt:        renderedPrompt,
+			InputFiles:    renderedIn,
+			WritePaths:    hw.WritePaths,
+			TimeoutSec:    timeoutSec,
+			AgentProfile:  hw.MaterializedAgent,
+		})
+		if dErr != nil {
+			if ctx.Err() != nil {
+				return StepExecResult{Status: consts.StepStatusCancelled}
+			}
+			return StepExecResult{Status: consts.StepStatusFailed, ErrorMessage: dErr.Error()}
+		}
+		if comp.Status == "cancelled" {
+			return StepExecResult{Status: consts.StepStatusCancelled, Stdout: comp.Stdout, Stderr: comp.Stderr}
+		}
+		if comp.Status != "succeeded" {
+			msg := comp.ErrorMessage
+			if msg == "" {
+				msg = "worker harness task failed"
+			}
+			return StepExecResult{
+				Status:       consts.StepStatusFailed,
+				Stdout:       comp.Stdout,
+				Stderr:       comp.Stderr,
+				ExitCode:     comp.ExitCode,
+				ErrorMessage: msg,
+			}
+		}
+		exitZero := int32(0)
+		if comp.ExitCode != nil {
+			exitZero = *comp.ExitCode
+		}
+		outputs, artifacts, outErr := extractStepOutputs(ec.Step, ec.WorkspaceDir, ec.Params, ec.StepOutputs, comp.OutputText, map[string]any{
+			"changed_files": comp.ChangedFiles,
+			"exit_code":     int(exitZero),
+		})
+		if outErr != nil {
+			return StepExecResult{Status: consts.StepStatusFailed, Stdout: comp.Stdout, Stderr: comp.Stderr, ExitCode: &exitZero, ErrorMessage: outErr.Error()}
+		}
+		if len(artifacts) == 0 && len(comp.ChangedFiles) > 0 {
+			artifacts = comp.ChangedFiles
+		}
+		return StepExecResult{
+			Status:    consts.StepStatusSucceeded,
+			Stdout:    comp.Stdout,
+			Stderr:    comp.Stderr,
+			ExitCode:  &exitZero,
+			Artifacts: artifacts,
+			Outputs:   outputs,
+		}
+	}
+
 	renderedInputs := make([]string, 0, len(hw.InputFiles))
 	var inputSummary strings.Builder
 	for _, rawIn := range hw.InputFiles {

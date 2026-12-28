@@ -1,0 +1,89 @@
+-- name: CreateWorkerEnrollToken :one
+INSERT INTO worker_enroll_tokens (
+    token_hash,
+    note,
+    labels,
+    expires_at,
+    created_by
+) VALUES (
+    $1, $2, $3, $4, $5
+)
+RETURNING id, token_hash, note, labels, expires_at, used_at, used_worker_id, created_by, created_at;
+
+-- name: GetWorkerEnrollTokenByHash :one
+SELECT id, token_hash, note, labels, expires_at, used_at, used_worker_id, created_by, created_at
+FROM worker_enroll_tokens
+WHERE token_hash = $1;
+
+-- name: ConsumeWorkerEnrollToken :execrows
+UPDATE worker_enroll_tokens
+SET used_at = NOW(), used_worker_id = $2
+WHERE id = $1 AND used_at IS NULL AND expires_at > NOW();
+
+-- name: CreateWorker :one
+INSERT INTO workers (
+    name,
+    token_hash,
+    is_builtin,
+    revoked,
+    labels,
+    host_info,
+    work_root,
+    runtimes,
+    last_heartbeat_at,
+    created_by
+) VALUES (
+    $1, $2, $3, FALSE, $4, $5, $6, $7, NOW(), $8
+)
+RETURNING id, name, token_hash, is_builtin, revoked, labels, host_info, work_root, runtimes, last_heartbeat_at, created_by, created_at, updated_at;
+
+-- name: GetWorkerByID :one
+SELECT id, name, token_hash, is_builtin, revoked, labels, host_info, work_root, runtimes, last_heartbeat_at, created_by, created_at, updated_at
+FROM workers
+WHERE id = $1;
+
+-- name: GetBuiltinWorker :one
+SELECT id, name, token_hash, is_builtin, revoked, labels, host_info, work_root, runtimes, last_heartbeat_at, created_by, created_at, updated_at
+FROM workers
+WHERE is_builtin = TRUE
+ORDER BY id ASC
+LIMIT 1;
+
+-- name: UpdateWorkerHeartbeat :one
+UPDATE workers
+SET
+    labels = $2,
+    host_info = $3,
+    work_root = $4,
+    runtimes = $5,
+    last_heartbeat_at = NOW(),
+    updated_at = NOW()
+WHERE id = $1 AND revoked = FALSE
+RETURNING id, name, token_hash, is_builtin, revoked, labels, host_info, work_root, runtimes, last_heartbeat_at, created_by, created_at, updated_at;
+
+-- name: UpdateBuiltinWorkerCredential :one
+UPDATE workers
+SET
+    name = $2,
+    token_hash = $3,
+    revoked = FALSE,
+    labels = $4,
+    host_info = $5,
+    work_root = $6,
+    runtimes = $7,
+    last_heartbeat_at = NOW(),
+    updated_at = NOW()
+WHERE id = $1
+RETURNING id, name, token_hash, is_builtin, revoked, labels, host_info, work_root, runtimes, last_heartbeat_at, created_by, created_at, updated_at;
+
+-- name: RevokeWorker :one
+UPDATE workers
+SET
+    revoked = TRUE,
+    updated_at = NOW()
+WHERE id = $1
+RETURNING id, name, token_hash, is_builtin, revoked, labels, host_info, work_root, runtimes, last_heartbeat_at, created_by, created_at, updated_at;
+
+-- name: DeleteWorker :execrows
+DELETE FROM workers
+WHERE id = $1;

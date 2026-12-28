@@ -23,20 +23,13 @@ const chatFormatInstruction = "\n\nWhen you have gathered enough requirement det
 
 type chatExecutor struct{}
 
-// Execute 启动 chat 节点：生成首轮 AI 引导消息并持久化，随后将步骤置为 waiting_input（Spec 003 B3）。
+// Execute 启动 chat 节点：支持 AI 小助手（assistant_ref）、独立 CLI Agent（agent_ref）与传统 model_ref，生成首轮引导消息并进入 waiting_input（Spec 003 B3/B12）。
 func (e *chatExecutor) Execute(ctx context.Context, ec *StepExecContext) StepExecResult {
 	cw := ec.Step.ChatWith
 	if cw == nil {
 		return StepExecResult{
 			Status:       consts.StepStatusFailed,
 			ErrorMessage: "missing chat with configuration",
-		}
-	}
-	modelCfg, ok := ec.Def.Models[cw.ModelRef]
-	if !ok {
-		return StepExecResult{
-			Status:       consts.StepStatusFailed,
-			ErrorMessage: fmt.Sprintf("model_ref %q not found", cw.ModelRef),
 		}
 	}
 
@@ -53,23 +46,66 @@ func (e *chatExecutor) Execute(ctx context.Context, ec *StepExecContext) StepExe
 		initPrompt = rendered
 	}
 
-	req := buildLLMRequest(modelCfg, sysPrompt+chatFormatInstruction, []llm.Message{
-		{Role: "user", Content: initPrompt},
-	}, false)
-
-	resp, err := callLLMWithRetry(ctx, ec.Step.TimeoutSec, ec.Step.Retry, req)
-	if err != nil {
-		if ctx.Err() != nil {
-			return StepExecResult{Status: consts.StepStatusCancelled}
+	var replyRaw string
+	if strings.TrimSpace(cw.AgentRef) != "" || cw.MaterializedAgent != nil {
+		if ec.WorkerID == nil || *ec.WorkerID <= 0 || ec.DispatchTask == nil {
+			return StepExecResult{Status: consts.StepStatusFailed, ErrorMessage: "CLI agent chat step requires a bound worker_id"}
 		}
-		return StepExecResult{
-			Status:       consts.StepStatusFailed,
-			Stderr:       err.Error(),
-			ErrorMessage: err.Error(),
+		timeoutSec := 0
+		if ec.Step.TimeoutSec != nil {
+			timeoutSec = *ec.Step.TimeoutSec
 		}
+		comp, dErr := ec.DispatchTask(ctx, *ec.WorkerID, ec.RunID, ec.StepRunID, ec.Step.Key, "chat_turn", WorkerTaskPayload{
+			WorkspacePath: ec.WorkspaceDir,
+			WorkspaceMode: ec.WorkspaceMode,
+			Prompt:        initPrompt,
+			SystemPrompt:  sysPrompt + chatFormatInstruction,
+			SessionID:     ec.CLISessionID,
+			TimeoutSec:    timeoutSec,
+			AgentProfile:  cw.MaterializedAgent,
+		})
+		if dErr != nil {
+			if ctx.Err() != nil {
+				return StepExecResult{Status: consts.StepStatusCancelled}
+			}
+			return StepExecResult{Status: consts.StepStatusFailed, ErrorMessage: dErr.Error()}
+		}
+		if comp.Status != "succeeded" {
+			return StepExecResult{Status: consts.StepStatusFailed, Stderr: comp.Stderr, ErrorMessage: comp.ErrorMessage}
+		}
+		if strings.TrimSpace(comp.SessionID) != "" {
+			_ = dal.Get().UpdateStepRunCLISessionID(context.Background(), gen.UpdateStepRunCLISessionIDParams{
+				RunID:        ec.RunID,
+				StepKey:      ec.Step.Key,
+				CliSessionID: strings.TrimSpace(comp.SessionID),
+			})
+		}
+		replyRaw = comp.OutputText
+		if replyRaw == "" {
+			replyRaw = comp.Stdout
+		}
+	} else {
+		req, reqErr := resolveLLMRequestForStep(ctx, ec.Def, cw.ModelRef, cw.AssistantRef, sysPrompt+chatFormatInstruction, []llm.Message{
+			{Role: "user", Content: initPrompt},
+		}, false)
+		if reqErr != nil {
+			return StepExecResult{Status: consts.StepStatusFailed, ErrorMessage: reqErr.Error()}
+		}
+		resp, callErr := callLLMWithRetry(ctx, ec.Step.TimeoutSec, ec.Step.Retry, req)
+		if callErr != nil {
+			if ctx.Err() != nil {
+				return StepExecResult{Status: consts.StepStatusCancelled}
+			}
+			return StepExecResult{
+				Status:       consts.StepStatusFailed,
+				Stderr:       callErr.Error(),
+				ErrorMessage: callErr.Error(),
+			}
+		}
+		replyRaw = resp.Content
 	}
 
-	parsed := parseChatReply(resp.Content)
+	parsed := parseChatReply(replyRaw)
 	maxTurn, err := dal.Get().GetMaxChatTurn(context.Background(), gen.GetMaxChatTurnParams{
 		RunID:   ec.RunID,
 		StepKey: ec.Step.Key,
@@ -148,7 +184,6 @@ func (s *runService) SendChatMessage(ctx context.Context, runID int64, stepKey, 
 	}
 
 	cw := stepDef.ChatWith
-	modelCfg := def.Models[cw.ModelRef]
 	params := decodeJSONMap(runRow.Params)
 	stepOutputs := loadStepOutputsMap(ctx, runID)
 
@@ -158,17 +193,69 @@ func (s *runService) SendChatMessage(ctx context.Context, runID int64, stepKey, 
 		return ChatReplyDetail{}, errcode.InvalidParam(err.Error())
 	}
 
-	llmMsgs := toLLMMessages(history)
-	llmMsgs = append(llmMsgs, llm.Message{Role: "user", Content: content})
+	var replyRaw string
+	if strings.TrimSpace(cw.AgentRef) != "" || cw.MaterializedAgent != nil {
+		if runRow.WorkerID == nil || *runRow.WorkerID <= 0 {
+			revertToWaiting()
+			return ChatReplyDetail{}, errcode.ServiceUnavailable("CLI agent chat step missing bound worker", nil)
+		}
+		workerHist := make([]WorkerChatTurn, 0, len(history))
+		for _, m := range history {
+			workerHist = append(workerHist, WorkerChatTurn{Role: m.Role, Content: m.Content})
+		}
+		timeoutSec := 0
+		if stepDef.TimeoutSec != nil {
+			timeoutSec = *stepDef.TimeoutSec
+		}
+		comp, dErr := s.dispatchWorkerTask(ctx, *runRow.WorkerID, runID, stepRow.ID, stepKey, "chat_turn", WorkerTaskPayload{
+			WorkspacePath: runRow.WorkspaceDir,
+			WorkspaceMode: runRow.WorkspaceMode,
+			Prompt:        content,
+			SystemPrompt:  sysPrompt + chatFormatInstruction,
+			SessionID:     stepRow.CliSessionID,
+			History:       workerHist,
+			TimeoutSec:    timeoutSec,
+			AgentProfile:  cw.MaterializedAgent,
+		})
+		if dErr != nil || comp.Status != "succeeded" {
+			revertToWaiting()
+			msg := "worker chat turn failed"
+			if comp.ErrorMessage != "" {
+				msg = comp.ErrorMessage
+			} else if dErr != nil {
+				msg = dErr.Error()
+			}
+			return ChatReplyDetail{}, errcode.ServiceUnavailable(msg, nil)
+		}
+		if strings.TrimSpace(comp.SessionID) != "" {
+			_ = dal.Get().UpdateStepRunCLISessionID(ctx, gen.UpdateStepRunCLISessionIDParams{
+				RunID:        runID,
+				StepKey:      stepKey,
+				CliSessionID: strings.TrimSpace(comp.SessionID),
+			})
+		}
+		replyRaw = comp.OutputText
+		if replyRaw == "" {
+			replyRaw = comp.Stdout
+		}
+	} else {
+		llmMsgs := toLLMMessages(history)
+		llmMsgs = append(llmMsgs, llm.Message{Role: "user", Content: content})
 
-	req := buildLLMRequest(modelCfg, sysPrompt+chatFormatInstruction, llmMsgs, false)
-	resp, err := callLLMWithRetry(ctx, stepDef.TimeoutSec, stepDef.Retry, req)
-	if err != nil {
-		revertToWaiting()
-		return ChatReplyDetail{}, mapSyncLLMError(err)
+		req, reqErr := resolveLLMRequestForStep(ctx, def, cw.ModelRef, cw.AssistantRef, sysPrompt+chatFormatInstruction, llmMsgs, false)
+		if reqErr != nil {
+			revertToWaiting()
+			return ChatReplyDetail{}, errcode.ServiceUnavailable(reqErr.Error(), nil)
+		}
+		resp, callErr := callLLMWithRetry(ctx, stepDef.TimeoutSec, stepDef.Retry, req)
+		if callErr != nil {
+			revertToWaiting()
+			return ChatReplyDetail{}, mapSyncLLMError(callErr)
+		}
+		replyRaw = resp.Content
 	}
 
-	parsed := parseChatReply(resp.Content)
+	parsed := parseChatReply(replyRaw)
 	maxTurn, err := dal.Get().GetMaxChatTurn(ctx, gen.GetMaxChatTurnParams{
 		RunID:   runID,
 		StepKey: stepKey,
@@ -309,21 +396,60 @@ func (s *runService) ConfirmChatStep(ctx context.Context, runID int64, stepKey, 
 			return ChatConfirmDetail{}, errcode.InvalidParam(rErr.Error())
 		}
 		msgs := toLLMMessages(history)
-		msgs = append(msgs, llm.Message{
-			Role:    "user",
-			Content: "请立即基于以上全部对话历史与评审意见，输出最终完整定稿的 Markdown Spec 文档正文。",
-		})
-		modelCfg := def.Models[cw.ModelRef]
-		resp, lErr := callLLMWithRetry(ctx, stepDef.TimeoutSec, stepDef.Retry, buildLLMRequest(modelCfg, sysPrompt, msgs, false))
-		if lErr != nil {
-			revertToWaiting()
-			return ChatConfirmDetail{}, mapSyncLLMError(lErr)
-		}
-		parsed := parseChatReply(resp.Content)
-		if parsed.DraftSpec != nil && strings.TrimSpace(*parsed.DraftSpec) != "" {
-			finalSpec = *parsed.DraftSpec
+		confirmPrompt := "请立即基于以上全部对话历史与评审意见，输出最终完整定稿的 Markdown Spec 文档正文。"
+		if strings.TrimSpace(cw.AgentRef) != "" || cw.MaterializedAgent != nil {
+			if runRow.WorkerID == nil || *runRow.WorkerID <= 0 {
+				revertToWaiting()
+				return ChatConfirmDetail{}, errcode.ServiceUnavailable("CLI agent chat step missing bound worker", nil)
+			}
+			workerHist := make([]WorkerChatTurn, 0, len(history))
+			for _, m := range history {
+				workerHist = append(workerHist, WorkerChatTurn{Role: m.Role, Content: m.Content})
+			}
+			comp, dErr := s.dispatchWorkerTask(ctx, *runRow.WorkerID, runID, stepRow.ID, stepKey, "chat_turn", WorkerTaskPayload{
+				WorkspacePath: runRow.WorkspaceDir,
+				WorkspaceMode: runRow.WorkspaceMode,
+				Prompt:        confirmPrompt,
+				SystemPrompt:  sysPrompt,
+				SessionID:     stepRow.CliSessionID,
+				History:       workerHist,
+				AgentProfile:  cw.MaterializedAgent,
+			})
+			if dErr != nil || comp.Status != "succeeded" {
+				revertToWaiting()
+				return ChatConfirmDetail{}, errcode.ServiceUnavailable("worker confirm summarization failed", nil)
+			}
+			raw := comp.OutputText
+			if raw == "" {
+				raw = comp.Stdout
+			}
+			parsed := parseChatReply(raw)
+			if parsed.DraftSpec != nil && strings.TrimSpace(*parsed.DraftSpec) != "" {
+				finalSpec = *parsed.DraftSpec
+			} else {
+				finalSpec = parsed.AssistantMessage
+			}
 		} else {
-			finalSpec = parsed.AssistantMessage
+			msgs = append(msgs, llm.Message{
+				Role:    "user",
+				Content: confirmPrompt,
+			})
+			req, reqErr := resolveLLMRequestForStep(ctx, def, cw.ModelRef, cw.AssistantRef, sysPrompt, msgs, false)
+			if reqErr != nil {
+				revertToWaiting()
+				return ChatConfirmDetail{}, errcode.ServiceUnavailable(reqErr.Error(), nil)
+			}
+			resp, lErr := callLLMWithRetry(ctx, stepDef.TimeoutSec, stepDef.Retry, req)
+			if lErr != nil {
+				revertToWaiting()
+				return ChatConfirmDetail{}, mapSyncLLMError(lErr)
+			}
+			parsed := parseChatReply(resp.Content)
+			if parsed.DraftSpec != nil && strings.TrimSpace(*parsed.DraftSpec) != "" {
+				finalSpec = *parsed.DraftSpec
+			} else {
+				finalSpec = parsed.AssistantMessage
+			}
 		}
 	}
 
@@ -530,19 +656,26 @@ func parseChatReply(raw string) parsedChatReply {
 	candidate := stripMarkdownCodeFence(strings.TrimSpace(raw))
 	var structured struct {
 		AssistantMessage string `json:"assistant_message"`
+		Reply            string `json:"reply"`
 		ReadyToComplete  bool   `json:"ready_to_complete"`
 		DraftSpec        string `json:"draft_spec"`
 	}
-	if err := json.Unmarshal([]byte(candidate), &structured); err == nil && strings.TrimSpace(structured.AssistantMessage) != "" {
-		var draftPtr *string
-		if structured.ReadyToComplete && strings.TrimSpace(structured.DraftSpec) != "" {
-			d := structured.DraftSpec
-			draftPtr = &d
+	if err := json.Unmarshal([]byte(candidate), &structured); err == nil {
+		msg := strings.TrimSpace(structured.AssistantMessage)
+		if msg == "" {
+			msg = strings.TrimSpace(structured.Reply)
 		}
-		return parsedChatReply{
-			AssistantMessage: structured.AssistantMessage,
-			ReadyToComplete:  structured.ReadyToComplete,
-			DraftSpec:        draftPtr,
+		if msg != "" {
+			var draftPtr *string
+			if structured.ReadyToComplete && strings.TrimSpace(structured.DraftSpec) != "" {
+				d := structured.DraftSpec
+				draftPtr = &d
+			}
+			return parsedChatReply{
+				AssistantMessage: msg,
+				ReadyToComplete:  structured.ReadyToComplete,
+				DraftSpec:        draftPtr,
+			}
 		}
 	}
 	return parsedChatReply{

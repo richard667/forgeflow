@@ -1,0 +1,6 @@
+{
+  "key": "bad-provider-assistant",
+  "name": "非法供应商小助手",
+  "provider": "unknown_llm",
+  "model": "foo"
+}

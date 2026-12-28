@@ -4,17 +4,23 @@ import (
 	"sync"
 
 	"github.com/richard667/forgeflow/service/agent"
+	"github.com/richard667/forgeflow/service/assistant"
 	"github.com/richard667/forgeflow/service/health"
 	"github.com/richard667/forgeflow/service/run"
+	"github.com/richard667/forgeflow/service/skill"
+	"github.com/richard667/forgeflow/service/worker"
 	"github.com/richard667/forgeflow/service/workflow"
 )
 
 // Registry 聚合所有业务领域服务接口。
 type Registry struct {
-	Health   health.HealthService
-	Workflow workflow.WorkflowService
-	Run      run.RunService
-	Agent    agent.AgentService
+	Health    health.HealthService
+	Workflow  workflow.WorkflowService
+	Run       run.RunService
+	Skill     skill.SkillService
+	Worker    worker.WorkerService
+	Agent     agent.AgentService
+	Assistant assistant.AssistantService
 }
 
 var (
@@ -26,10 +32,13 @@ var (
 func Init() {
 	once.Do(func() {
 		s = &Registry{
-			Health:   health.NewHealthService(),
-			Workflow: workflow.NewWorkflowService(),
-			Run:      run.NewRunService(),
-			Agent:    agent.NewAgentService(),
+			Health:    health.NewHealthService(),
+			Workflow:  workflow.NewWorkflowService(),
+			Run:       run.NewRunService(),
+			Skill:     skill.NewSkillService(),
+			Worker:    worker.NewWorkerService(),
+			Agent:     agent.NewAgentService(),
+			Assistant: assistant.NewAssistantService(),
 		}
 	})
 }

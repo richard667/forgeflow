@@ -23,6 +23,7 @@ import {
   MessageSquare,
   Play,
   Save,
+  Server,
   Settings2,
   Sparkles,
   Terminal,
@@ -34,7 +35,17 @@ import { GlobalSettingsModal } from '../components/GlobalSettingsModal'
 import { StatusBadge } from '../components/StatusBadge'
 import { StepInspector } from '../components/StepInspector'
 import { WorkflowStepNode } from '../components/WorkflowStepNode'
-import type { AgentDTO, ModelConfig, StepDef, StepType, WorkflowDTO, WorkflowStatus } from '../types/workflow'
+import type {
+  AgentDTO,
+  AssistantDTO,
+  ModelConfig,
+  StepDef,
+  StepType,
+  WorkerDTO,
+  WorkflowDTO,
+  WorkflowStatus,
+  WorkspaceMode,
+} from '../types/workflow'
 import {
   AI_DEV_WORKFLOW_TEMPLATE,
   autoLayoutNodes,
@@ -42,6 +53,7 @@ import {
   cloneStepForDuplicate,
   createDefaultStep,
   createStepFromAgent,
+  createStepFromAssistant,
   definitionToGraph,
   detectParallelHarnessWarnings,
   graphToDefinition,
@@ -72,10 +84,15 @@ function EditorCanvas() {
   const [wfStatus, setWfStatus] = useState<WorkflowStatus>('draft')
 
   const [workspace, setWorkspace] = useState('')
+  const [workerId, setWorkerId] = useState<number | null>(null)
+  const [workspacePath, setWorkspacePath] = useState('')
+  const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>('isolated_copy')
   const [models, setModels] = useState<Record<string, ModelConfig>>({})
   const [params, setParams] = useState<Record<string, unknown>>({})
   const [topOutputs, setTopOutputs] = useState<Record<string, string>>({})
   const [customAgents, setCustomAgents] = useState<AgentDTO[]>([])
+  const [assistants, setAssistants] = useState<AssistantDTO[]>([])
+  const [workers, setWorkers] = useState<WorkerDTO[]>([])
 
   const [nodes, setNodes, onNodesChange] = useNodesState<FlowNode>([])
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>([])
@@ -95,14 +112,24 @@ function EditorCanvas() {
     if (!id) return
     let active = true
     setLoading(true)
-    Promise.all([api.getWorkflow(Number(id)), api.listAllAgents().catch(() => ({ items: [], total: 0 }))])
-      .then(([wf, agentRes]) => {
+    Promise.all([
+      api.getWorkflow(Number(id)),
+      api.listAllAgents().catch(() => ({ items: [], total: 0 })),
+      api.listAllAssistants().catch(() => ({ items: [], total: 0 })),
+      api.listAllWorkers().catch(() => ({ items: [], total: 0 })),
+    ])
+      .then(([wf, agentRes, assistantRes, workerRes]) => {
         if (!active) return
         setCustomAgents(agentRes.items || [])
+        setAssistants(assistantRes.items || [])
+        setWorkers(workerRes.items || [])
         setWorkflow(wf)
         setWfName(wf.name)
         setWfDesc(wf.description || '')
         setWfStatus(wf.status)
+        setWorkerId(wf.worker_id ?? null)
+        setWorkspacePath(wf.workspace_path || wf.definition?.workspace || '')
+        setWorkspaceMode(wf.workspace_mode || 'isolated_copy')
         setWorkspace(wf.definition?.workspace || '')
         setModels(wf.definition?.models || {})
         setParams(wf.definition?.params || {})
@@ -217,6 +244,23 @@ function EditorCanvas() {
     [nodes, setNodes],
   )
 
+  const addAssistantAtPosition = useCallback(
+    (assistant: AssistantDTO, position: { x: number; y: number }) => {
+      const existingKeys = new Set(nodes.map((n) => n.id))
+      const step = createStepFromAssistant(assistant, existingKeys)
+      const newNode: FlowNode = {
+        id: step.key,
+        type: 'workflowStep',
+        position,
+        data: { step },
+      }
+      setNodes((prev) => [...prev, newNode])
+      setSelectedId(newNode.id)
+      setNotice(null)
+    },
+    [nodes, setNodes],
+  )
+
   const handleDuplicateNode = useCallback(
     (sourceKey: string) => {
       const source = nodes.find((n) => n.id === sourceKey)
@@ -246,6 +290,11 @@ function EditorCanvas() {
     e.dataTransfer.effectAllowed = 'move'
   }
 
+  const onDragStartAssistant = (e: DragEvent, assistantKey: string) => {
+    e.dataTransfer.setData('application/forgeflow-assistant', assistantKey)
+    e.dataTransfer.effectAllowed = 'move'
+  }
+
   const onDragOver = useCallback((e: DragEvent) => {
     e.preventDefault()
     e.dataTransfer.dropEffect = 'move'
@@ -261,11 +310,17 @@ function EditorCanvas() {
         if (agent) addCustomAgentAtPosition(agent, pos)
         return
       }
+      const asstKey = e.dataTransfer.getData('application/forgeflow-assistant')
+      if (asstKey) {
+        const asst = assistants.find((a) => a.key === asstKey)
+        if (asst) addAssistantAtPosition(asst, pos)
+        return
+      }
       const type = e.dataTransfer.getData('application/forgeflow-step') as StepType
       if (!type || !STEP_TYPE_META[type]) return
       addNodeAtPosition(type, pos)
     },
-    [screenToFlowPosition, addNodeAtPosition, customAgents, addCustomAgentAtPosition],
+    [screenToFlowPosition, addNodeAtPosition, customAgents, addCustomAgentAtPosition, assistants, addAssistantAtPosition],
   )
 
   const handleUpdateStep = useCallback(
@@ -327,7 +382,7 @@ function EditorCanvas() {
     setNodes(g.nodes)
     setEdges(g.edges)
     setSelectedId(null)
-    setNotice({ type: 'ok', text: '已载入完整 7 节点 AI 研发交付流模板（可继续拖拽修改）' })
+    setNotice({ type: 'ok', text: '已载入完整 6 节点 AI 研发交付流模板（直接读取仓库 Spec，可继续拖拽修改）' })
     setTimeout(() => void fitView({ padding: 0.15 }), 50)
   }
 
@@ -354,6 +409,9 @@ function EditorCanvas() {
         description: wfDesc.trim(),
         status: targetStatus,
         definition: currentDefinition,
+        worker_id: workerId,
+        workspace_path: workspacePath.trim(),
+        workspace_mode: workspaceMode,
       })
       setWorkflow(updated)
       setWfStatus(updated.status)
@@ -437,10 +495,18 @@ function EditorCanvas() {
           <button
             type="button"
             onClick={() => setSettingsOpen(true)}
+            className="inline-flex items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50/70 px-2.5 py-1.5 text-xs font-medium text-indigo-700 hover:bg-indigo-100"
+          >
+            <Server className="h-3.5 w-3.5" />
+            {workerId ? `节点: ${workers.find((w) => w.id === workerId)?.name || `#${workerId}`}` : '未绑定执行节点'}
+          </button>
+          <button
+            type="button"
+            onClick={() => setSettingsOpen(true)}
             className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
           >
             <Settings2 className="h-3.5 w-3.5" />
-            全局配置 ({Object.keys(models).length} 模型)
+            全局配置
           </button>
           <button
             type="button"
@@ -499,16 +565,16 @@ function EditorCanvas() {
         <aside className="flex w-64 shrink-0 flex-col overflow-y-auto border-r border-slate-200 bg-white p-3.5">
           <div className="mb-4">
             <div className="mb-2 flex items-center justify-between">
-              <h2 className="text-xs font-bold uppercase tracking-wide text-indigo-700">我的自定义 Agent</h2>
-              <Link to="/agents" className="text-[11px] font-medium text-indigo-600 hover:underline">
-                管理 Agent
+              <h2 className="text-xs font-bold uppercase tracking-wide text-teal-700">独立 CLI Agents</h2>
+              <Link to="/agents" className="text-[11px] font-medium text-teal-700 hover:underline">
+                管理
               </Link>
             </div>
             {customAgents.length === 0 ? (
-              <div className="rounded-lg border border-dashed border-slate-300 bg-slate-50 p-3 text-center text-[11px] text-slate-500">
-                暂无自定义 Agent
+              <div className="rounded-lg border border-dashed border-slate-300 bg-slate-50 p-2.5 text-center text-[11px] text-slate-500">
+                暂无 CLI Agent
                 <div className="mt-1">
-                  <Link to="/agents" className="font-medium text-indigo-600 hover:underline">
+                  <Link to="/agents" className="font-medium text-teal-700 hover:underline">
                     前往 Agent 管理创建 →
                   </Link>
                 </div>
@@ -523,19 +589,65 @@ function EditorCanvas() {
                     onClick={() =>
                       addCustomAgentAtPosition(a, { x: 120 + nodes.length * 40, y: 100 + (nodes.length % 3) * 110 })
                     }
-                    className="cursor-grab rounded-xl border border-indigo-200 bg-indigo-50/40 p-2.5 transition hover:border-indigo-400 hover:bg-indigo-50 active:cursor-grabbing"
+                    className="cursor-grab rounded-xl border border-teal-200 bg-teal-50/40 p-2.5 transition hover:border-teal-400 hover:bg-teal-50 active:cursor-grabbing"
                   >
                     <div className="flex items-center justify-between gap-1.5">
                       <div className="flex min-w-0 items-center gap-1.5">
-                        <Bot className="h-3.5 w-3.5 shrink-0 text-indigo-600" />
+                        <Bot className="h-3.5 w-3.5 shrink-0 text-teal-600" />
                         <span className="truncate text-xs font-semibold text-slate-900">{a.name}</span>
                       </div>
-                      <span className="shrink-0 rounded bg-white px-1.5 py-0.5 font-mono text-[10px] text-indigo-700">
-                        {a.role_type === 'chat' ? 'chat' : 'agent'}
+                      <span className="shrink-0 rounded bg-white px-1.5 py-0.5 font-mono text-[10px] text-teal-700">
+                        {a.cli_type}
+                      </span>
+                    </div>
+                    <div className="mt-1 truncate text-[10px] text-slate-500">
+                      节点: {a.worker_name || `#${a.worker_id}`} · {a.skill_keys?.length || 0} Skills
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="mb-4 border-t border-slate-100 pt-3">
+            <div className="mb-2 flex items-center justify-between">
+              <h2 className="text-xs font-bold uppercase tracking-wide text-purple-700">平台 AI 小助手</h2>
+              <Link to="/assistants" className="text-[11px] font-medium text-purple-700 hover:underline">
+                管理
+              </Link>
+            </div>
+            {assistants.length === 0 ? (
+              <div className="rounded-lg border border-dashed border-slate-300 bg-slate-50 p-2.5 text-center text-[11px] text-slate-500">
+                暂无 AI 小助手
+                <div className="mt-1">
+                  <Link to="/assistants" className="font-medium text-purple-700 hover:underline">
+                    前往 AI 小助手创建 →
+                  </Link>
+                </div>
+              </div>
+            ) : (
+              <div className="space-y-2">
+                {assistants.map((asst) => (
+                  <div
+                    key={asst.key}
+                    draggable
+                    onDragStart={(e) => onDragStartAssistant(e, asst.key)}
+                    onClick={() =>
+                      addAssistantAtPosition(asst, { x: 120 + nodes.length * 40, y: 120 + (nodes.length % 3) * 110 })
+                    }
+                    className="cursor-grab rounded-xl border border-purple-200 bg-purple-50/40 p-2.5 transition hover:border-purple-400 hover:bg-purple-50 active:cursor-grabbing"
+                  >
+                    <div className="flex items-center justify-between gap-1.5">
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        <Sparkles className="h-3.5 w-3.5 shrink-0 text-purple-600" />
+                        <span className="truncate text-xs font-semibold text-slate-900">{asst.name}</span>
+                      </div>
+                      <span className="shrink-0 rounded bg-white px-1.5 py-0.5 font-mono text-[10px] text-purple-700">
+                        chat
                       </span>
                     </div>
                     <div className="mt-1 truncate font-mono text-[10px] text-slate-500">
-                      {a.provider}/{a.model}
+                      {asst.provider}/{asst.model}
                     </div>
                   </div>
                 ))}
@@ -600,6 +712,7 @@ function EditorCanvas() {
             edges={edges}
             models={models}
             agents={customAgents}
+            assistants={assistants}
             paramKeys={Object.keys(params)}
             warningText={warnings[selectedNode.id]}
             onUpdateStep={handleUpdateStep}
@@ -618,12 +731,19 @@ function EditorCanvas() {
       <GlobalSettingsModal
         key={settingsOpen ? 'open' : 'closed'}
         open={settingsOpen}
+        workerId={workerId}
+        workspacePath={workspacePath}
+        workspaceMode={workspaceMode}
+        workers={workers}
         workspace={workspace}
         models={models}
         params={params}
         outputs={topOutputs}
         onClose={() => setSettingsOpen(false)}
         onSave={(next) => {
+          setWorkerId(next.workerId)
+          setWorkspacePath(next.workspacePath)
+          setWorkspaceMode(next.workspaceMode)
           setWorkspace(next.workspace)
           setModels(next.models)
           setParams(next.params)

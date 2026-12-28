@@ -8,9 +8,11 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -109,6 +111,7 @@ func ensureServerBinary(t *testing.T) string {
 }
 
 // ResetDB 获取跨进程文件锁并清空测试数据库中的业务表数据，保证多包并发跑 conformance 时互不污染。
+// 为防止误连本地开发库导致用户数据被清空，强制要求目标数据库名必须包含 "test"（如 forgeflow_test）。
 func ResetDB(t *testing.T, dbDSN string) {
 	t.Helper()
 	if dbDSN == "" {
@@ -117,6 +120,7 @@ func ResetDB(t *testing.T, dbDSN string) {
 	if dbDSN == "" {
 		t.Fatalf("TEST_DATABASE_URL is required for conformance tests (never silently skip)")
 	}
+	assertSafeTestDatabase(t, dbDSN)
 
 	acquireDBLock(t)
 
@@ -133,9 +137,18 @@ func ResetDB(t *testing.T, dbDSN string) {
 		"workflow_chat_messages",
 		"workflow_step_attempts",
 		"workflow_step_runs",
+		"worker_tasks",
 		"workflow_runs",
 		"workflows",
+		"assistant_messages",
+		"assistant_sessions",
+		"assistant_skills",
+		"assistants",
+		"agent_skills",
 		"agents",
+		"worker_enroll_tokens",
+		"workers",
+		"skills",
 	}
 	for _, tbl := range tables {
 		var exists bool
@@ -356,6 +369,18 @@ func pickFreeAddr(t *testing.T) string {
 	addr := ln.Addr().String()
 	_ = ln.Close() // 立即释放端口供子进程绑定
 	return addr
+}
+
+func assertSafeTestDatabase(t *testing.T, dsn string) {
+	t.Helper()
+	u, err := url.Parse(dsn)
+	if err != nil {
+		t.Fatalf("invalid TEST_DATABASE_URL: %v", err)
+	}
+	dbName := strings.TrimPrefix(u.Path, "/")
+	if !strings.Contains(strings.ToLower(dbName), "test") {
+		t.Fatalf("REFUSING to ResetDB on non-test database %q: TEST_DATABASE_URL must point to an isolated test DB (e.g. forgeflow_test)", dbName)
+	}
 }
 
 func findRepoRoot(t *testing.T) string {

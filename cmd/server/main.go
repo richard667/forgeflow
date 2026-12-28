@@ -14,15 +14,21 @@ import (
 	"github.com/richard667/forgeflow/config"
 	"github.com/richard667/forgeflow/dal"
 	agenthandler "github.com/richard667/forgeflow/handler/agent"
+	assistanthandler "github.com/richard667/forgeflow/handler/assistant"
 	authhandler "github.com/richard667/forgeflow/handler/auth"
 	healthhandler "github.com/richard667/forgeflow/handler/health"
 	runhandler "github.com/richard667/forgeflow/handler/run"
+	skillhandler "github.com/richard667/forgeflow/handler/skill"
 	webuihandler "github.com/richard667/forgeflow/handler/webui"
+	workerhandler "github.com/richard667/forgeflow/handler/worker"
 	wfhandler "github.com/richard667/forgeflow/handler/workflow"
 	"github.com/richard667/forgeflow/logger"
 	"github.com/richard667/forgeflow/middleware"
+	"github.com/richard667/forgeflow/pkg/discovery"
 	"github.com/richard667/forgeflow/pkg/llm"
+	"github.com/richard667/forgeflow/pkg/workerclient"
 	"github.com/richard667/forgeflow/service"
+	workersvc "github.com/richard667/forgeflow/service/worker"
 	"go.uber.org/zap"
 )
 
@@ -67,10 +73,18 @@ func main() {
 
 	healthhandler.RegisterRoutes(router)
 	authhandler.RegisterRoutes(router)
+	skillhandler.RegisterRoutes(router)
+	workerhandler.RegisterRoutes(router)
 	agenthandler.RegisterRoutes(router)
+	assistanthandler.RegisterRoutes(router)
 	wfhandler.RegisterRoutes(router)
 	runhandler.RegisterRoutes(router)
 	webuihandler.RegisterRoutes(router)
+
+	// 可选启用内置本地 Worker：自动发现本机安装的 CLI（claude/codex/opencode/gemini）并保持心跳在线。
+	if cfg.Worker.IsBuiltinLocalEnabled() {
+		go startBuiltinLocalHeartbeat(ctx, cfg)
+	}
 
 	srv := &http.Server{
 		Addr:         cfg.Server.Addr,
@@ -106,4 +120,72 @@ func main() {
 		service.Get().Run.Shutdown(shutdownCtx)
 	}
 	wg.Wait()
+}
+
+func startBuiltinLocalHeartbeat(ctx context.Context, cfg *config.Config) {
+	customSpecs := make([]discovery.CustomSpec, 0, len(cfg.Worker.CustomCLIs))
+	for _, c := range cfg.Worker.CustomCLIs {
+		customSpecs = append(customSpecs, discovery.CustomSpec{
+			CLIType:       c.CLIType,
+			BinaryPath:    c.BinaryPath,
+			CustomCommand: c.CustomCommand,
+		})
+	}
+	hostInfo := discovery.HostInfo()
+	labels := []string{"local"}
+	if osName, ok := hostInfo["os"].(string); ok && osName != "" {
+		labels = append(labels, osName)
+	}
+	if arch, ok := hostInfo["arch"].(string); ok && arch != "" {
+		labels = append(labels, arch)
+	}
+
+	runtimes := discovery.Discover(ctx, customSpecs)
+	regCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	res, err := service.Get().Worker.EnsureBuiltinLocal(regCtx, "local-builtin", cfg.Worker.WorkRoot, labels, hostInfo, runtimes)
+	cancel()
+	if err != nil {
+		logger.Warn(ctx, "register builtin local worker failed", zap.Error(err))
+		return
+	}
+	logger.Info(ctx, "builtin local worker online", zap.Int64("worker_id", res.WorkerID), zap.Int("runtimes", len(runtimes)))
+
+	// 启动内置本地 Worker 的长轮询任务执行循环，使绑定本地节点的工作流开箱即用。
+	localAddr := cfg.Server.Addr
+	if len(localAddr) > 0 && localAddr[0] == ':' {
+		localAddr = "http://127.0.0.1" + localAddr
+	} else {
+		localAddr = "http://" + localAddr
+	}
+	runner := &workerclient.Runner{
+		ServerURL:   localAddr,
+		WorkerID:    res.WorkerID,
+		WorkerToken: res.WorkerToken,
+		WorkRoot:    cfg.Worker.WorkRoot,
+		CustomSpecs: customSpecs,
+	}
+	go runner.RunPollLoop(ctx)
+
+	ticker := time.NewTicker(15 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			hbCtx, hbCancel := context.WithTimeout(ctx, 5*time.Second)
+			latest := discovery.Discover(hbCtx, customSpecs)
+			_, hbErr := service.Get().Worker.Heartbeat(hbCtx, workersvc.HeartbeatInput{
+				WorkerID: res.WorkerID,
+				Labels:   labels,
+				HostInfo: hostInfo,
+				WorkRoot: cfg.Worker.WorkRoot,
+				Runtimes: latest,
+			})
+			hbCancel()
+			if hbErr != nil {
+				logger.Warn(ctx, "builtin local worker heartbeat failed", zap.Error(hbErr))
+			}
+		}
+	}
 }

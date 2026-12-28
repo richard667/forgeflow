@@ -5,7 +5,6 @@ import (
 	"io"
 	"net/http"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -18,148 +17,143 @@ import (
 	"go.uber.org/zap"
 )
 
-// CreateAgentRequest 定义创建自定义 Agent 的 HTTP 请求体。
-type CreateAgentRequest struct {
-	Key                 string   `json:"key"`
-	Name                string   `json:"name"`
-	Description         string   `json:"description"`
-	RoleType            string   `json:"role_type"`
-	Provider            string   `json:"provider"`
-	Model               string   `json:"model"`
-	BaseURL             string   `json:"base_url"`
-	APIKeyEnv           string   `json:"api_key_env"`
-	Temperature         *float64 `json:"temperature"`
-	MaxTokens           *int32   `json:"max_tokens"`
-	SystemPrompt        string   `json:"system_prompt"`
-	DefaultOutputFormat string   `json:"default_output_format"`
-}
-
-// UpdateAgentRequest 定义更新自定义 Agent 的 HTTP 请求体。
-type UpdateAgentRequest struct {
-	Name                string   `json:"name"`
-	Description         string   `json:"description"`
-	RoleType            string   `json:"role_type"`
-	Provider            string   `json:"provider"`
-	Model               string   `json:"model"`
-	BaseURL             string   `json:"base_url"`
-	APIKeyEnv           string   `json:"api_key_env"`
-	Temperature         *float64 `json:"temperature"`
-	MaxTokens           *int32   `json:"max_tokens"`
-	SystemPrompt        string   `json:"system_prompt"`
-	DefaultOutputFormat string   `json:"default_output_format"`
-}
-
-// AgentDTO 定义对外暴露的自定义 Agent 结构。
-type AgentDTO struct {
-	ID                  int64     `json:"id"`
-	Key                 string    `json:"key"`
-	Name                string    `json:"name"`
-	Description         string    `json:"description"`
-	RoleType            string    `json:"role_type"`
-	Provider            string    `json:"provider"`
-	Model               string    `json:"model"`
-	BaseURL             string    `json:"base_url,omitempty"`
-	APIKeyEnv           string    `json:"api_key_env,omitempty"`
-	Temperature         *float64  `json:"temperature,omitempty"`
-	MaxTokens           *int32    `json:"max_tokens,omitempty"`
-	SystemPrompt        string    `json:"system_prompt"`
-	DefaultOutputFormat string    `json:"default_output_format"`
-	CreatedBy           string    `json:"created_by"`
-	CreatedAt           time.Time `json:"created_at"`
-	UpdatedAt           time.Time `json:"updated_at"`
-}
-
-// ListAgentsResponse 定义全量 Agent 列表响应体。
-type ListAgentsResponse struct {
-	Items []AgentDTO `json:"items"`
-	Total int        `json:"total"`
-}
-
-// DeleteAgentResponse 定义删除 Agent 响应体。
-type DeleteAgentResponse struct {
-	Deleted bool `json:"deleted"`
-}
-
-// RegisterRoutes 注册独立 Agent 管理路由（受 Bearer JWT 保护）。
+// RegisterRoutes 注册独立 CLI Agent 管理路由（Spec 004 B5-B7）。
 func RegisterRoutes(r gin.IRouter) {
-	g := r.Group("/api/v1/agents", middleware.Authn())
-	g.POST("", Create)
-	g.GET("", List)
-	g.GET("/:id", GetByID)
-	g.PUT("/:id", Update)
-	g.DELETE("/:id", Delete)
+	v1 := r.Group("/api/v1/agents", middleware.Authn())
+	v1.POST("", Create)
+	v1.GET("", List)
+	v1.GET("/:id", GetByID)
+	v1.PUT("/:id", Update)
+	v1.DELETE("/:id", Delete)
 }
 
-// Create 创建自定义 Agent。
+type createAgentReq struct {
+	Key            string   `json:"key"`
+	Name           string   `json:"name"`
+	Description    string   `json:"description"`
+	BindingMode    string   `json:"binding_mode"`
+	WorkerID       *int64   `json:"worker_id"`
+	CLIType        string   `json:"cli_type"`
+	NodeLabels     []string `json:"node_labels"`
+	SkillKeys      []string `json:"skill_keys"`
+	AgentsMD       string   `json:"agents_md"`
+	SystemPrompt   string   `json:"system_prompt"`
+	PermissionMode string   `json:"permission_mode"`
+	ExtraArgs      []string `json:"extra_args"`
+}
+
+type updateAgentReq struct {
+	Name           string   `json:"name"`
+	Description    string   `json:"description"`
+	BindingMode    string   `json:"binding_mode"`
+	WorkerID       *int64   `json:"worker_id"`
+	CLIType        string   `json:"cli_type"`
+	NodeLabels     []string `json:"node_labels"`
+	SkillKeys      []string `json:"skill_keys"`
+	AgentsMD       string   `json:"agents_md"`
+	SystemPrompt   string   `json:"system_prompt"`
+	PermissionMode string   `json:"permission_mode"`
+	ExtraArgs      []string `json:"extra_args"`
+}
+
+type agentResp struct {
+	ID             int64     `json:"id"`
+	Key            string    `json:"key"`
+	Name           string    `json:"name"`
+	Description    string    `json:"description"`
+	BindingMode    string    `json:"binding_mode"`
+	WorkerID       *int64    `json:"worker_id"`
+	WorkerName     string    `json:"worker_name,omitempty"`
+	CLIType        string    `json:"cli_type"`
+	NodeLabels     []string  `json:"node_labels"`
+	SkillKeys      []string  `json:"skill_keys"`
+	AgentsMD       string    `json:"agents_md"`
+	SystemPrompt   string    `json:"system_prompt"`
+	PermissionMode string    `json:"permission_mode"`
+	ExtraArgs      []string  `json:"extra_args"`
+	CreatedBy      string    `json:"created_by"`
+	CreatedAt      time.Time `json:"created_at"`
+	UpdatedAt      time.Time `json:"updated_at"`
+}
+
+type listAgentsResp struct {
+	Items []agentResp `json:"items"`
+	Total int         `json:"total"`
+}
+
+// Create 创建独立 CLI Agent（Spec 004 B5）。
 func Create(c *gin.Context) {
 	ctx := c.Request.Context()
 	reqID := logger.RequestIDFromContext(ctx)
 
-	raw, err := io.ReadAll(io.LimitReader(c.Request.Body, 1<<20))
+	raw, err := io.ReadAll(c.Request.Body)
 	if err != nil {
 		writeError(c, errcode.InvalidParam("failed to read request body"))
 		return
 	}
 	if hasPlaintextAPIKey(raw) {
-		writeError(c, errcode.InvalidParam("plaintext api_key is forbidden, use api_key_env instead"))
+		writeError(c, errcode.InvalidParam("plaintext api_key is not allowed for CLI agents; CLI agents inherit host credentials"))
 		return
 	}
-
-	var req CreateAgentRequest
+	var req createAgentReq
 	if err := json.Unmarshal(raw, &req); err != nil {
-		writeError(c, errcode.InvalidParam("invalid request body: "+err.Error()))
+		writeError(c, errcode.InvalidParam(err.Error()))
 		return
 	}
-
-	created, err := service.Get().Agent.Create(ctx, agentsvc.CreateInput{
-		Key:                 req.Key,
-		Name:                req.Name,
-		Description:         req.Description,
-		RoleType:            req.RoleType,
-		Provider:            req.Provider,
-		Model:               req.Model,
-		BaseURL:             req.BaseURL,
-		APIKeyEnv:           req.APIKeyEnv,
-		Temperature:         req.Temperature,
-		MaxTokens:           req.MaxTokens,
-		SystemPrompt:        req.SystemPrompt,
-		DefaultOutputFormat: req.DefaultOutputFormat,
-		CreatedBy:           middleware.UserIDFromContext(ctx),
+	a, err := service.Get().Agent.Create(ctx, agentsvc.CreateInput{
+		Key:            req.Key,
+		Name:           req.Name,
+		Description:    req.Description,
+		BindingMode:    req.BindingMode,
+		WorkerID:       req.WorkerID,
+		CLIType:        req.CLIType,
+		NodeLabels:     req.NodeLabels,
+		SkillKeys:      req.SkillKeys,
+		AgentsMD:       req.AgentsMD,
+		SystemPrompt:   req.SystemPrompt,
+		PermissionMode: req.PermissionMode,
+		ExtraArgs:      req.ExtraArgs,
+		CreatedBy:      middleware.UserIDFromContext(ctx),
 	})
 	if err != nil {
 		writeError(c, err)
 		return
 	}
-
-	c.JSON(http.StatusCreated, common.OK(reqID, toDTO(created)))
+	c.JSON(http.StatusCreated, common.OK(reqID, toResp(a)))
 }
 
-// List 一次性返回全部匹配的自定义 Agent 列表。
+// List 查询全部独立 CLI Agent（Spec 004 B6）。
 func List(c *gin.Context) {
 	ctx := c.Request.Context()
 	reqID := logger.RequestIDFromContext(ctx)
 
+	var workerID *int64
+	if rawWID := c.Query("worker_id"); rawWID != "" {
+		parsed, err := strconv.ParseInt(rawWID, 10, 64)
+		if err != nil || parsed <= 0 {
+			writeError(c, errcode.InvalidParam("invalid worker_id filter"))
+			return
+		}
+		workerID = &parsed
+	}
 	res, err := service.Get().Agent.List(ctx, agentsvc.ListFilter{
-		Keyword:  c.Query("keyword"),
-		RoleType: c.Query("role_type"),
+		Keyword:     c.Query("keyword"),
+		CLIType:     c.Query("cli_type"),
+		BindingMode: c.Query("binding_mode"),
+		WorkerID:    workerID,
 	})
 	if err != nil {
 		writeError(c, err)
 		return
 	}
-
-	dtos := make([]AgentDTO, 0, len(res.Items))
-	for _, item := range res.Items {
-		dtos = append(dtos, toDTO(item))
+	items := make([]agentResp, 0, len(res.Items))
+	for _, a := range res.Items {
+		items = append(items, toResp(a))
 	}
-
-	c.JSON(http.StatusOK, common.OK(reqID, ListAgentsResponse{
-		Items: dtos,
-		Total: res.Total,
-	}))
+	c.JSON(http.StatusOK, common.OK(reqID, listAgentsResp{Items: items, Total: res.Total}))
 }
 
-// GetByID 按 ID 查询自定义 Agent 详情。
+// GetByID 查询单个 CLI Agent（Spec 004 B7）。
 func GetByID(c *gin.Context) {
 	ctx := c.Request.Context()
 	reqID := logger.RequestIDFromContext(ctx)
@@ -169,17 +163,15 @@ func GetByID(c *gin.Context) {
 		writeError(c, errcode.InvalidParam("invalid agent id"))
 		return
 	}
-
 	a, err := service.Get().Agent.GetByID(ctx, id)
 	if err != nil {
 		writeError(c, err)
 		return
 	}
-
-	c.JSON(http.StatusOK, common.OK(reqID, toDTO(a)))
+	c.JSON(http.StatusOK, common.OK(reqID, toResp(a)))
 }
 
-// Update 更新指定自定义 Agent。
+// Update 更新单个 CLI Agent（Spec 004 B7）。
 func Update(c *gin.Context) {
 	ctx := c.Request.Context()
 	reqID := logger.RequestIDFromContext(ctx)
@@ -189,46 +181,42 @@ func Update(c *gin.Context) {
 		writeError(c, errcode.InvalidParam("invalid agent id"))
 		return
 	}
-
-	raw, err := io.ReadAll(io.LimitReader(c.Request.Body, 1<<20))
+	raw, err := io.ReadAll(c.Request.Body)
 	if err != nil {
 		writeError(c, errcode.InvalidParam("failed to read request body"))
 		return
 	}
 	if hasPlaintextAPIKey(raw) {
-		writeError(c, errcode.InvalidParam("plaintext api_key is forbidden, use api_key_env instead"))
+		writeError(c, errcode.InvalidParam("plaintext api_key is not allowed for CLI agents"))
 		return
 	}
-
-	var req UpdateAgentRequest
+	var req updateAgentReq
 	if err := json.Unmarshal(raw, &req); err != nil {
-		writeError(c, errcode.InvalidParam("invalid request body: "+err.Error()))
+		writeError(c, errcode.InvalidParam(err.Error()))
 		return
 	}
-
-	updated, err := service.Get().Agent.Update(ctx, agentsvc.UpdateInput{
-		ID:                  id,
-		Name:                req.Name,
-		Description:         req.Description,
-		RoleType:            req.RoleType,
-		Provider:            req.Provider,
-		Model:               req.Model,
-		BaseURL:             req.BaseURL,
-		APIKeyEnv:           req.APIKeyEnv,
-		Temperature:         req.Temperature,
-		MaxTokens:           req.MaxTokens,
-		SystemPrompt:        req.SystemPrompt,
-		DefaultOutputFormat: req.DefaultOutputFormat,
+	a, err := service.Get().Agent.Update(ctx, agentsvc.UpdateInput{
+		ID:             id,
+		Name:           req.Name,
+		Description:    req.Description,
+		BindingMode:    req.BindingMode,
+		WorkerID:       req.WorkerID,
+		CLIType:        req.CLIType,
+		NodeLabels:     req.NodeLabels,
+		SkillKeys:      req.SkillKeys,
+		AgentsMD:       req.AgentsMD,
+		SystemPrompt:   req.SystemPrompt,
+		PermissionMode: req.PermissionMode,
+		ExtraArgs:      req.ExtraArgs,
 	})
 	if err != nil {
 		writeError(c, err)
 		return
 	}
-
-	c.JSON(http.StatusOK, common.OK(reqID, toDTO(updated)))
+	c.JSON(http.StatusOK, common.OK(reqID, toResp(a)))
 }
 
-// Delete 删除指定自定义 Agent。
+// Delete 删除单个 CLI Agent（Spec 004 B7）。
 func Delete(c *gin.Context) {
 	ctx := c.Request.Context()
 	reqID := logger.RequestIDFromContext(ctx)
@@ -238,13 +226,11 @@ func Delete(c *gin.Context) {
 		writeError(c, errcode.InvalidParam("invalid agent id"))
 		return
 	}
-
 	if err := service.Get().Agent.Delete(ctx, id); err != nil {
 		writeError(c, err)
 		return
 	}
-
-	c.JSON(http.StatusOK, common.OK(reqID, DeleteAgentResponse{Deleted: true}))
+	c.JSON(http.StatusOK, common.OK(reqID, gin.H{"deleted": true, "id": id}))
 }
 
 func hasPlaintextAPIKey(raw []byte) bool {
@@ -252,33 +238,41 @@ func hasPlaintextAPIKey(raw []byte) bool {
 	if err := json.Unmarshal(raw, &m); err != nil {
 		return false
 	}
-	for k := range m {
-		lower := strings.ToLower(k)
-		if lower == "api_key" || lower == "apikey" {
-			return true
-		}
-	}
-	return false
+	_, exists := m["api_key"]
+	return exists
 }
 
-func toDTO(a agentsvc.Agent) AgentDTO {
-	return AgentDTO{
-		ID:                  a.ID,
-		Key:                 a.Key,
-		Name:                a.Name,
-		Description:         a.Description,
-		RoleType:            a.RoleType,
-		Provider:            a.Provider,
-		Model:               a.Model,
-		BaseURL:             a.BaseURL,
-		APIKeyEnv:           a.APIKeyEnv,
-		Temperature:         a.Temperature,
-		MaxTokens:           a.MaxTokens,
-		SystemPrompt:        a.SystemPrompt,
-		DefaultOutputFormat: a.DefaultOutputFormat,
-		CreatedBy:           a.CreatedBy,
-		CreatedAt:           a.CreatedAt,
-		UpdatedAt:           a.UpdatedAt,
+func toResp(a agentsvc.Agent) agentResp {
+	nodeLabels := a.NodeLabels
+	if nodeLabels == nil {
+		nodeLabels = make([]string, 0)
+	}
+	skillKeys := a.SkillKeys
+	if skillKeys == nil {
+		skillKeys = make([]string, 0)
+	}
+	extraArgs := a.ExtraArgs
+	if extraArgs == nil {
+		extraArgs = make([]string, 0)
+	}
+	return agentResp{
+		ID:             a.ID,
+		Key:            a.Key,
+		Name:           a.Name,
+		Description:    a.Description,
+		BindingMode:    a.BindingMode,
+		WorkerID:       a.WorkerID,
+		WorkerName:     a.WorkerName,
+		CLIType:        a.CLIType,
+		NodeLabels:     nodeLabels,
+		SkillKeys:      skillKeys,
+		AgentsMD:       a.AgentsMD,
+		SystemPrompt:   a.SystemPrompt,
+		PermissionMode: a.PermissionMode,
+		ExtraArgs:      extraArgs,
+		CreatedBy:      a.CreatedBy,
+		CreatedAt:      a.CreatedAt,
+		UpdatedAt:      a.UpdatedAt,
 	}
 }
 
@@ -286,7 +280,6 @@ func writeError(c *gin.Context, err error) {
 	ctx := c.Request.Context()
 	reqID := logger.RequestIDFromContext(ctx)
 	bizErr := errcode.FromError(err)
-
 	logger.Error(ctx, "agent handler error",
 		zap.Int("code", bizErr.Code),
 		zap.Int("http_status", bizErr.HTTPStatus),

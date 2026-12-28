@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"runtime/debug"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -63,10 +64,16 @@ func AccessLog() gin.HandlerFunc {
 	}
 }
 
-// Timeout 为下游 DB/服务调用注入带截止时间的 context。
+// Timeout 为下游 DB/服务调用注入带截止时间的 context（对 SSE 流式请求放宽至 5 分钟）。
 func Timeout(d time.Duration) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		ctx, cancel := context.WithTimeout(c.Request.Context(), d)
+		effective := d
+		if strings.Contains(c.GetHeader("Accept"), "text/event-stream") {
+			if effective < 5*time.Minute {
+				effective = 5 * time.Minute
+			}
+		}
+		ctx, cancel := context.WithTimeout(c.Request.Context(), effective)
 		defer cancel()
 		c.Request = c.Request.WithContext(ctx)
 		c.Next()

@@ -17,17 +17,18 @@ Implemented
 ## Behavior
 - **B1**: `GET /healthz` 无需鉴权，服务进程存活时返回 HTTP `200` 及 `{ "code": 0, "message": "ok", "request_id": "...", "data": { "status": "alive" } }`。
 - **B2**: `GET /readyz` 无需鉴权，数据库连接可用时返回 HTTP `200` 及 `data.status = "ready"`。
-- **B3**: `POST /api/v1/workflows` 携带有效 Bearer JWT 与合法 JSON 请求体（含唯一 `key`、非空 `name`、`definition` 为合法 JSON 对象，草稿阶段允许空对象 `{}`）时，创建初始状态为 `draft`、版本为 `1` 的 Workflow 模板，返回 HTTP `201` 及包含 `id`、`key`、`status`、`version`、`created_at` 的 DTO。
+- **B3**: `POST /api/v1/workflows` 携带有效 Bearer JWT 与合法 JSON 请求体（必填非空 `name`、`definition` 为合法 JSON 对象，草稿阶段允许空对象 `{}`；`key` 为可选字段，留空时由服务端自动生成全局唯一随机 key，如 `wf-xxxxxxxxxxxx`）时，创建初始状态为 `draft`、版本为 `1` 的 Workflow 模板，返回 HTTP `201` 及包含 `id`、`key`、`status`、`version`、`created_at` 的 DTO。
 - **B4**: `GET /api/v1/workflows/:id` 携带有效 Bearer JWT 查询已存在模板时，返回 HTTP `200` 及完整模板 DTO（响应头与响应体均携带一致的 `request_id`）。
 - **B5**: `GET /api/v1/workflows` 支持可选过滤（`status`、`keyword`）与 keyset cursor 分页（`cursor`、`limit`），按 `(created_at DESC, id DESC)` 严格排序，返回 `items`（空结果必须为 `[]` 而非 `null`）与 `next_cursor`。
 - **B6**: `PUT /api/v1/workflows/:id` 更新模板名称、描述、状态或 `definition` 时，`version` 自增 1 并返回 HTTP `200` 与更新后的 DTO（当目标状态为 `active` 时，含保持 `active` 状态更新 `definition`，其 `definition` 须同时满足 [002-workflow-execution.md](002-workflow-execution.md) 与 [003-ai-dev-workflow.md](003-ai-dev-workflow.md) 的静态定义与 DAG 校验规则）。
 - **B7**: `POST /api/v1/auth/login` 无需鉴权，接收 `{ "username": "...", "password": "..." }`，凭据匹配服务端配置（非 `prod` 环境默认支持 `admin`/`admin123`）时签发 Bearer JWT，返回 HTTP `200` 及 `{ "token": "...", "username": "...", "expires_in": <seconds> }`。
 - **B8**: `GET /api/v1/auth/me` 携带有效 Bearer JWT 时，返回 HTTP `200` 及 `{ "username": "..." }`。
+- **B9**: Workflow 模板支持可选绑定执行节点与工作目录配置：`worker_id`（指向已存在的 Worker）、`workspace_path`（目标 Worker 上的基础工作目录）与 `workspace_mode`（`"in_place"` | `"isolated_copy"` | `"git_worktree"`，默认 `"isolated_copy"`），在创建、更新、查询及列表 DTO 中持久化并返回；传入不存在的 `worker_id` 或非法 `workspace_mode` 时按 E3 返回 `400`。
 
 ## Errors
 - **E1**: `GET /readyz` 在数据库连接不可用时返回 HTTP `503` 及业务错误码 `100503`（Service Unavailable）。
 - **E2**: 调用 `/api/v1/workflows*` 或 `/api/v1/auth/me` 未携带或携带无效/过期 Bearer JWT 时，或 `POST /api/v1/auth/login` 凭据不匹配时，返回 HTTP `401` 及业务错误码 `100401`。
-- **E3**: 创建/更新 Workflow 时缺失必填字段（如 `key`、`name`）或 `definition` 非合法 JSON 对象时，返回 HTTP `400` 及业务错误码 `100400`。
+- **E3**: 创建/更新 Workflow 时缺失必填字段（如 `name`）、`key` 格式非法或 `definition` 非合法 JSON 对象时，返回 HTTP `400` 及业务错误码 `100400`。
 - **E4**: 查询或更新不存在的 Workflow ID 时，返回 HTTP `404` 及业务错误码 `100404`；创建重复 `key` 时返回 HTTP `409` 及业务错误码 `100409`。
 
 ## Examples

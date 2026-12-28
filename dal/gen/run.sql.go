@@ -27,7 +27,7 @@ const compareAndSwapStepStatus = `-- name: CompareAndSwapStepStatus :one
 UPDATE workflow_step_runs
 SET status = $3
 WHERE run_id = $1 AND step_key = $2 AND status = $4
-RETURNING id, run_id, step_key, status, output, error_message, started_at, finished_at, created_at, step_type, revision, attempt, exit_code
+RETURNING id, run_id, step_key, status, output, error_message, started_at, finished_at, created_at, step_type, revision, attempt, exit_code, cli_session_id
 `
 
 type CompareAndSwapStepStatusParams struct {
@@ -59,8 +59,30 @@ func (q *Queries) CompareAndSwapStepStatus(ctx context.Context, arg CompareAndSw
 		&i.Revision,
 		&i.Attempt,
 		&i.ExitCode,
+		&i.CliSessionID,
 	)
 	return i, err
+}
+
+const countActiveInPlaceRuns = `-- name: CountActiveInPlaceRuns :one
+SELECT COUNT(*)::bigint AS cnt
+FROM workflow_runs
+WHERE worker_id = $1
+  AND workspace_dir = $2
+  AND workspace_mode = 'in_place'
+  AND status IN (1, 2, 3, 7)
+`
+
+type CountActiveInPlaceRunsParams struct {
+	WorkerID     *int64
+	WorkspaceDir string
+}
+
+func (q *Queries) CountActiveInPlaceRuns(ctx context.Context, arg CountActiveInPlaceRunsParams) (int64, error) {
+	row := q.db.QueryRow(ctx, countActiveInPlaceRuns, arg.WorkerID, arg.WorkspaceDir)
+	var cnt int64
+	err := row.Scan(&cnt)
+	return cnt, err
 }
 
 const createChatMessage = `-- name: CreateChatMessage :one
@@ -127,11 +149,13 @@ INSERT INTO workflow_runs (
     params,
     definition_snapshot,
     workspace_dir,
-    outputs
+    outputs,
+    worker_id,
+    workspace_mode
 ) VALUES (
-    $1, $2, $3, $4, $5, $6, $7, $8, $9
+    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11
 )
-RETURNING id, workflow_id, workflow_version, status, trigger_type, triggered_by, params, started_at, finished_at, created_at, definition_snapshot, workspace_dir, outputs, error_message
+RETURNING id, workflow_id, workflow_version, status, trigger_type, triggered_by, params, started_at, finished_at, created_at, definition_snapshot, workspace_dir, outputs, error_message, worker_id, workspace_mode
 `
 
 type CreateRunParams struct {
@@ -144,6 +168,8 @@ type CreateRunParams struct {
 	DefinitionSnapshot []byte
 	WorkspaceDir       string
 	Outputs            []byte
+	WorkerID           *int64
+	WorkspaceMode      string
 }
 
 func (q *Queries) CreateRun(ctx context.Context, arg CreateRunParams) (WorkflowRun, error) {
@@ -157,6 +183,8 @@ func (q *Queries) CreateRun(ctx context.Context, arg CreateRunParams) (WorkflowR
 		arg.DefinitionSnapshot,
 		arg.WorkspaceDir,
 		arg.Outputs,
+		arg.WorkerID,
+		arg.WorkspaceMode,
 	)
 	var i WorkflowRun
 	err := row.Scan(
@@ -174,6 +202,8 @@ func (q *Queries) CreateRun(ctx context.Context, arg CreateRunParams) (WorkflowR
 		&i.WorkspaceDir,
 		&i.Outputs,
 		&i.ErrorMessage,
+		&i.WorkerID,
+		&i.WorkspaceMode,
 	)
 	return i, err
 }
@@ -190,7 +220,7 @@ INSERT INTO workflow_step_runs (
 ) VALUES (
     $1, $2, $3, $4, $5, $6, $7
 )
-RETURNING id, run_id, step_key, status, output, error_message, started_at, finished_at, created_at, step_type, revision, attempt, exit_code
+RETURNING id, run_id, step_key, status, output, error_message, started_at, finished_at, created_at, step_type, revision, attempt, exit_code, cli_session_id
 `
 
 type CreateStepRunParams struct {
@@ -228,6 +258,7 @@ func (q *Queries) CreateStepRun(ctx context.Context, arg CreateStepRunParams) (W
 		&i.Revision,
 		&i.Attempt,
 		&i.ExitCode,
+		&i.CliSessionID,
 	)
 	return i, err
 }
@@ -345,7 +376,7 @@ func (q *Queries) GetMaxChatTurn(ctx context.Context, arg GetMaxChatTurnParams) 
 }
 
 const getRunByID = `-- name: GetRunByID :one
-SELECT id, workflow_id, workflow_version, status, trigger_type, triggered_by, params, started_at, finished_at, created_at, definition_snapshot, workspace_dir, outputs, error_message
+SELECT id, workflow_id, workflow_version, status, trigger_type, triggered_by, params, started_at, finished_at, created_at, definition_snapshot, workspace_dir, outputs, error_message, worker_id, workspace_mode
 FROM workflow_runs
 WHERE id = $1
 `
@@ -368,6 +399,8 @@ func (q *Queries) GetRunByID(ctx context.Context, id int64) (WorkflowRun, error)
 		&i.WorkspaceDir,
 		&i.Outputs,
 		&i.ErrorMessage,
+		&i.WorkerID,
+		&i.WorkspaceMode,
 	)
 	return i, err
 }
@@ -414,7 +447,7 @@ func (q *Queries) GetStepAttemptByRevisionAndAttempt(ctx context.Context, arg Ge
 }
 
 const getStepRun = `-- name: GetStepRun :one
-SELECT id, run_id, step_key, status, output, error_message, started_at, finished_at, created_at, step_type, revision, attempt, exit_code
+SELECT id, run_id, step_key, status, output, error_message, started_at, finished_at, created_at, step_type, revision, attempt, exit_code, cli_session_id
 FROM workflow_step_runs
 WHERE run_id = $1 AND step_key = $2
 `
@@ -441,6 +474,7 @@ func (q *Queries) GetStepRun(ctx context.Context, arg GetStepRunParams) (Workflo
 		&i.Revision,
 		&i.Attempt,
 		&i.ExitCode,
+		&i.CliSessionID,
 	)
 	return i, err
 }
@@ -537,7 +571,7 @@ func (q *Queries) ListStepAttempts(ctx context.Context, arg ListStepAttemptsPara
 }
 
 const listStepRunsByRunID = `-- name: ListStepRunsByRunID :many
-SELECT id, run_id, step_key, status, output, error_message, started_at, finished_at, created_at, step_type, revision, attempt, exit_code
+SELECT id, run_id, step_key, status, output, error_message, started_at, finished_at, created_at, step_type, revision, attempt, exit_code, cli_session_id
 FROM workflow_step_runs
 WHERE run_id = $1
 ORDER BY id ASC
@@ -566,6 +600,7 @@ func (q *Queries) ListStepRunsByRunID(ctx context.Context, runID int64) ([]Workf
 			&i.Revision,
 			&i.Attempt,
 			&i.ExitCode,
+			&i.CliSessionID,
 		); err != nil {
 			return nil, err
 		}
@@ -645,7 +680,7 @@ SET
     started_at = COALESCE(started_at, $5),
     finished_at = COALESCE($6, finished_at)
 WHERE id = $1
-RETURNING id, workflow_id, workflow_version, status, trigger_type, triggered_by, params, started_at, finished_at, created_at, definition_snapshot, workspace_dir, outputs, error_message
+RETURNING id, workflow_id, workflow_version, status, trigger_type, triggered_by, params, started_at, finished_at, created_at, definition_snapshot, workspace_dir, outputs, error_message, worker_id, workspace_mode
 `
 
 type UpdateRunStateParams struct {
@@ -682,6 +717,8 @@ func (q *Queries) UpdateRunState(ctx context.Context, arg UpdateRunStateParams) 
 		&i.WorkspaceDir,
 		&i.Outputs,
 		&i.ErrorMessage,
+		&i.WorkerID,
+		&i.WorkspaceMode,
 	)
 	return i, err
 }
@@ -702,6 +739,23 @@ func (q *Queries) UpdateRunWorkspace(ctx context.Context, arg UpdateRunWorkspace
 	return err
 }
 
+const updateStepRunCLISessionID = `-- name: UpdateStepRunCLISessionID :exec
+UPDATE workflow_step_runs
+SET cli_session_id = $3
+WHERE run_id = $1 AND step_key = $2
+`
+
+type UpdateStepRunCLISessionIDParams struct {
+	RunID        int64
+	StepKey      string
+	CliSessionID string
+}
+
+func (q *Queries) UpdateStepRunCLISessionID(ctx context.Context, arg UpdateStepRunCLISessionIDParams) error {
+	_, err := q.db.Exec(ctx, updateStepRunCLISessionID, arg.RunID, arg.StepKey, arg.CliSessionID)
+	return err
+}
+
 const updateStepRunState = `-- name: UpdateStepRunState :one
 UPDATE workflow_step_runs
 SET
@@ -714,7 +768,7 @@ SET
     started_at = $9,
     finished_at = $10
 WHERE run_id = $1 AND step_key = $2
-RETURNING id, run_id, step_key, status, output, error_message, started_at, finished_at, created_at, step_type, revision, attempt, exit_code
+RETURNING id, run_id, step_key, status, output, error_message, started_at, finished_at, created_at, step_type, revision, attempt, exit_code, cli_session_id
 `
 
 type UpdateStepRunStateParams struct {
@@ -758,6 +812,7 @@ func (q *Queries) UpdateStepRunState(ctx context.Context, arg UpdateStepRunState
 		&i.Revision,
 		&i.Attempt,
 		&i.ExitCode,
+		&i.CliSessionID,
 	)
 	return i, err
 }

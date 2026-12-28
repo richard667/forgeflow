@@ -1,6 +1,0 @@
-{
-  "key": "spec004-agent-workflow",
-  "name": "自定义 Agent 复用工作流",
-  "description": "验证 agent_ref 重复引用与快照锁定",
-  "definition": {}
-}

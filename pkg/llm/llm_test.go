@@ -94,3 +94,54 @@ func TestHTTPClient_ProvidersAndSanitization(t *testing.T) {
 		}
 	})
 }
+
+func TestInlineThinkSplitterAndAnthropicStream(t *testing.T) {
+	var thinkBuf, deltaBuf strings.Builder
+	sp := newInlineThinkSplitter(
+		func(s string) { thinkBuf.WriteString(s) },
+		func(s string) { deltaBuf.WriteString(s) },
+	)
+	for _, piece := range []string{"<thi", "nk>先思考", "边界</thi", "nk>最终答复"} {
+		sp.Write(piece)
+	}
+	sp.Flush()
+	if thinkBuf.String() != "先思考边界" || deltaBuf.String() != "最终答复" {
+		t.Fatalf("unexpected split: think=%q delta=%q", thinkBuf.String(), deltaBuf.String())
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		lines := []string{
+			`data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking"}}`,
+			`data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"分析步骤"}}`,
+			`data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"tu_1","name":"read_file"}}`,
+			`data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"a.go\"}"}}`,
+			`data: {"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"完成！"}}`,
+		}
+		for _, l := range lines {
+			_, _ = w.Write([]byte(l + "\n\n"))
+		}
+	}))
+	defer srv.Close()
+
+	c := NewHTTPClient(srv.Client())
+	var events []string
+	res, err := c.ChatStream(context.Background(), Request{
+		Provider: "anthropic",
+		Model:    "claude-sonnet-4-20250514",
+		BaseURL:  srv.URL,
+		APIKey:   "sk-ant-test",
+		Messages: []Message{{Role: "user", Content: "hi"}},
+	}, func(ev StreamEvent) {
+		events = append(events, ev.Type)
+	})
+	if err != nil {
+		t.Fatalf("anthropic stream failed: %v", err)
+	}
+	if res.Thinking != "分析步骤" || res.Content != "完成！" || len(res.ToolCalls) != 1 || res.ToolCalls[0].Name != "read_file" {
+		t.Fatalf("unexpected anthropic stream result: %+v", res)
+	}
+	if len(events) < 4 {
+		t.Fatalf("expected >=4 stream events, got %v", events)
+	}
+}

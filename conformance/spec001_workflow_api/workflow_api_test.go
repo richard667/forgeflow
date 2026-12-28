@@ -2,6 +2,7 @@ package spec001_workflow_api_test
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
@@ -323,4 +324,81 @@ func TestSpec001_B7_B8_AuthLoginAndMe(t *testing.T) {
 	}
 
 	_ = []struct{ spec string }{{spec: "B7"}, {spec: "B8"}}
+}
+
+func TestSpec001_B9_WorkflowWorkerAndWorkspaceBinding(t *testing.T) {
+	harness.ResetDB(t, "")
+	srv := harness.StartServer(t, "")
+	token := srv.SignToken(t, "tester")
+
+	// Enroll a worker first
+	st, _, raw := srv.DoJSON(t, http.MethodPost, "/api/v1/workers/enroll-tokens", token, []byte(`{"note":"b9"}`))
+	if st != http.StatusCreated {
+		t.Fatalf("create enroll token: %d %s", st, string(raw))
+	}
+	var et struct {
+		Data struct {
+			Token string `json:"token"`
+		} `json:"data"`
+	}
+	harness.MustDecodeJSON(t, raw, &et)
+	enrollPayload, _ := json.Marshal(map[string]any{
+		"enroll_token": et.Data.Token,
+		"name":         "wf-bound-worker",
+		"labels":       []string{"mac"},
+		"runtimes":     []map[string]any{{"cli_type": "claude", "binary_path": "/usr/bin/claude", "version": "1.0", "available": true}},
+	})
+	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workers/enroll", "", enrollPayload)
+	if st != http.StatusCreated {
+		t.Fatalf("enroll worker: %d %s", st, string(raw))
+	}
+	var enrolled struct {
+		Data struct {
+			WorkerID int64 `json:"worker_id"`
+		} `json:"data"`
+	}
+	harness.MustDecodeJSON(t, raw, &enrolled)
+
+	// Invalid worker_id rejected with 400
+	badBody, _ := json.Marshal(map[string]any{
+		"key":            "wf-bad-worker",
+		"name":           "Bad Worker WF",
+		"worker_id":      999999,
+		"workspace_path": "/tmp/proj",
+		"workspace_mode": "in_place",
+		"definition":     map[string]any{},
+	})
+	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workflows", token, badBody)
+	if st != http.StatusBadRequest {
+		t.Fatalf("[B9] unknown worker_id expected 400, got %d body=%s", st, string(raw))
+	}
+
+	// Valid worker_id + workspace_path + workspace_mode persisted & returned
+	createBody, _ := json.Marshal(map[string]any{
+		"key":            "wf-bound-ok",
+		"name":           "Bound Worker WF",
+		"worker_id":      enrolled.Data.WorkerID,
+		"workspace_path": "/tmp/demo-repo",
+		"workspace_mode": "in_place",
+		"definition":     map[string]any{},
+	})
+	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workflows", token, createBody)
+	if st != http.StatusCreated {
+		t.Fatalf("[B9] create bound workflow expected 201, got %d body=%s", st, string(raw))
+	}
+	var created struct {
+		Data struct {
+			ID            int64  `json:"id"`
+			WorkerID      *int64 `json:"worker_id"`
+			WorkspacePath string `json:"workspace_path"`
+			WorkspaceMode string `json:"workspace_mode"`
+		} `json:"data"`
+	}
+	harness.MustDecodeJSON(t, raw, &created)
+	if created.Data.WorkerID == nil || *created.Data.WorkerID != enrolled.Data.WorkerID ||
+		created.Data.WorkspacePath != "/tmp/demo-repo" || created.Data.WorkspaceMode != "in_place" {
+		t.Fatalf("[B9] unexpected bound workflow DTO: %+v", created.Data)
+	}
+
+	_ = []struct{ spec string }{{spec: "B9"}}
 }

@@ -1,8 +1,8 @@
 {
-  "key": "bad-plaintext",
-  "name": "明文密钥非法",
-  "provider": "anthropic",
-  "model": "claude-sonnet-4-20250514",
-  "api_key": "sk-plain-forbidden",
-  "system_prompt": "bad"
+  "key": "bad-plaintext-agent",
+  "name": "包含明文密钥的非法 Agent",
+  "binding_mode": "pinned",
+  "worker_id": 1,
+  "cli_type": "claude",
+  "api_key": "sk-plaintext-not-allowed"
 }

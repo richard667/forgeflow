@@ -1,16 +1,28 @@
 import type {
   AgentDTO,
   AgentUpsertPayload,
+  AssistantDTO,
+  AssistantMessageDTO,
+  AssistantSessionDTO,
+  AssistantSpecListDTO,
+  AssistantUpsertPayload,
   ChatConfirmDetail,
   ChatMessageDetail,
   ChatReplyDetail,
+  EnrollTokenDTO,
   RunDetail,
   RunSummary,
+  SkillDTO,
+  SkillUpsertPayload,
   StepLogsDetail,
   StepRunDetail,
+  ToolCallDTO,
+  WorkerDTO,
   WorkflowDefinition,
   WorkflowDTO,
   WorkflowStatus,
+  WorkspaceMode,
+  WriteAssistantSpecResultDTO,
 } from '../types/workflow'
 
 const TOKEN_KEY = 'forgeflow_token'
@@ -101,7 +113,7 @@ export const api = {
     return request<{ username: string }>('/api/v1/auth/me', {}, true)
   },
 
-  // 一次性拉取全部工作流供前端 pageSize / pageNumber 本地分页
+  // === Workflows ===
   async listAllWorkflows(filters?: { status?: string; keyword?: string }): Promise<WorkflowDTO[]> {
     const all: WorkflowDTO[] = []
     let cursor = ''
@@ -123,10 +135,13 @@ export const api = {
   },
 
   async createWorkflow(body: {
-    key: string
+    key?: string
     name: string
     description: string
     definition: WorkflowDefinition | Record<string, unknown>
+    worker_id?: number | null
+    workspace_path?: string
+    workspace_mode?: WorkspaceMode
   }): Promise<WorkflowDTO> {
     return request<WorkflowDTO>('/api/v1/workflows', {
       method: 'POST',
@@ -141,6 +156,9 @@ export const api = {
       description: string
       status: WorkflowStatus
       definition: WorkflowDefinition
+      worker_id?: number | null
+      workspace_path?: string
+      workspace_mode?: WorkspaceMode
     },
   ): Promise<WorkflowDTO> {
     return request<WorkflowDTO>(`/api/v1/workflows/${id}`, {
@@ -149,6 +167,7 @@ export const api = {
     })
   },
 
+  // === Runs ===
   async createRun(
     workflowId: number,
     body: { trigger_type?: string; params?: Record<string, unknown> },
@@ -159,7 +178,6 @@ export const api = {
     })
   },
 
-  // 全量获取运行历史，前端按 pageSize / pageNumber 本地分页
   async listAllRuns(filters?: { workflow_id?: number; status?: string }): Promise<{ items: RunSummary[]; total: number }> {
     const qs = new URLSearchParams()
     if (filters?.workflow_id) qs.set('workflow_id', String(filters.workflow_id))
@@ -225,16 +243,73 @@ export const api = {
     })
   },
 
-  // 独立 Agent 管理模块 API（Spec 004）
-  async listAllAgents(filters?: { keyword?: string; role_type?: string }): Promise<{ items: AgentDTO[]; total: number }> {
+  // === Workers / Nodes（Spec 004） ===
+  async listAllWorkers(filters?: { status?: string; keyword?: string }): Promise<{ items: WorkerDTO[]; total: number }> {
+    const qs = new URLSearchParams()
+    if (filters?.status) qs.set('status', filters.status)
+    if (filters?.keyword) qs.set('keyword', filters.keyword)
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    return request<{ items: WorkerDTO[]; total: number }>(`/api/v1/workers${suffix}`)
+  },
+
+  async createWorkerEnrollToken(body: { note?: string; labels?: string[] }): Promise<EnrollTokenDTO> {
+    return request<EnrollTokenDTO>('/api/v1/workers/enroll-tokens', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    })
+  },
+
+  async revokeWorker(id: number): Promise<WorkerDTO> {
+    return request<WorkerDTO>(`/api/v1/workers/${id}/revoke`, { method: 'POST' })
+  },
+
+  async deleteWorker(id: number): Promise<{ deleted: boolean }> {
+    return request<{ deleted: boolean }>(`/api/v1/workers/${id}`, { method: 'DELETE' })
+  },
+
+  // === Skills（Spec 005） ===
+  async listAllSkills(filters?: { keyword?: string }): Promise<{ items: SkillDTO[]; total: number }> {
     const qs = new URLSearchParams()
     if (filters?.keyword) qs.set('keyword', filters.keyword)
-    if (filters?.role_type) qs.set('role_type', filters.role_type)
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    return request<{ items: SkillDTO[]; total: number }>(`/api/v1/skills${suffix}`)
+  },
+
+  async createSkill(body: SkillUpsertPayload & { key?: string }): Promise<SkillDTO> {
+    return request<SkillDTO>('/api/v1/skills', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    })
+  },
+
+  async updateSkill(id: number, body: SkillUpsertPayload): Promise<SkillDTO> {
+    return request<SkillDTO>(`/api/v1/skills/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    })
+  },
+
+  async deleteSkill(id: number): Promise<{ deleted: boolean }> {
+    return request<{ deleted: boolean }>(`/api/v1/skills/${id}`, { method: 'DELETE' })
+  },
+
+  // === Independent CLI Agents（Spec 004） ===
+  async listAllAgents(filters?: {
+    keyword?: string
+    cli_type?: string
+    binding_mode?: string
+    worker_id?: number
+  }): Promise<{ items: AgentDTO[]; total: number }> {
+    const qs = new URLSearchParams()
+    if (filters?.keyword) qs.set('keyword', filters.keyword)
+    if (filters?.cli_type) qs.set('cli_type', filters.cli_type)
+    if (filters?.binding_mode) qs.set('binding_mode', filters.binding_mode)
+    if (filters?.worker_id) qs.set('worker_id', String(filters.worker_id))
     const suffix = qs.toString() ? `?${qs.toString()}` : ''
     return request<{ items: AgentDTO[]; total: number }>(`/api/v1/agents${suffix}`)
   },
 
-  async createAgent(body: AgentUpsertPayload & { key: string }): Promise<AgentDTO> {
+  async createAgent(body: AgentUpsertPayload & { key?: string }): Promise<AgentDTO> {
     return request<AgentDTO>('/api/v1/agents', {
       method: 'POST',
       body: JSON.stringify(body),
@@ -249,8 +324,207 @@ export const api = {
   },
 
   async deleteAgent(id: number): Promise<{ deleted: boolean }> {
-    return request<{ deleted: boolean }>(`/api/v1/agents/${id}`, {
+    return request<{ deleted: boolean }>(`/api/v1/agents/${id}`, { method: 'DELETE' })
+  },
+
+  // === Independent AI Assistants & Standalone Chat（Spec 006） ===
+  async listAllAssistants(filters?: { keyword?: string }): Promise<{ items: AssistantDTO[]; total: number }> {
+    const qs = new URLSearchParams()
+    if (filters?.keyword) qs.set('keyword', filters.keyword)
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    return request<{ items: AssistantDTO[]; total: number }>(`/api/v1/assistants${suffix}`)
+  },
+
+  async createAssistant(body: AssistantUpsertPayload & { key?: string }): Promise<AssistantDTO> {
+    return request<AssistantDTO>('/api/v1/assistants', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    })
+  },
+
+  async updateAssistant(id: number, body: AssistantUpsertPayload): Promise<AssistantDTO> {
+    return request<AssistantDTO>(`/api/v1/assistants/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    })
+  },
+
+  async deleteAssistant(id: number): Promise<{ deleted: boolean }> {
+    return request<{ deleted: boolean }>(`/api/v1/assistants/${id}`, { method: 'DELETE' })
+  },
+
+  async listAssistantSessions(assistantId: number): Promise<{ items: AssistantSessionDTO[]; total: number }> {
+    return request<{ items: AssistantSessionDTO[]; total: number }>(`/api/v1/assistants/${assistantId}/sessions`)
+  },
+
+  async createAssistantSession(
+    assistantId: number,
+    body?: string | { title?: string; worker_id?: number | null; workspace_path?: string; spec_dir?: string },
+  ): Promise<AssistantSessionDTO> {
+    const payload = typeof body === 'string' ? { title: body } : body || {}
+    return request<AssistantSessionDTO>(`/api/v1/assistants/${assistantId}/sessions`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    })
+  },
+
+  async updateAssistantSession(
+    assistantId: number,
+    sessionId: number,
+    body: { title?: string; worker_id?: number | null; workspace_path?: string; spec_dir?: string },
+  ): Promise<AssistantSessionDTO> {
+    return request<AssistantSessionDTO>(`/api/v1/assistants/${assistantId}/sessions/${sessionId}`, {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    })
+  },
+
+  async deleteAssistantSession(assistantId: number, sessionId: number): Promise<{ deleted: boolean }> {
+    return request<{ deleted: boolean }>(`/api/v1/assistants/${assistantId}/sessions/${sessionId}`, {
       method: 'DELETE',
     })
+  },
+
+  async listAssistantMessages(assistantId: number, sessionId: number): Promise<{ items: AssistantMessageDTO[]; total: number }> {
+    return request<{ items: AssistantMessageDTO[]; total: number }>(
+      `/api/v1/assistants/${assistantId}/sessions/${sessionId}/messages`,
+    )
+  },
+
+  async listAssistantSpecs(
+    assistantId: number,
+    opts?: { session_id?: number | null; workspace_path?: string; spec_dir?: string },
+  ): Promise<AssistantSpecListDTO> {
+    const qs = new URLSearchParams()
+    if (opts?.session_id) qs.set('session_id', String(opts.session_id))
+    if (opts?.workspace_path) qs.set('workspace_path', opts.workspace_path)
+    if (opts?.spec_dir) qs.set('spec_dir', opts.spec_dir)
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    return request<AssistantSpecListDTO>(`/api/v1/assistants/${assistantId}/specs${suffix}`)
+  },
+
+  async writeAssistantSpec(
+    assistantId: number,
+    payload: {
+      filename: string
+      content: string
+      session_id?: number | null
+      workspace_path?: string
+      spec_dir?: string
+    },
+  ): Promise<WriteAssistantSpecResultDTO> {
+    return request<WriteAssistantSpecResultDTO>(`/api/v1/assistants/${assistantId}/specs`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    })
+  },
+
+  async sendAssistantMessage(
+    assistantId: number,
+    sessionId: number,
+    content: string,
+    opts?: {
+      stream?: boolean
+      onThinking?: (chunk: string) => void
+      onToolCall?: (tc: ToolCallDTO) => void
+      onDelta?: (chunk: string) => void
+    },
+  ): Promise<{
+    user_message: AssistantMessageDTO
+    assistant_message: AssistantMessageDTO
+    session: AssistantSessionDTO
+  }> {
+    if (!opts?.stream) {
+      return request(`/api/v1/assistants/${assistantId}/sessions/${sessionId}/messages`, {
+        method: 'POST',
+        body: JSON.stringify({ content, stream: false }),
+      })
+    }
+
+    const token = getToken()
+    const resp = await fetch(`/api/v1/assistants/${assistantId}/sessions/${sessionId}/messages`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'text/event-stream',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify({ content, stream: true }),
+    })
+
+    if (!resp.ok) {
+      const text = await resp.text()
+      let msg = text || resp.statusText
+      try {
+        const j = JSON.parse(text) as { message?: string }
+        if (j.message) msg = j.message
+      } catch {
+        // ignore
+      }
+      throw new ApiError(resp.status, resp.status, msg)
+    }
+
+    const reader = resp.body?.getReader()
+    if (!reader) {
+      throw new ApiError(500, 500, 'ReadableStream not supported')
+    }
+    const decoder = new TextDecoder()
+    let buffer = ''
+    let currentEvent = ''
+    let streamError: string | null = null
+    let finalResult: {
+      user_message: AssistantMessageDTO
+      assistant_message: AssistantMessageDTO
+      session: AssistantSessionDTO
+    } | null = null
+
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+      const lines = buffer.split('\n')
+      buffer = lines.pop() || ''
+      for (const rawLine of lines) {
+        const line = rawLine.trimEnd()
+        if (line === '') {
+          currentEvent = ''
+          continue
+        }
+        if (line.startsWith('event:')) {
+          currentEvent = line.slice(6).trim()
+        } else if (line.startsWith('data:')) {
+          const dataStr = line.slice(5).trim()
+          if (!dataStr) continue
+          try {
+            const payload = JSON.parse(dataStr) as Record<string, unknown>
+            if (currentEvent === 'thinking' && typeof payload.content === 'string') {
+              opts.onThinking?.(payload.content)
+            } else if (currentEvent === 'tool_call' && typeof payload.name === 'string') {
+              opts.onToolCall?.(payload as unknown as ToolCallDTO)
+            } else if (currentEvent === 'delta' && typeof payload.content === 'string') {
+              opts.onDelta?.(payload.content)
+            } else if (currentEvent === 'error') {
+              streamError = typeof payload.message === 'string' ? payload.message : '流式生成失败'
+            } else if (currentEvent === 'done') {
+              finalResult = payload as unknown as {
+                user_message: AssistantMessageDTO
+                assistant_message: AssistantMessageDTO
+                session: AssistantSessionDTO
+              }
+            }
+          } catch {
+            // ignore malformed sse chunk
+          }
+        }
+      }
+    }
+
+    if (streamError) {
+      throw new ApiError(503, 100503, streamError)
+    }
+    if (!finalResult) {
+      throw new ApiError(500, 500, 'SSE stream ended without completion payload')
+    }
+    return finalResult
   },
 }

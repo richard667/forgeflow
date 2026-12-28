@@ -1,0 +1,460 @@
+package worker
+
+import (
+	"fmt"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/richard667/forgeflow/consts/common"
+	"github.com/richard667/forgeflow/consts/errcode"
+	"github.com/richard667/forgeflow/logger"
+	"github.com/richard667/forgeflow/middleware"
+	"github.com/richard667/forgeflow/pkg/discovery"
+	"github.com/richard667/forgeflow/service"
+	runsvc "github.com/richard667/forgeflow/service/run"
+	workersvc "github.com/richard667/forgeflow/service/worker"
+	"go.uber.org/zap"
+)
+
+// RegisterRoutes 注册 Worker 节点接入、心跳与管理路由（Spec 004 B1-B4）。
+func RegisterRoutes(r gin.IRouter) {
+	// 公开接入端点（一次性 enroll_token）与 Worker 凭证鉴权端点
+	r.POST("/api/v1/workers/enroll", Enroll)
+	r.POST("/api/v1/workers/:id/heartbeat", Heartbeat)
+	r.POST("/api/v1/workers/:id/poll", PollTask)
+	r.POST("/api/v1/workers/:id/tasks/:task_id/logs", AppendTaskLogs)
+	r.GET("/api/v1/workers/:id/tasks/:task_id/status", GetTaskStatus)
+	r.POST("/api/v1/workers/:id/tasks/:task_id/complete", CompleteTask)
+
+	// 管理端端点（需用户 Bearer JWT）
+	admin := r.Group("/api/v1/workers", middleware.Authn())
+	admin.POST("/enroll-tokens", CreateEnrollToken)
+	admin.GET("", List)
+	admin.GET("/:id", GetByID)
+	admin.POST("/:id/revoke", Revoke)
+	admin.DELETE("/:id", Delete)
+}
+
+type createEnrollTokenReq struct {
+	Note   string   `json:"note"`
+	Labels []string `json:"labels"`
+}
+
+type enrollTokenResp struct {
+	ID             int64     `json:"id"`
+	Token          string    `json:"token"`
+	Note           string    `json:"note"`
+	Labels         []string  `json:"labels"`
+	ExpiresAt      time.Time `json:"expires_at"`
+	InstallCommand string    `json:"install_command"`
+}
+
+type enrollReq struct {
+	EnrollToken string                  `json:"enroll_token" binding:"required"`
+	Name        string                  `json:"name" binding:"required"`
+	Labels      []string                `json:"labels"`
+	HostInfo    map[string]any          `json:"host_info"`
+	WorkRoot    string                  `json:"work_root"`
+	Runtimes    []discovery.RuntimeInfo `json:"runtimes"`
+}
+
+type heartbeatReq struct {
+	Labels   []string                `json:"labels"`
+	HostInfo map[string]any          `json:"host_info"`
+	WorkRoot string                  `json:"work_root"`
+	Runtimes []discovery.RuntimeInfo `json:"runtimes"`
+}
+
+type workerResp struct {
+	ID              int64                   `json:"id"`
+	Name            string                  `json:"name"`
+	Status          string                  `json:"status"`
+	IsBuiltin       bool                    `json:"is_builtin"`
+	Revoked         bool                    `json:"revoked"`
+	Labels          []string                `json:"labels"`
+	HostInfo        map[string]any          `json:"host_info"`
+	WorkRoot        string                  `json:"work_root"`
+	Runtimes        []discovery.RuntimeInfo `json:"runtimes"`
+	LastHeartbeatAt time.Time               `json:"last_heartbeat_at"`
+	CreatedBy       string                  `json:"created_by"`
+	CreatedAt       time.Time               `json:"created_at"`
+	UpdatedAt       time.Time               `json:"updated_at"`
+}
+
+type enrollResp struct {
+	WorkerID    int64      `json:"worker_id"`
+	WorkerToken string     `json:"worker_token"`
+	Worker      workerResp `json:"worker"`
+}
+
+type listWorkersResp struct {
+	Items []workerResp `json:"items"`
+	Total int          `json:"total"`
+}
+
+// CreateEnrollToken 生成一次性节点接入 Token 与启动命令（Spec 004 B1）。
+func CreateEnrollToken(c *gin.Context) {
+	ctx := c.Request.Context()
+	reqID := logger.RequestIDFromContext(ctx)
+
+	var req createEnrollTokenReq
+	if c.Request.ContentLength > 0 {
+		if err := c.ShouldBindJSON(&req); err != nil {
+			writeError(c, errcode.InvalidParam(err.Error()))
+			return
+		}
+	}
+
+	scheme := "http"
+	if c.Request.TLS != nil || strings.EqualFold(c.GetHeader("X-Forwarded-Proto"), "https") {
+		scheme = "https"
+	}
+	serverURL := ""
+	if c.Request.Host != "" {
+		serverURL = fmt.Sprintf("%s://%s", scheme, c.Request.Host)
+	}
+
+	res, err := service.Get().Worker.CreateEnrollToken(ctx, workersvc.CreateEnrollTokenInput{
+		Note:      req.Note,
+		Labels:    req.Labels,
+		ServerURL: serverURL,
+		CreatedBy: middleware.UserIDFromContext(ctx),
+	})
+	if err != nil {
+		writeError(c, err)
+		return
+	}
+	c.JSON(http.StatusCreated, common.OK(reqID, enrollTokenResp{
+		ID:             res.ID,
+		Token:          res.Token,
+		Note:           res.Note,
+		Labels:         res.Labels,
+		ExpiresAt:      res.ExpiresAt,
+		InstallCommand: res.InstallCommand,
+	}))
+}
+
+// Enroll 远程 Worker 凭一次性 Token 注册并上报本机 CLI（Spec 004 B2）。
+func Enroll(c *gin.Context) {
+	ctx := c.Request.Context()
+	reqID := logger.RequestIDFromContext(ctx)
+
+	var req enrollReq
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeError(c, errcode.InvalidParam(err.Error()))
+		return
+	}
+	res, err := service.Get().Worker.Enroll(ctx, workersvc.EnrollInput{
+		EnrollToken: req.EnrollToken,
+		Name:        req.Name,
+		Labels:      req.Labels,
+		HostInfo:    req.HostInfo,
+		WorkRoot:    req.WorkRoot,
+		Runtimes:    req.Runtimes,
+	})
+	if err != nil {
+		writeError(c, err)
+		return
+	}
+	c.JSON(http.StatusCreated, common.OK(reqID, enrollResp{
+		WorkerID:    res.WorkerID,
+		WorkerToken: res.WorkerToken,
+		Worker:      toResp(res.Worker),
+	}))
+}
+
+// Heartbeat 接收 Worker 心跳与最新 CLI 发现结果（Spec 004 B3）。
+func Heartbeat(c *gin.Context) {
+	ctx := c.Request.Context()
+	reqID := logger.RequestIDFromContext(ctx)
+
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeError(c, errcode.InvalidParam("invalid worker id"))
+		return
+	}
+	tok := extractBearerToken(c)
+	if _, err := service.Get().Worker.Authenticate(ctx, id, tok); err != nil {
+		writeError(c, err)
+		return
+	}
+
+	var req heartbeatReq
+	if c.Request.ContentLength > 0 {
+		if err := c.ShouldBindJSON(&req); err != nil {
+			writeError(c, errcode.InvalidParam(err.Error()))
+			return
+		}
+	}
+	w, err := service.Get().Worker.Heartbeat(ctx, workersvc.HeartbeatInput{
+		WorkerID: id,
+		Labels:   req.Labels,
+		HostInfo: req.HostInfo,
+		WorkRoot: req.WorkRoot,
+		Runtimes: req.Runtimes,
+	})
+	if err != nil {
+		writeError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, common.OK(reqID, toResp(w)))
+}
+
+// List 查询所有 Worker 节点（Spec 004 B4）。
+func List(c *gin.Context) {
+	ctx := c.Request.Context()
+	reqID := logger.RequestIDFromContext(ctx)
+
+	res, err := service.Get().Worker.List(ctx, workersvc.ListFilter{
+		Status:  c.Query("status"),
+		Keyword: c.Query("keyword"),
+	})
+	if err != nil {
+		writeError(c, err)
+		return
+	}
+	items := make([]workerResp, 0, len(res.Items))
+	for _, w := range res.Items {
+		items = append(items, toResp(w))
+	}
+	c.JSON(http.StatusOK, common.OK(reqID, listWorkersResp{Items: items, Total: res.Total}))
+}
+
+// GetByID 查询单个 Worker 详情（Spec 004 B4）。
+func GetByID(c *gin.Context) {
+	ctx := c.Request.Context()
+	reqID := logger.RequestIDFromContext(ctx)
+
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeError(c, errcode.InvalidParam("invalid worker id"))
+		return
+	}
+	w, err := service.Get().Worker.GetByID(ctx, id)
+	if err != nil {
+		writeError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, common.OK(reqID, toResp(w)))
+}
+
+// Revoke 吊销指定 Worker 凭证（Spec 004 B4）。
+func Revoke(c *gin.Context) {
+	ctx := c.Request.Context()
+	reqID := logger.RequestIDFromContext(ctx)
+
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeError(c, errcode.InvalidParam("invalid worker id"))
+		return
+	}
+	w, err := service.Get().Worker.Revoke(ctx, id)
+	if err != nil {
+		writeError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, common.OK(reqID, toResp(w)))
+}
+
+// Delete 删除指定 Worker 节点（Spec 004 B4）。
+func Delete(c *gin.Context) {
+	ctx := c.Request.Context()
+	reqID := logger.RequestIDFromContext(ctx)
+
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeError(c, errcode.InvalidParam("invalid worker id"))
+		return
+	}
+	if err := service.Get().Worker.Delete(ctx, id); err != nil {
+		writeError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, common.OK(reqID, gin.H{"deleted": true, "id": id}))
+}
+
+type pollTaskReq struct {
+	TimeoutSec int `json:"timeout_sec"`
+}
+
+type appendTaskLogsReq struct {
+	Stdout string `json:"stdout"`
+	Stderr string `json:"stderr"`
+}
+
+// PollTask 供 Worker 通过长轮询领取分配给自己的待执行步骤任务（Spec 002 B14）。
+func PollTask(c *gin.Context) {
+	ctx := c.Request.Context()
+	reqID := logger.RequestIDFromContext(ctx)
+
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeError(c, errcode.InvalidParam("invalid worker id"))
+		return
+	}
+	if _, err := service.Get().Worker.Authenticate(ctx, id, extractBearerToken(c)); err != nil {
+		writeError(c, err)
+		return
+	}
+
+	var req pollTaskReq
+	if c.Request.ContentLength > 0 {
+		if err := c.ShouldBindJSON(&req); err != nil {
+			writeError(c, errcode.InvalidParam(err.Error()))
+			return
+		}
+	}
+	task, err := service.Get().Run.PollWorkerTask(ctx, id, req.TimeoutSec)
+	if err != nil {
+		writeError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, common.OK(reqID, gin.H{"task": task}))
+}
+
+// AppendTaskLogs 接收 Worker 流式/分批上传的任务日志（Spec 002 B14）。
+func AppendTaskLogs(c *gin.Context) {
+	ctx := c.Request.Context()
+	reqID := logger.RequestIDFromContext(ctx)
+
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeError(c, errcode.InvalidParam("invalid worker id"))
+		return
+	}
+	taskID, err := strconv.ParseInt(c.Param("task_id"), 10, 64)
+	if err != nil || taskID <= 0 {
+		writeError(c, errcode.InvalidParam("invalid task id"))
+		return
+	}
+	if _, err := service.Get().Worker.Authenticate(ctx, id, extractBearerToken(c)); err != nil {
+		writeError(c, err)
+		return
+	}
+	var req appendTaskLogsReq
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeError(c, errcode.InvalidParam(err.Error()))
+		return
+	}
+	if err := service.Get().Run.AppendWorkerTaskLogs(ctx, id, taskID, req.Stdout, req.Stderr); err != nil {
+		writeError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, common.OK(reqID, gin.H{"appended": true}))
+}
+
+// GetTaskStatus 供 Worker 检查任务是否已被取消（Spec 002 B14）。
+func GetTaskStatus(c *gin.Context) {
+	ctx := c.Request.Context()
+	reqID := logger.RequestIDFromContext(ctx)
+
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeError(c, errcode.InvalidParam("invalid worker id"))
+		return
+	}
+	taskID, err := strconv.ParseInt(c.Param("task_id"), 10, 64)
+	if err != nil || taskID <= 0 {
+		writeError(c, errcode.InvalidParam("invalid task id"))
+		return
+	}
+	if _, err := service.Get().Worker.Authenticate(ctx, id, extractBearerToken(c)); err != nil {
+		writeError(c, err)
+		return
+	}
+	st, err := service.Get().Run.GetWorkerTaskStatus(ctx, id, taskID)
+	if err != nil {
+		writeError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, common.OK(reqID, gin.H{"status": st}))
+}
+
+// CompleteTask 接收 Worker 上报的任务终态结果与产物（Spec 002 B14）。
+func CompleteTask(c *gin.Context) {
+	ctx := c.Request.Context()
+	reqID := logger.RequestIDFromContext(ctx)
+
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeError(c, errcode.InvalidParam("invalid worker id"))
+		return
+	}
+	taskID, err := strconv.ParseInt(c.Param("task_id"), 10, 64)
+	if err != nil || taskID <= 0 {
+		writeError(c, errcode.InvalidParam("invalid task id"))
+		return
+	}
+	if _, err := service.Get().Worker.Authenticate(ctx, id, extractBearerToken(c)); err != nil {
+		writeError(c, err)
+		return
+	}
+	var req runsvc.WorkerTaskCompletion
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeError(c, errcode.InvalidParam(err.Error()))
+		return
+	}
+	if err := service.Get().Run.CompleteWorkerTask(ctx, id, taskID, req); err != nil {
+		writeError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, common.OK(reqID, gin.H{"completed": true}))
+}
+
+// ExtractBearerToken 从 Authorization 头提取 Bearer Token（供 Worker 调度路由复用）。
+func ExtractBearerToken(c *gin.Context) string {
+	return extractBearerToken(c)
+}
+
+func extractBearerToken(c *gin.Context) string {
+	auth := strings.TrimSpace(c.GetHeader("Authorization"))
+	if len(auth) < 7 || !strings.EqualFold(auth[:7], "Bearer ") {
+		return ""
+	}
+	return strings.TrimSpace(auth[7:])
+}
+
+func toResp(w workersvc.Worker) workerResp {
+	labels := w.Labels
+	if labels == nil {
+		labels = make([]string, 0)
+	}
+	hostInfo := w.HostInfo
+	if hostInfo == nil {
+		hostInfo = make(map[string]any)
+	}
+	runtimes := w.Runtimes
+	if runtimes == nil {
+		runtimes = make([]discovery.RuntimeInfo, 0)
+	}
+	return workerResp{
+		ID:              w.ID,
+		Name:            w.Name,
+		Status:          w.Status,
+		IsBuiltin:       w.IsBuiltin,
+		Revoked:         w.Revoked,
+		Labels:          labels,
+		HostInfo:        hostInfo,
+		WorkRoot:        w.WorkRoot,
+		Runtimes:        runtimes,
+		LastHeartbeatAt: w.LastHeartbeatAt,
+		CreatedBy:       w.CreatedBy,
+		CreatedAt:       w.CreatedAt,
+		UpdatedAt:       w.UpdatedAt,
+	}
+}
+
+func writeError(c *gin.Context, err error) {
+	ctx := c.Request.Context()
+	reqID := logger.RequestIDFromContext(ctx)
+	bizErr := errcode.FromError(err)
+	logger.Error(ctx, "worker handler error",
+		zap.Int("code", bizErr.Code),
+		zap.Int("http_status", bizErr.HTTPStatus),
+		zap.Error(err),
+	)
+	c.JSON(bizErr.HTTPStatus, common.Fail(reqID, bizErr.Code, bizErr.Message))
+}

@@ -53,6 +53,15 @@ Implemented
 - **B12**: `POST /api/v1/runs/:id/cancel`（需 Bearer JWT）可取消处于 `pending`、`running`、`waiting_approval` 或 `waiting_input` 的执行实例：立即中止所有在途子进程与外部调用，将 `Run` 与未完成节点置为 `cancelled`，已记录日志与历史产物保留可读。
 - **B13**: `GET /api/v1/runs`（需 Bearer JWT）支持可选过滤 `workflow_id`（正整数）与 `status`（合法 Run 状态字符串），不采用游标分页，按 `(created_at DESC, id DESC)` 一次性返回所有匹配运行历史记录 `items`（空结果必须为 `[]` 而非 `null`，每条含 `id`、`workflow_id`、`workflow_key`、`workflow_name`、`workflow_version`、`status`、`trigger_type`、`triggered_by`、`started_at`、`finished_at`、`created_at`）与 `total`，交由调用方按页码与页大小本地分页。
 
+### 四、Run 级单 Worker 亲和与长轮询任务协议
+
+- **B14**: 当 Workflow 模板绑定了 `worker_id` 时，触发 Run 后该次 Run 的所有 Worker 侧步骤固定派发至绑定 Worker 共享本地工作区，通过 HTTP 长轮询协议协作：
+  - `POST /api/v1/workers/:id/poll`（Worker 凭证鉴权）长轮询领取分配给该 Worker 的下一个待执行步骤任务，返回任务载荷（`task_id`、`run_id`、`step_key`、`type`、`workspace_path`、`workspace_mode`、物化后的 Agent/Skill/指令配置等；无任务时超时返回 `task: null`）；
+  - `POST /api/v1/workers/:id/tasks/:task_id/logs`（Worker 凭证鉴权）分批追加步骤 `stdout`/`stderr` 日志；
+  - `GET /api/v1/workers/:id/tasks/:task_id/status`（Worker 凭证鉴权）查询任务是否已被取消；
+  - `POST /api/v1/workers/:id/tasks/:task_id/complete`（Worker 凭证鉴权）上报任务执行结果（`status`、`exit_code`、`output_text`、`output_json`、`changed_files`、`session_id`、`error_message`、`artifacts`），驱动状态机推进或解锁下游。
+- **B15**: **工作目录并发策略**：当模板 `workspace_mode = "in_place"` 时，同一 `(worker_id, workspace_path)` 在任意时刻仅允许一个非终态 Run 运行，存在冲突时触发 Run 返回 HTTP `409`（`100409`）；当 `workspace_mode = "isolated_copy"` 或 `"git_worktree"` 时，允许同一模板并发触发多个 Run，Worker 为每次 Run 准备独立隔离目录或 Git Worktree。
+
 ## Errors
 - **E1**: 尝试触发 `draft` 或 `archived` 状态的 Workflow 模板、传入非法 `trigger_type`、缺失工作流引用的 `${params.<k>}` 参数、或 `GET /api/v1/runs` 传入非法 `workflow_id` / `status` 过滤条件时，返回 HTTP `400` 及业务错误码 `100400`。
 - **E2**: 发布为 `active` 或触发执行时发现非法 `definition`（缺失 `steps`、`key` 重复、未知 `type`、环依赖、引用不存在的 `depends_on`、引用非上游输出、非法 `outputs` 声明或存在绝对路径/`..` 路径穿越）时，拒绝执行并返回 HTTP `400` 及业务错误码 `100400`（指明字段路径与原因）；审批接口缺失必填 `approved` 字段时同样返回 HTTP `400`（`100400`）。

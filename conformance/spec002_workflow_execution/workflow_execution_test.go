@@ -1,6 +1,7 @@
 package spec002_workflow_execution_test
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
@@ -494,4 +495,150 @@ func TestSpec002_B10_B12_E5_RetryMissingArtifactTimeoutCancelAndOrphanRecovery(t
 	}
 
 	_ = []struct{ spec string }{{spec: "B10"}, {spec: "B12"}, {spec: "E5"}}
+}
+
+func TestSpec002_B14_B15_WorkerLongPollAndWorkspaceLock(t *testing.T) {
+	harness.ResetDB(t, "")
+	srv := harness.StartServer(t, "")
+	token := srv.SignToken(t, "tester")
+
+	// Enroll a dedicated worker
+	st, _, raw := srv.DoJSON(t, http.MethodPost, "/api/v1/workers/enroll-tokens", token, []byte(`{"note":"b14"}`))
+	if st != http.StatusCreated {
+		t.Fatalf("enroll token: %d %s", st, string(raw))
+	}
+	var et struct {
+		Data struct {
+			Token string `json:"token"`
+		} `json:"data"`
+	}
+	harness.MustDecodeJSON(t, raw, &et)
+	enrollBody, _ := json.Marshal(map[string]any{
+		"enroll_token": et.Data.Token,
+		"name":         "remote-exec-worker",
+		"labels":       []string{"linux"},
+		"runtimes":     []map[string]any{},
+	})
+	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workers/enroll", "", enrollBody)
+	if st != http.StatusCreated {
+		t.Fatalf("enroll worker: %d %s", st, string(raw))
+	}
+	var enrolled struct {
+		Data struct {
+			WorkerID    int64  `json:"worker_id"`
+			WorkerToken string `json:"worker_token"`
+		} `json:"data"`
+	}
+	harness.MustDecodeJSON(t, raw, &enrolled)
+
+	// Create & activate workflow bound to this worker with in_place mode
+	createWF, _ := json.Marshal(map[string]any{
+		"key":            "worker-poll-wf",
+		"name":           "Worker Poll Workflow",
+		"worker_id":      enrolled.Data.WorkerID,
+		"workspace_path": "/tmp/shared-repo-b15",
+		"workspace_mode": "in_place",
+		"definition":     map[string]any{},
+	})
+	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workflows", token, createWF)
+	if st != http.StatusCreated {
+		t.Fatalf("create workflow: %d %s", st, string(raw))
+	}
+	var wf apiEnvelope[workflowDTO]
+	harness.MustDecodeJSON(t, raw, &wf)
+	wfPath := fmt.Sprintf("/api/v1/workflows/%d", wf.Data.ID)
+
+	activateWF, _ := json.Marshal(map[string]any{
+		"name":           "Worker Poll Workflow",
+		"status":         "active",
+		"worker_id":      enrolled.Data.WorkerID,
+		"workspace_path": "/tmp/shared-repo-b15",
+		"workspace_mode": "in_place",
+		"definition": map[string]any{
+			"schema_version": "v1",
+			"steps": []map[string]any{
+				{
+					"key":  "remote_cmd",
+					"name": "Remote Command",
+					"type": "command",
+					"with": map[string]any{"cmd": "echo hello-from-remote"},
+				},
+			},
+		},
+	})
+	st, _, raw = srv.DoJSON(t, http.MethodPut, wfPath, token, activateWF)
+	if st != http.StatusOK {
+		t.Fatalf("activate workflow: %d %s", st, string(raw))
+	}
+
+	// Trigger Run #1
+	st, _, raw = srv.DoJSON(t, http.MethodPost, wfPath+"/runs", token, []byte(`{}`))
+	if st != http.StatusCreated {
+		t.Fatalf("trigger run 1: %d %s", st, string(raw))
+	}
+	var run1 apiEnvelope[runDTO]
+	harness.MustDecodeJSON(t, raw, &run1)
+
+	// B15: Trigger concurrent Run #2 on same (worker_id, workspace_path) in_place -> 409 Conflict
+	st, _, raw = srv.DoJSON(t, http.MethodPost, wfPath+"/runs", token, []byte(`{}`))
+	if st != http.StatusConflict {
+		t.Fatalf("[B15] concurrent in_place run expected 409, got %d body=%s", st, string(raw))
+	}
+
+	// B14: Worker polls for assigned task
+	pollPath := fmt.Sprintf("/api/v1/workers/%d/poll", enrolled.Data.WorkerID)
+	st, _, raw = srv.DoJSON(t, http.MethodPost, pollPath, enrolled.Data.WorkerToken, []byte(`{"timeout_sec":5}`))
+	if st != http.StatusOK {
+		t.Fatalf("[B14] worker poll expected 200, got %d body=%s", st, string(raw))
+	}
+	var pollResp struct {
+		Data struct {
+			Task *struct {
+				ID            int64  `json:"id"`
+				RunID         int64  `json:"run_id"`
+				StepKey       string `json:"step_key"`
+				Type          string `json:"type"`
+				WorkspacePath string `json:"workspace_path"`
+				WorkspaceMode string `json:"workspace_mode"`
+			} `json:"task"`
+		} `json:"data"`
+	}
+	harness.MustDecodeJSON(t, raw, &pollResp)
+	if pollResp.Data.Task == nil || pollResp.Data.Task.RunID != run1.Data.ID || pollResp.Data.Task.StepKey != "remote_cmd" {
+		t.Fatalf("[B14] expected task for run %d remote_cmd, got %s", run1.Data.ID, string(raw))
+	}
+	taskID := pollResp.Data.Task.ID
+
+	// B14: Worker streams logs
+	logsPath := fmt.Sprintf("/api/v1/workers/%d/tasks/%d/logs", enrolled.Data.WorkerID, taskID)
+	st, _, raw = srv.DoJSON(t, http.MethodPost, logsPath, enrolled.Data.WorkerToken, []byte(`{"stdout":"hello-from-remote\n","stderr":""}`))
+	if st != http.StatusOK {
+		t.Fatalf("[B14] upload logs expected 200, got %d body=%s", st, string(raw))
+	}
+
+	// B14: Worker checks task status
+	statusPath := fmt.Sprintf("/api/v1/workers/%d/tasks/%d/status", enrolled.Data.WorkerID, taskID)
+	st, _, raw = srv.DoJSON(t, http.MethodGet, statusPath, enrolled.Data.WorkerToken, nil)
+	if st != http.StatusOK {
+		t.Fatalf("[B14] task status expected 200, got %d body=%s", st, string(raw))
+	}
+
+	// B14: Worker reports task completion
+	completePath := fmt.Sprintf("/api/v1/workers/%d/tasks/%d/complete", enrolled.Data.WorkerID, taskID)
+	st, _, raw = srv.DoJSON(t, http.MethodPost, completePath, enrolled.Data.WorkerToken, []byte(`{"status":"succeeded","exit_code":0}`))
+	if st != http.StatusOK {
+		t.Fatalf("[B14] complete task expected 200, got %d body=%s", st, string(raw))
+	}
+
+	// Verify Run #1 reaches succeeded and logs are readable
+	done := pollRunStatus(t, srv, token, run1.Data.ID, "succeeded")
+	if findStep(t, done, "remote_cmd").Status != "succeeded" {
+		t.Fatalf("[B14] expected remote_cmd succeeded, got %+v", done.Steps)
+	}
+	st, _, raw = srv.DoJSON(t, http.MethodGet, fmt.Sprintf("/api/v1/runs/%d/steps/remote_cmd/logs", run1.Data.ID), token, nil)
+	if st != http.StatusOK || !strings.Contains(string(raw), "hello-from-remote") {
+		t.Fatalf("[B14] expected streamed stdout in step logs, got %d %s", st, string(raw))
+	}
+
+	_ = []struct{ spec string }{{spec: "B14"}, {spec: "B15"}}
 }

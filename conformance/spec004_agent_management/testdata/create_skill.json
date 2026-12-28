@@ -1,0 +1,6 @@
+{
+  "key": "go-skill",
+  "name": "Go 编码规范",
+  "description": "强制代码分层和单测",
+  "content": "# Go Skill\nAlways run go test -race."
+}

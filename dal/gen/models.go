@@ -9,35 +9,148 @@ import (
 )
 
 type Agent struct {
-	ID                  int64
-	Key                 string
-	Name                string
-	Description         string
-	RoleType            string
-	Provider            string
-	Model               string
-	BaseUrl             string
-	ApiKeyEnv           string
-	Temperature         *float64
-	MaxTokens           *int32
-	SystemPrompt        string
-	DefaultOutputFormat string
-	CreatedBy           string
-	CreatedAt           time.Time
-	UpdatedAt           time.Time
+	ID             int64
+	Key            string
+	Name           string
+	Description    string
+	BindingMode    string
+	WorkerID       *int64
+	CliType        string
+	NodeLabels     []byte
+	AgentsMd       string
+	SystemPrompt   string
+	PermissionMode string
+	ExtraArgs      []byte
+	CreatedBy      string
+	CreatedAt      time.Time
+	UpdatedAt      time.Time
 }
 
-type Workflow struct {
+type AgentSkill struct {
+	AgentID  int64
+	SkillID  int64
+	Position int32
+}
+
+type Assistant struct {
+	ID              int64
+	Key             string
+	Name            string
+	Description     string
+	Provider        string
+	Model           string
+	BaseUrl         string
+	ApiKeyEncrypted string
+	ApiKeyMasked    string
+	ApiKeyEnv       string
+	Temperature     *float64
+	MaxTokens       *int32
+	SystemPrompt    string
+	CreatedBy       string
+	CreatedAt       time.Time
+	UpdatedAt       time.Time
+	WorkspacePath   string
+	SpecDir         string
+}
+
+type AssistantMessage struct {
+	ID        int64
+	SessionID int64
+	Role      string
+	Content   string
+	CreatedAt time.Time
+	Thinking  string
+	ToolCalls []byte
+}
+
+type AssistantSession struct {
+	ID            int64
+	AssistantID   int64
+	Title         string
+	CreatedBy     string
+	CreatedAt     time.Time
+	UpdatedAt     time.Time
+	WorkerID      *int64
+	WorkspacePath string
+	SpecDir       string
+}
+
+type AssistantSkill struct {
+	AssistantID int64
+	SkillID     int64
+	Position    int32
+}
+
+type Skill struct {
 	ID          int64
 	Key         string
 	Name        string
 	Description string
-	Status      int16
-	Definition  []byte
-	Version     int32
+	Content     string
+	Files       []byte
 	CreatedBy   string
 	CreatedAt   time.Time
 	UpdatedAt   time.Time
+}
+
+type Worker struct {
+	ID              int64
+	Name            string
+	TokenHash       string
+	IsBuiltin       bool
+	Revoked         bool
+	Labels          []byte
+	HostInfo        []byte
+	WorkRoot        string
+	Runtimes        []byte
+	LastHeartbeatAt time.Time
+	CreatedBy       string
+	CreatedAt       time.Time
+	UpdatedAt       time.Time
+}
+
+type WorkerEnrollToken struct {
+	ID           int64
+	TokenHash    string
+	Note         string
+	Labels       []byte
+	ExpiresAt    time.Time
+	UsedAt       *time.Time
+	UsedWorkerID *int64
+	CreatedBy    string
+	CreatedAt    time.Time
+}
+
+type WorkerTask struct {
+	ID        int64
+	WorkerID  int64
+	RunID     int64
+	StepRunID int64
+	StepKey   string
+	TaskType  string
+	Status    string
+	Payload   []byte
+	Stdout    string
+	Stderr    string
+	Result    []byte
+	CreatedAt time.Time
+	UpdatedAt time.Time
+}
+
+type Workflow struct {
+	ID            int64
+	Key           string
+	Name          string
+	Description   string
+	Status        int16
+	Definition    []byte
+	Version       int32
+	CreatedBy     string
+	CreatedAt     time.Time
+	UpdatedAt     time.Time
+	WorkerID      *int64
+	WorkspacePath string
+	WorkspaceMode string
 }
 
 type WorkflowChatMessage struct {
@@ -68,6 +181,8 @@ type WorkflowRun struct {
 	WorkspaceDir       string
 	Outputs            []byte
 	ErrorMessage       *string
+	WorkerID           *int64
+	WorkspaceMode      string
 }
 
 type WorkflowStepAttempt struct {
@@ -102,4 +217,5 @@ type WorkflowStepRun struct {
 	Revision     int32
 	Attempt      int32
 	ExitCode     *int32
+	CliSessionID string
 }

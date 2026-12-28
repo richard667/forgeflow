@@ -1,0 +1,6 @@
+{
+  "key": "assistant-skill",
+  "name": "需求澄清方法论",
+  "description": "结构化澄清边界与验收标准",
+  "content": "# 需求澄清 Skill\n每次回答务必列出验收标准。"
+}

@@ -1,0 +1,13 @@
+{
+  "key": "claude-dynamic-reviewer",
+  "name": "通用 Claude 评审专家",
+  "description": "按标签动态匹配任意装有 Claude CLI 的在线节点",
+  "binding_mode": "dynamic",
+  "cli_type": "claude",
+  "node_labels": ["mac"],
+  "skill_keys": ["go-skill"],
+  "agents_md": "# Review Rules\nFocus on correctness and security.",
+  "system_prompt": "你是资深代码评审专家。",
+  "permission_mode": "readonly",
+  "extra_args": ["--model", "sonnet"]
+}

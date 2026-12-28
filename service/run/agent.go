@@ -22,15 +22,11 @@ import (
 
 type agentExecutor struct{}
 
-// Execute 执行 agent 节点：读取 input_files、调用模型、JSON/文件落盘与输出提取、评审不通过返回 PushBack（Spec 003 B7 & B8）。
+// Execute 执行 agent 节点：支持独立 CLI Agent（派发至绑定 Worker 隔离注入执行）、AI 小助手（assistant_ref）与传统 model_ref（Spec 003 B7/B8/B11/B12）。
 func (e *agentExecutor) Execute(ctx context.Context, ec *StepExecContext) StepExecResult {
 	aw := ec.Step.AgentWith
 	if aw == nil {
 		return StepExecResult{Status: consts.StepStatusFailed, ErrorMessage: "missing agent with configuration"}
-	}
-	modelCfg, ok := ec.Def.Models[aw.ModelRef]
-	if !ok {
-		return StepExecResult{Status: consts.StepStatusFailed, ErrorMessage: fmt.Sprintf("model_ref %q not found", aw.ModelRef)}
 	}
 
 	sysPrompt, err := ir.RenderTemplate(aw.SystemPrompt, ec.Params, ec.StepOutputs)
@@ -40,6 +36,114 @@ func (e *agentExecutor) Execute(ctx context.Context, ec *StepExecContext) StepEx
 	userPrompt, err := ir.RenderTemplate(aw.Prompt, ec.Params, ec.StepOutputs)
 	if err != nil {
 		return StepExecResult{Status: consts.StepStatusFailed, ErrorMessage: fmt.Sprintf("render prompt: %v", err)}
+	}
+
+	// Spec 003 B11/B12: 绑定独立 CLI Agent（agent_ref）时，派发至绑定 Worker 执行（隔离注入 Skills 与 AGENTS.md）。
+	if strings.TrimSpace(aw.AgentRef) != "" || aw.MaterializedAgent != nil {
+		if ec.WorkerID == nil || *ec.WorkerID <= 0 || ec.DispatchTask == nil {
+			return StepExecResult{Status: consts.StepStatusFailed, ErrorMessage: "CLI agent step requires a bound worker_id"}
+		}
+		renderedInputs := make([]string, 0, len(aw.InputFiles))
+		for _, rawFile := range aw.InputFiles {
+			rp, rErr := ir.RenderTemplate(rawFile, ec.Params, ec.StepOutputs)
+			if rErr != nil {
+				return StepExecResult{Status: consts.StepStatusFailed, ErrorMessage: fmt.Sprintf("render input_file %q: %v", rawFile, rErr)}
+			}
+			renderedInputs = append(renderedInputs, rp)
+		}
+		renderedOutFile := ""
+		if strings.TrimSpace(aw.OutputFile) != "" {
+			var rErr error
+			renderedOutFile, rErr = ir.RenderTemplate(aw.OutputFile, ec.Params, ec.StepOutputs)
+			if rErr != nil {
+				return StepExecResult{Status: consts.StepStatusFailed, ErrorMessage: fmt.Sprintf("render output_file: %v", rErr)}
+			}
+		}
+		timeoutSec := 0
+		if ec.Step.TimeoutSec != nil {
+			timeoutSec = *ec.Step.TimeoutSec
+		}
+		comp, dErr := ec.DispatchTask(ctx, *ec.WorkerID, ec.RunID, ec.StepRunID, ec.Step.Key, "agent", WorkerTaskPayload{
+			WorkspacePath: ec.WorkspaceDir,
+			WorkspaceMode: ec.WorkspaceMode,
+			Prompt:        userPrompt,
+			SystemPrompt:  sysPrompt,
+			InputFiles:    renderedInputs,
+			WritePaths:    aw.WritePaths,
+			OutputFile:    renderedOutFile,
+			OutputFormat:  aw.OutputFormat,
+			TimeoutSec:    timeoutSec,
+			AgentProfile:  aw.MaterializedAgent,
+		})
+		if dErr != nil {
+			if ctx.Err() != nil {
+				return StepExecResult{Status: consts.StepStatusCancelled}
+			}
+			return StepExecResult{Status: consts.StepStatusFailed, ErrorMessage: dErr.Error()}
+		}
+		if comp.Status == "cancelled" {
+			return StepExecResult{Status: consts.StepStatusCancelled, Stdout: comp.Stdout, Stderr: comp.Stderr}
+		}
+		if comp.Status != "succeeded" {
+			msg := comp.ErrorMessage
+			if msg == "" {
+				msg = "CLI agent execution failed on worker"
+			}
+			return StepExecResult{
+				Status:       consts.StepStatusFailed,
+				Stdout:       comp.Stdout,
+				Stderr:       comp.Stderr,
+				ExitCode:     comp.ExitCode,
+				ErrorMessage: msg,
+			}
+		}
+
+		rawOut := comp.OutputText
+		if rawOut == "" {
+			rawOut = comp.Stdout
+		}
+		candidate := stripMarkdownCodeFence(rawOut)
+		var parsedJSON any
+		if aw.OutputFormat == "json" {
+			if jErr := json.Unmarshal([]byte(candidate), &parsedJSON); jErr != nil {
+				return StepExecResult{
+					Status:       consts.StepStatusFailed,
+					Stdout:       rawOut,
+					Stderr:       fmt.Sprintf("CLI agent output is not valid JSON: %v", jErr),
+					ErrorMessage: fmt.Sprintf("CLI agent output is not valid JSON: %v", jErr),
+				}
+			}
+		}
+
+		outputs, artifacts, outErr := extractStepOutputs(ec.Step, ec.WorkspaceDir, ec.Params, ec.StepOutputs, candidate, map[string]any{
+			"changed_files": comp.ChangedFiles,
+		})
+		if outErr != nil {
+			return StepExecResult{Status: consts.StepStatusFailed, Stdout: rawOut, Stderr: outErr.Error(), ErrorMessage: outErr.Error()}
+		}
+		res := StepExecResult{
+			Status:    consts.StepStatusSucceeded,
+			Stdout:    rawOut,
+			Stderr:    comp.Stderr,
+			ExitCode:  comp.ExitCode,
+			Outputs:   outputs,
+			Artifacts: artifacts,
+		}
+		if aw.OnReject != nil {
+			approved, hasApproved := extractApprovedBool(outputs, parsedJSON)
+			if hasApproved && !approved {
+				maxRev := aw.OnReject.MaxRevisions
+				if maxRev <= 0 {
+					maxRev = 3
+				}
+				res.PushBack = &PushBackAction{
+					TargetStepKey: aw.OnReject.TargetStepKey,
+					MaxRevisions:  maxRev,
+					Comments:      extractCommentsString(outputs, parsedJSON),
+				}
+			}
+		}
+		return res
 	}
 
 	// 读取全部声明的 input_files 拼接至上下文（独立无共享会话状态）。
@@ -78,9 +182,12 @@ func (e *agentExecutor) Execute(ctx context.Context, ec *StepExecContext) StepEx
 		retryInterval = time.Duration(ec.Step.Retry.IntervalSec) * time.Second
 	}
 
-	req := buildLLMRequest(modelCfg, sysPrompt, []llm.Message{
+	req, reqErr := resolveLLMRequestForStep(ctx, ec.Def, aw.ModelRef, aw.AssistantRef, sysPrompt, []llm.Message{
 		{Role: "user", Content: fullUserMsg.String()},
 	}, aw.OutputFormat == "json")
+	if reqErr != nil {
+		return StepExecResult{Status: consts.StepStatusFailed, ErrorMessage: reqErr.Error()}
+	}
 
 	var lastErr error
 	var lastRaw string

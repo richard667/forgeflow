@@ -2,6 +2,7 @@ import dagre from '@dagrejs/dagre'
 import { MarkerType, type Edge, type Node } from '@xyflow/react'
 import type {
   AgentDTO,
+  AssistantDTO,
   ModelConfig,
   OnRejectConfig,
   StepDef,
@@ -77,37 +78,6 @@ export function allocateUniqueStepKey(base: string, existingKeys: Set<string>): 
 
 export function createStepFromAgent(agent: AgentDTO, existingKeys: Set<string>): StepDef {
   const key = allocateUniqueStepKey(agent.key.replace(/-/g, '_'), existingKeys)
-  const stepType: StepType = agent.role_type === 'chat' ? 'chat' : 'agent'
-  if (stepType === 'chat') {
-    const outFile = `artifacts/${key}.md`
-    return {
-      key,
-      name: agent.name,
-      type: 'chat',
-      with: {
-        agent_ref: agent.key,
-        initial_prompt: '请描述本次需求目标与验收标准。',
-        output_file: outFile,
-      },
-      outputs: { spec_path: { from: 'file', path: outFile } },
-    }
-  }
-  if (agent.default_output_format === 'json') {
-    return {
-      key,
-      name: agent.name,
-      type: 'agent',
-      with: {
-        agent_ref: agent.key,
-        input_files: [],
-        output_format: 'json',
-      },
-      outputs: {
-        approved: { from: 'json', path: '$.approved' },
-        comments: { from: 'json', path: '$.comments' },
-      },
-    }
-  }
   const outFile = `artifacts/${key}.md`
   return {
     key,
@@ -115,11 +85,28 @@ export function createStepFromAgent(agent: AgentDTO, existingKeys: Set<string>):
     type: 'agent',
     with: {
       agent_ref: agent.key,
+      prompt: '请依据工作区代码与已绑定的 Skills/AGENTS.md 执行任务。',
       input_files: [],
       output_format: 'text',
       output_file: outFile,
     },
     outputs: { doc_path: { from: 'file', path: outFile } },
+  }
+}
+
+export function createStepFromAssistant(assistant: AssistantDTO, existingKeys: Set<string>): StepDef {
+  const key = allocateUniqueStepKey(assistant.key.replace(/-/g, '_'), existingKeys)
+  const outFile = `artifacts/${key}.md`
+  return {
+    key,
+    name: assistant.name,
+    type: 'chat',
+    with: {
+      assistant_ref: assistant.key,
+      initial_prompt: '请描述你的需求目标、边界条件与验收标准。',
+      output_file: outFile,
+    },
+    outputs: { spec_path: { from: 'file', path: outFile } },
   }
 }
 
@@ -466,6 +453,7 @@ export const AI_DEV_WORKFLOW_TEMPLATE: WorkflowDefinition = {
   params: {
     service_name: 'demo-service',
     deploy_env: 'staging',
+    spec_path: 'docs/specs/001-feature.md',
   },
   models: {
     analyst_llm: {
@@ -474,41 +462,18 @@ export const AI_DEV_WORKFLOW_TEMPLATE: WorkflowDefinition = {
       api_key_env: 'ANTHROPIC_API_KEY',
       temperature: 0.3,
     },
-    hf_coder: {
-      provider: 'huggingface',
-      model: 'Qwen/Qwen2.5-Coder-32B-Instruct',
-      base_url: 'https://router.huggingface.co/v1',
-      api_key_env: 'HF_TOKEN',
-      temperature: 0.2,
-      max_tokens: 8192,
-    },
   },
   steps: [
     {
-      key: 'clarify_spec',
-      name: '需求对话与 Spec 生成',
-      type: 'chat',
-      with: {
-        model_ref: 'analyst_llm',
-        system_prompt:
-          '你是需求与架构分析师。通过多轮对话向用户澄清功能范围、接口契约、异常场景与验收标准；信息齐备时提出定稿建议并输出 Markdown Spec 草案。',
-        initial_prompt: '请描述你想为 ${params.service_name} 实现的新需求。',
-        output_file: 'artifacts/spec.md',
-      },
-      outputs: { spec_path: { from: 'file', path: 'artifacts/spec.md' } },
-    },
-    {
       key: 'review_spec',
-      name: 'Spec 评审',
+      name: '读取并评审仓库 Spec',
       type: 'agent',
-      depends_on: ['clarify_spec'],
       with: {
         model_ref: 'analyst_llm',
         system_prompt:
-          '你是 Spec Reviewer，严格检查完整性、可测试性与边界条件，返回 JSON：{"approved": true/false, "comments": "..."}。',
-        input_files: ['${steps.clarify_spec.outputs.spec_path}'],
+          '你是 Spec Reviewer，直接读取当前仓库中已落盘的 Spec 文档，严格检查完整性、可测试性与边界条件，返回 JSON：{"approved": true/false, "comments": "..."}。',
+        input_files: ['${params.spec_path}'],
         output_format: 'json',
-        on_reject: { target_step_key: 'clarify_spec', max_revisions: 3 },
       },
       outputs: {
         approved: { from: 'json', path: '$.approved' },
@@ -522,8 +487,8 @@ export const AI_DEV_WORKFLOW_TEMPLATE: WorkflowDefinition = {
       depends_on: ['review_spec'],
       with: {
         model_ref: 'analyst_llm',
-        system_prompt: '你是后端架构师，基于已通过评审的 Spec 编写详细模块与接口开发方案。',
-        input_files: ['${steps.clarify_spec.outputs.spec_path}'],
+        system_prompt: '你是后端架构师，基于仓库中的 Spec 编写详细模块与接口开发方案。',
+        input_files: ['${params.spec_path}'],
         output_file: 'artifacts/dev_plan.md',
       },
       outputs: { plan_path: { from: 'file', path: 'artifacts/dev_plan.md' } },
@@ -535,8 +500,8 @@ export const AI_DEV_WORKFLOW_TEMPLATE: WorkflowDefinition = {
       depends_on: ['review_spec'],
       with: {
         model_ref: 'analyst_llm',
-        system_prompt: '你是 QA 架构师，基于已通过评审的 Spec 编写黑盒契约测试用例与验收方案。',
-        input_files: ['${steps.clarify_spec.outputs.spec_path}'],
+        system_prompt: '你是 QA 架构师，基于仓库中的 Spec 编写黑盒契约测试用例与验收方案。',
+        input_files: ['${params.spec_path}'],
         output_file: 'artifacts/test_plan.md',
       },
       outputs: { plan_path: { from: 'file', path: 'artifacts/test_plan.md' } },
@@ -551,13 +516,9 @@ export const AI_DEV_WORKFLOW_TEMPLATE: WorkflowDefinition = {
       with: {
         provider: 'claude',
         fallback: [{ provider: 'codex' }, { provider: 'opencode' }],
-        model_ref: 'hf_coder',
-        input_files: [
-          '${steps.clarify_spec.outputs.spec_path}',
-          '${steps.write_dev_plan.outputs.plan_path}',
-        ],
+        input_files: ['${params.spec_path}', '${steps.write_dev_plan.outputs.plan_path}'],
         write_paths: ['cmd/', 'handler/', 'service/', 'dal/'],
-        prompt: '严格依据 Spec 与开发方案实现业务代码并确保本地编译通过。',
+        prompt: '严格依据仓库中的 Spec 与开发方案实现业务代码并确保本地编译通过。',
       },
       outputs: { changed_files: { from: 'builtin', path: 'changed_files' } },
     },
@@ -571,13 +532,9 @@ export const AI_DEV_WORKFLOW_TEMPLATE: WorkflowDefinition = {
       with: {
         provider: 'claude',
         fallback: [{ provider: 'codex' }, { provider: 'opencode' }],
-        model_ref: 'hf_coder',
-        input_files: [
-          '${steps.clarify_spec.outputs.spec_path}',
-          '${steps.write_test_plan.outputs.plan_path}',
-        ],
+        input_files: ['${params.spec_path}', '${steps.write_test_plan.outputs.plan_path}'],
         write_paths: ['conformance/', 'tests/'],
-        prompt: '严格依据 Spec 与测试方案编写自动化测试用例与静态 testdata。',
+        prompt: '严格依据仓库中的 Spec 与测试方案编写自动化测试用例与静态 testdata。',
       },
       outputs: { test_files: { from: 'builtin', path: 'changed_files' } },
     },
@@ -595,7 +552,6 @@ export const AI_DEV_WORKFLOW_TEMPLATE: WorkflowDefinition = {
     },
   ],
   outputs: {
-    spec: '${steps.clarify_spec.outputs.spec_path}',
     dev_plan: '${steps.write_dev_plan.outputs.plan_path}',
     test_plan: '${steps.write_test_plan.outputs.plan_path}',
     test_report: '${steps.deploy_and_test.outputs.report_path}',

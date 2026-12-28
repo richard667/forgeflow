@@ -60,6 +60,11 @@ Implemented
   - 节点内置暴露 `builtin` 输出字段 `changed_files` 与 `exit_code`，配合 [002-workflow-execution.md](002-workflow-execution.md) B3 的 `from = "builtin"` 规则发布；成功退出且通过白名单校验后置为 `succeeded`，并按 [002-workflow-execution.md](002-workflow-execution.md) B6 解锁下游汇聚的 `command` 部署测试节点。
 - **B10**: **密钥隔离保证**：当 `harness` 节点通过 `with.model_ref` 接入 LLM 或 Hugging Face 模型时，`api_key_env` 对应的真实密钥值不得出现在外部 CLI 进程的环境变量、启动参数、工作区文件、节点日志（`GET .../logs`）及错误响应中，且不同 CLI 与模型协议（如 `claude` 搭配 OpenAI 协议的 Hugging Face 模型）均可在密钥隔离前提下透明完成调用。
 
+### 五、独立 CLI Agent 与 AI 小助手双模式编排及按次隔离注入
+
+- **B11**: 工作流 AI 节点（`chat`、`agent`、`harness`）支持通过 `with.agent_ref` 引用 [004-agent-management.md](004-agent-management.md) 中的独立 CLI Agent，且 `chat`/`agent` 节点支持通过 `with.assistant_ref` 引用 [006-ai-assistant.md](006-ai-assistant.md) 中的 AI 小助手（此时可省略 `with.model_ref` 与 `with.system_prompt`）；同一 Agent、小助手及同类步骤允许在单条工作流中任意重复使用。发布为 `active` 或触发 Run 时必须校验：所有 `agent_ref`/`assistant_ref` 均存在；当存在 `agent_ref` 时模板必须绑定 `worker_id` 且目标 Worker 满足每个引用 CLI Agent 的绑定条件（目标 Worker 与引用 CLI Agent 绑定的 `worker_id` 一致且具备对应的可用 `cli_type`），否则按 E1 返回 `400`。触发 Run 时将引用的 CLI Agent（含绑定的 `Skills`、`AGENTS.md`、`system_prompt`、`permission_mode`、`extra_args`）及 AI 小助手非敏感配置物化锁定进本次 Run 快照（严禁在快照中存明文 `api_key`）。
+- **B12**: **按次隔离注入与 `chat` 双模式执行**：Worker 执行 CLI Agent 步骤时，将快照中的 `Skills`（写入 `.claude/skills/<key>/` 与 `.agents/skills/<key>/`）、`AGENTS.md` 与 `system_prompt` 临时物化到本次任务工作区，任务结束后自动清理平台注入文件，不污染代码仓库与宿主机全局目录。`chat` 节点引用 `with.assistant_ref` 时由 Server 直接调用 AI 小助手 LLM 端点（自动注入其 `system_prompt` 与绑定 `Skills`）；引用 `with.agent_ref` 时由绑定 Worker 执行对应 CLI（优先使用该步骤持久化的原生 `session_id` 续接会话，不支持或失败时自动回退为完整历史对话上下文拼接），对外保持 B4–B6 对话与双向定稿契约一致。
+
 ## Errors
 - **E1**: 违反 B1-B2（引用未声明 `model_ref`、不支持的 `provider`、在 `definition` 中明文写入 `api_key`、`on_reject.target_step_key` 非上游 `chat` 节点、并行 `harness` 节点 `write_paths` 重叠或缺少节点必填 `with` 字段）时，发布为 `active` 或触发 Run 被拒绝，返回 HTTP `400` 及业务错误码 `100400`。
 - **E2**: 运行期 `api_key_env` 指定的环境变量缺失或为空时，节点置为 `failed` 并记录脱敏错误原因（严禁打印密钥内容）。

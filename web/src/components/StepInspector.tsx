@@ -1,7 +1,8 @@
-import { Bot, Copy, Plus, Trash2, Variable } from 'lucide-react'
+import { Bot, Copy, Plus, Sparkles, Trash2, Variable } from 'lucide-react'
 import type { Edge } from '@xyflow/react'
 import type {
   AgentDTO,
+  AssistantDTO,
   HarnessFallback,
   HarnessProvider,
   ModelConfig,
@@ -17,6 +18,7 @@ interface StepInspectorProps {
   edges: Edge[]
   models: Record<string, ModelConfig>
   agents: AgentDTO[]
+  assistants: AssistantDTO[]
   paramKeys: string[]
   warningText?: string
   onUpdateStep: (oldKey: string, next: StepDef) => void
@@ -30,6 +32,7 @@ export function StepInspector({
   edges,
   models,
   agents,
+  assistants,
   paramKeys,
   warningText,
   onUpdateStep,
@@ -105,17 +108,6 @@ export function StepInspector({
         {/* 基础公共字段 */}
         <section className="space-y-3">
           <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500">基础属性</h3>
-          <div>
-            <label className="mb-1 block text-xs font-medium text-slate-600">节点 Key（工作流内唯一）</label>
-            <input
-              value={step.key}
-              onChange={(e) => {
-                const cleaned = e.target.value.replace(/[^A-Za-z0-9_-]/g, '')
-                if (cleaned) patchStep({ key: cleaned })
-              }}
-              className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 font-mono text-xs focus:border-indigo-500 focus:outline-none"
-            />
-          </div>
           <div>
             <label className="mb-1 block text-xs font-medium text-slate-600">节点名称</label>
             <input
@@ -203,18 +195,15 @@ export function StepInspector({
         <section className="space-y-3 border-t border-slate-100 pt-4">
           <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500">节点专属配置 (with)</h3>
 
-          {/* 自定义 Agent 引用（Spec 004） */}
-          {(step.type === 'chat' || step.type === 'agent') && (() => {
+          {/* 独立 CLI Agent 引用（Spec 004 / Spec 003 B11） */}
+          {(step.type === 'chat' || step.type === 'agent' || step.type === 'harness') && (() => {
             const curAgentRef = String(withObj.agent_ref || '')
             const matchedAgent = agents.find((a) => a.key === curAgentRef)
-            const eligibleAgents = agents.filter((a) =>
-              step.type === 'chat' ? a.role_type === 'chat' || a.role_type === 'both' : a.role_type === 'agent' || a.role_type === 'both',
-            )
             return (
-              <div className="rounded-lg border border-indigo-200 bg-indigo-50/40 p-2.5 space-y-2">
-                <label className="flex items-center gap-1 text-xs font-semibold text-indigo-800">
+              <div className="rounded-lg border border-teal-200 bg-teal-50/40 p-2.5 space-y-2">
+                <label className="flex items-center gap-1 text-xs font-semibold text-teal-800">
                   <Bot className="h-3.5 w-3.5" />
-                  引用自定义 Agent (agent_ref)
+                  独立 CLI Agent (agent_ref · 派发至绑定节点执行)
                 </label>
                 <select
                   value={curAgentRef}
@@ -227,10 +216,10 @@ export function StepInspector({
                       patchStep({ with: nextWith })
                     } else {
                       const nextWith: Record<string, unknown> = { ...withObj, agent_ref: nextRef }
+                      delete nextWith.assistant_ref
                       delete nextWith.model_ref
-                      delete nextWith.system_prompt
-                      if (step.type === 'agent' && chosen) {
-                        nextWith.output_format = chosen.default_output_format
+                      if (step.type === 'harness' && chosen) {
+                        nextWith.provider = chosen.cli_type
                       }
                       patchStep({
                         name: chosen ? chosen.name : step.name,
@@ -238,32 +227,86 @@ export function StepInspector({
                       })
                     }
                   }}
-                  className="w-full rounded-md border border-indigo-200 bg-white px-2.5 py-1.5 text-xs focus:border-indigo-500 focus:outline-none"
+                  className="w-full rounded-md border border-teal-200 bg-white px-2.5 py-1.5 text-xs focus:border-teal-500 focus:outline-none"
                 >
-                  <option value="">不引用（使用下方手动模型与提示词）</option>
-                  {eligibleAgents.map((a) => (
+                  <option value="">不引用 CLI Agent</option>
+                  {agents.map((a) => (
                     <option key={a.key} value={a.key}>
-                      {a.name} ({a.key}) · {a.provider}/{a.model}
+                      {a.name} · {a.cli_type} ({a.worker_name || `#${a.worker_id}`})
                     </option>
                   ))}
                 </select>
                 {matchedAgent && (
                   <div className="rounded bg-white/90 px-2.5 py-1.5 text-[11px] text-slate-600 space-y-0.5">
                     <div>
-                      继承模型：<span className="font-mono text-slate-800">{matchedAgent.provider} / {matchedAgent.model}</span>
+                      CLI 工具：<span className="font-mono text-teal-700">{matchedAgent.cli_type}</span> · 权限：{matchedAgent.permission_mode}
                     </div>
-                    <div className="line-clamp-2 text-slate-500">默认提示词：{matchedAgent.system_prompt}</div>
+                    <div>
+                      已绑定 Skills：<span className="font-mono">{matchedAgent.skill_keys?.join(', ') || '无'}</span>
+                    </div>
                   </div>
                 )}
               </div>
             )
           })()}
 
-          {(step.type === 'chat' || step.type === 'agent' || step.type === 'harness') && (
+          {/* 平台 AI 小助手引用（Spec 006 / Spec 003 B11） */}
+          {(step.type === 'chat' || step.type === 'agent') && (() => {
+            const curAsstRef = String(withObj.assistant_ref || '')
+            const matchedAsst = assistants.find((a) => a.key === curAsstRef)
+            return (
+              <div className="rounded-lg border border-purple-200 bg-purple-50/40 p-2.5 space-y-2">
+                <label className="flex items-center gap-1 text-xs font-semibold text-purple-800">
+                  <Sparkles className="h-3.5 w-3.5" />
+                  平台 AI 小助手 (assistant_ref · Server 调 LLM)
+                </label>
+                <select
+                  value={curAsstRef}
+                  onChange={(e) => {
+                    const nextRef = e.target.value
+                    const chosen = assistants.find((a) => a.key === nextRef)
+                    if (!nextRef) {
+                      const nextWith = { ...withObj }
+                      delete nextWith.assistant_ref
+                      patchStep({ with: nextWith })
+                    } else {
+                      const nextWith: Record<string, unknown> = { ...withObj, assistant_ref: nextRef }
+                      delete nextWith.agent_ref
+                      delete nextWith.model_ref
+                      patchStep({
+                        name: chosen ? chosen.name : step.name,
+                        with: nextWith,
+                      })
+                    }
+                  }}
+                  className="w-full rounded-md border border-purple-200 bg-white px-2.5 py-1.5 text-xs focus:border-purple-500 focus:outline-none"
+                >
+                  <option value="">不引用平台 AI 小助手</option>
+                  {assistants.map((a) => (
+                    <option key={a.key} value={a.key}>
+                      {a.name} ({a.key}) · {a.provider}/{a.model}
+                    </option>
+                  ))}
+                </select>
+                {matchedAsst && (
+                  <div className="rounded bg-white/90 px-2.5 py-1.5 text-[11px] text-slate-600 space-y-0.5">
+                    <div>
+                      模型：<span className="font-mono text-purple-700">{matchedAsst.provider} / {matchedAsst.model}</span>
+                    </div>
+                    <div>
+                      Skills：<span className="font-mono">{matchedAsst.skill_keys?.join(', ') || '无'}</span>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )
+          })()}
+
+          {(step.type === 'chat' || step.type === 'agent' || step.type === 'harness') && !withObj.agent_ref && !withObj.assistant_ref && (
             <div>
               <label className="mb-1 block text-xs font-medium text-slate-600">
-                绑定模型 (model_ref)
-                {step.type !== 'harness' && !withObj.agent_ref ? ' *' : '（可选，留空继承 Agent 模型）'}
+                绑定内嵌模型 (model_ref)
+                {step.type !== 'harness' ? ' *' : '（可选）'}
               </label>
               <select
                 value={String(withObj.model_ref || '')}
@@ -271,11 +314,9 @@ export function StepInspector({
                 className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs focus:border-indigo-500 focus:outline-none"
               >
                 <option value="">
-                  {withObj.agent_ref
-                    ? '继承所选自定义 Agent 模型'
-                    : modelNames.length === 0
-                      ? '请先在顶栏「全局配置」添加模型或选择自定义 Agent'
-                      : '请选择模型'}
+                  {modelNames.length === 0
+                    ? '请先选择上方 CLI Agent / AI 小助手，或在「全局配置」添加模型'
+                    : '请选择模型'}
                 </option>
                 {modelNames.map((m) => (
                   <option key={m} value={m}>

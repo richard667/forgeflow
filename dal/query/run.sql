@@ -8,16 +8,26 @@ INSERT INTO workflow_runs (
     params,
     definition_snapshot,
     workspace_dir,
-    outputs
+    outputs,
+    worker_id,
+    workspace_mode
 ) VALUES (
-    $1, $2, $3, $4, $5, $6, $7, $8, $9
+    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11
 )
-RETURNING id, workflow_id, workflow_version, status, trigger_type, triggered_by, params, started_at, finished_at, created_at, definition_snapshot, workspace_dir, outputs, error_message;
+RETURNING id, workflow_id, workflow_version, status, trigger_type, triggered_by, params, started_at, finished_at, created_at, definition_snapshot, workspace_dir, outputs, error_message, worker_id, workspace_mode;
 
 -- name: GetRunByID :one
-SELECT id, workflow_id, workflow_version, status, trigger_type, triggered_by, params, started_at, finished_at, created_at, definition_snapshot, workspace_dir, outputs, error_message
+SELECT id, workflow_id, workflow_version, status, trigger_type, triggered_by, params, started_at, finished_at, created_at, definition_snapshot, workspace_dir, outputs, error_message, worker_id, workspace_mode
 FROM workflow_runs
 WHERE id = $1;
+
+-- name: CountActiveInPlaceRuns :one
+SELECT COUNT(*)::bigint AS cnt
+FROM workflow_runs
+WHERE worker_id = $1
+  AND workspace_dir = $2
+  AND workspace_mode = 'in_place'
+  AND status IN (1, 2, 3, 7);
 
 -- name: UpdateRunWorkspace :exec
 UPDATE workflow_runs
@@ -33,7 +43,7 @@ SET
     started_at = COALESCE(started_at, $5),
     finished_at = COALESCE($6, finished_at)
 WHERE id = $1
-RETURNING id, workflow_id, workflow_version, status, trigger_type, triggered_by, params, started_at, finished_at, created_at, definition_snapshot, workspace_dir, outputs, error_message;
+RETURNING id, workflow_id, workflow_version, status, trigger_type, triggered_by, params, started_at, finished_at, created_at, definition_snapshot, workspace_dir, outputs, error_message, worker_id, workspace_mode;
 
 -- name: MarkOrphanStepRunsFailed :exec
 UPDATE workflow_step_runs
@@ -63,18 +73,23 @@ INSERT INTO workflow_step_runs (
 ) VALUES (
     $1, $2, $3, $4, $5, $6, $7
 )
-RETURNING id, run_id, step_key, status, output, error_message, started_at, finished_at, created_at, step_type, revision, attempt, exit_code;
+RETURNING id, run_id, step_key, status, output, error_message, started_at, finished_at, created_at, step_type, revision, attempt, exit_code, cli_session_id;
 
 -- name: GetStepRun :one
-SELECT id, run_id, step_key, status, output, error_message, started_at, finished_at, created_at, step_type, revision, attempt, exit_code
+SELECT id, run_id, step_key, status, output, error_message, started_at, finished_at, created_at, step_type, revision, attempt, exit_code, cli_session_id
 FROM workflow_step_runs
 WHERE run_id = $1 AND step_key = $2;
 
 -- name: ListStepRunsByRunID :many
-SELECT id, run_id, step_key, status, output, error_message, started_at, finished_at, created_at, step_type, revision, attempt, exit_code
+SELECT id, run_id, step_key, status, output, error_message, started_at, finished_at, created_at, step_type, revision, attempt, exit_code, cli_session_id
 FROM workflow_step_runs
 WHERE run_id = $1
 ORDER BY id ASC;
+
+-- name: UpdateStepRunCLISessionID :exec
+UPDATE workflow_step_runs
+SET cli_session_id = $3
+WHERE run_id = $1 AND step_key = $2;
 
 -- name: UpdateStepRunState :one
 UPDATE workflow_step_runs
@@ -88,13 +103,13 @@ SET
     started_at = $9,
     finished_at = $10
 WHERE run_id = $1 AND step_key = $2
-RETURNING id, run_id, step_key, status, output, error_message, started_at, finished_at, created_at, step_type, revision, attempt, exit_code;
+RETURNING id, run_id, step_key, status, output, error_message, started_at, finished_at, created_at, step_type, revision, attempt, exit_code, cli_session_id;
 
 -- name: CompareAndSwapStepStatus :one
 UPDATE workflow_step_runs
 SET status = $3
 WHERE run_id = $1 AND step_key = $2 AND status = $4
-RETURNING id, run_id, step_key, status, output, error_message, started_at, finished_at, created_at, step_type, revision, attempt, exit_code;
+RETURNING id, run_id, step_key, status, output, error_message, started_at, finished_at, created_at, step_type, revision, attempt, exit_code, cli_session_id;
 
 -- name: ResetStepRunForRevision :exec
 UPDATE workflow_step_runs

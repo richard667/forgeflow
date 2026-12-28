@@ -37,6 +37,7 @@ func (e *commandExecutor) Execute(ctx context.Context, ec *StepExecContext) Step
 		}
 	}
 
+	renderedEnv := make(map[string]string, len(cw.Env))
 	envList := os.Environ()
 	for k, v := range cw.Env {
 		rv, rErr := ir.RenderTemplate(v, ec.Params, ec.StepOutputs)
@@ -46,7 +47,69 @@ func (e *commandExecutor) Execute(ctx context.Context, ec *StepExecContext) Step
 				ErrorMessage: fmt.Sprintf("render env %s: %v", k, rErr),
 			}
 		}
+		renderedEnv[k] = rv
 		envList = append(envList, k+"="+rv)
+	}
+
+	// Spec 002 B14: 当 Run 绑定了 Worker 时，将 command 步骤派发至该 Worker 通过长轮询执行。
+	if ec.WorkerID != nil && *ec.WorkerID > 0 && ec.DispatchTask != nil {
+		timeoutSec := 0
+		if ec.Step.TimeoutSec != nil {
+			timeoutSec = *ec.Step.TimeoutSec
+		}
+		comp, dErr := ec.DispatchTask(ctx, *ec.WorkerID, ec.RunID, ec.StepRunID, ec.Step.Key, "command", WorkerTaskPayload{
+			WorkspacePath: ec.WorkspaceDir,
+			WorkspaceMode: ec.WorkspaceMode,
+			Cmd:           renderedCmd,
+			Env:           renderedEnv,
+			TimeoutSec:    timeoutSec,
+		})
+		if dErr != nil {
+			if ctx.Err() != nil {
+				return StepExecResult{Status: consts.StepStatusCancelled}
+			}
+			return StepExecResult{Status: consts.StepStatusFailed, ErrorMessage: dErr.Error()}
+		}
+		if comp.Status == "cancelled" {
+			return StepExecResult{Status: consts.StepStatusCancelled, Stdout: comp.Stdout, Stderr: comp.Stderr}
+		}
+		if comp.Status != "succeeded" {
+			msg := comp.ErrorMessage
+			if msg == "" {
+				msg = "remote worker command failed"
+			}
+			return StepExecResult{
+				Status:       consts.StepStatusFailed,
+				Stdout:       comp.Stdout,
+				Stderr:       comp.Stderr,
+				ExitCode:     comp.ExitCode,
+				ErrorMessage: msg,
+			}
+		}
+		exitZero := int32(0)
+		if comp.ExitCode != nil {
+			exitZero = *comp.ExitCode
+		}
+		outputs, artifacts, outErr := extractStepOutputs(ec.Step, ec.WorkspaceDir, ec.Params, ec.StepOutputs, comp.Stdout, map[string]any{
+			"exit_code": int(exitZero),
+		})
+		if outErr != nil {
+			return StepExecResult{
+				Status:       consts.StepStatusFailed,
+				Stdout:       comp.Stdout,
+				Stderr:       comp.Stderr,
+				ExitCode:     &exitZero,
+				ErrorMessage: outErr.Error(),
+			}
+		}
+		return StepExecResult{
+			Status:    consts.StepStatusSucceeded,
+			Stdout:    comp.Stdout,
+			Stderr:    comp.Stderr,
+			ExitCode:  &exitZero,
+			Artifacts: artifacts,
+			Outputs:   outputs,
+		}
 	}
 
 	maxRetries := 0

@@ -1,0 +1,11 @@
+{
+  "name": "Go 代码评审规范 v2",
+  "description": "补充了测试覆盖率与日志规范",
+  "content": "# 评审要点 v2\n1. 严格分层。\n2. 覆盖边界测试。",
+  "files": [
+    {
+      "path": "references/checklist.md",
+      "content": "- go test -race 通过"
+    }
+  ]
+}

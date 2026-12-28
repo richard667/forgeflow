@@ -21,6 +21,7 @@ import (
 	"github.com/richard667/forgeflow/dal/gen"
 	"github.com/richard667/forgeflow/logger"
 	"github.com/richard667/forgeflow/service/ir"
+	wfsvc "github.com/richard667/forgeflow/service/workflow"
 	"go.uber.org/zap"
 )
 
@@ -121,15 +122,20 @@ type StepExecutor interface {
 
 // StepExecContext 封装步骤执行所需的全部上下文。
 type StepExecContext struct {
-	RunID        int64
-	Step         *ir.StepDef
-	Def          *ir.Definition
-	Params       map[string]any
-	StepOutputs  map[string]map[string]any
-	WorkspaceDir string
-	Revision     int32
-	Attempt      int32
-	WorkspaceMu  *sync.Mutex
+	RunID         int64
+	StepRunID     int64
+	Step          *ir.StepDef
+	Def           *ir.Definition
+	Params        map[string]any
+	StepOutputs   map[string]map[string]any
+	WorkspaceDir  string
+	WorkspaceMode string
+	WorkerID      *int64
+	CLISessionID  string
+	Revision      int32
+	Attempt       int32
+	WorkspaceMu   *sync.Mutex
+	DispatchTask  DispatchWorkerTaskFunc
 }
 
 // StepExecResult 封装步骤执行结果。
@@ -195,6 +201,12 @@ type RunService interface {
 	ConfirmChatStep(ctx context.Context, runID int64, stepKey, specContent string) (ChatConfirmDetail, error)
 	ListChatMessages(ctx context.Context, runID int64, stepKey string) ([]ChatMessageDetail, error)
 
+	// Spec 002 B14 Worker 长轮询任务协议方法。
+	PollWorkerTask(ctx context.Context, workerID int64, timeoutSec int) (*WorkerTaskDTO, error)
+	AppendWorkerTaskLogs(ctx context.Context, workerID, taskID int64, stdout, stderr string) error
+	GetWorkerTaskStatus(ctx context.Context, workerID, taskID int64) (string, error)
+	CompleteWorkerTask(ctx context.Context, workerID, taskID int64, comp WorkerTaskCompletion) error
+
 	// 生命周期管理（服务启动恢复与优雅关闭）。
 	RecoverOnStartup(ctx context.Context) error
 	Shutdown(ctx context.Context)
@@ -216,6 +228,10 @@ type runService struct {
 	ctrlMu      sync.Mutex
 	controllers map[int64]*runController
 
+	workerMu     sync.Mutex
+	workerNotify map[int64]chan struct{}
+	taskWaiters  map[int64]chan WorkerTaskCompletion
+
 	executors map[string]StepExecutor
 }
 
@@ -223,10 +239,12 @@ type runService struct {
 func NewRunService() RunService {
 	baseCtx, baseCancel := context.WithCancel(context.Background())
 	svc := &runService{
-		baseCtx:     baseCtx,
-		baseCancel:  baseCancel,
-		controllers: make(map[int64]*runController),
-		executors:   make(map[string]StepExecutor),
+		baseCtx:      baseCtx,
+		baseCancel:   baseCancel,
+		controllers:  make(map[int64]*runController),
+		workerNotify: make(map[int64]chan struct{}),
+		taskWaiters:  make(map[int64]chan WorkerTaskCompletion),
+		executors:    make(map[string]StepExecutor),
 	}
 	svc.executors[consts.StepTypeCommand] = &commandExecutor{}
 	svc.executors[consts.StepTypeChat] = &chatExecutor{}
@@ -320,33 +338,9 @@ func (s *runService) CreateRun(ctx context.Context, in CreateRunInput) (RunDetai
 		return RunDetail{}, errcode.InvalidParam("only active workflow can be triggered")
 	}
 
-	resolvedSnapshot, def, err := ir.ResolveAgentRefs(wf.Definition, func(key string) (*ir.ResolvedAgent, error) {
-		a, gErr := dal.Get().GetAgentByKey(ctx, key)
-		if gErr != nil {
-			if errors.Is(gErr, pgx.ErrNoRows) {
-				return nil, fmt.Errorf("agent %q not found", key)
-			}
-			return nil, gErr
-		}
-		var maxTok *int
-		if a.MaxTokens != nil {
-			v := int(*a.MaxTokens)
-			maxTok = &v
-		}
-		return &ir.ResolvedAgent{
-			Key:                 a.Key,
-			Provider:            a.Provider,
-			Model:               a.Model,
-			BaseURL:             a.BaseUrl,
-			APIKeyEnv:           a.ApiKeyEnv,
-			Temperature:         a.Temperature,
-			MaxTokens:           maxTok,
-			SystemPrompt:        a.SystemPrompt,
-			DefaultOutputFormat: a.DefaultOutputFormat,
-		}, nil
-	})
+	resolvedSnapshot, def, err := wfsvc.ResolveBindingsFromDAL(ctx, wf.WorkerID, wf.Definition)
 	if err != nil {
-		return RunDetail{}, errcode.InvalidParam(err.Error())
+		return RunDetail{}, err
 	}
 
 	mergedParams, err := ir.ValidateAndMergeParams(def, in.Params)
@@ -357,6 +351,29 @@ func (s *runService) CreateRun(ctx context.Context, in CreateRunInput) (RunDetai
 	paramsRaw, err := json.Marshal(mergedParams)
 	if err != nil {
 		return RunDetail{}, fmt.Errorf("marshal run params: %w", err)
+	}
+
+	wsMode := wf.WorkspaceMode
+	if strings.TrimSpace(wsMode) == "" {
+		wsMode = "isolated_copy"
+	}
+	baseWorkspace := strings.TrimSpace(wf.WorkspacePath)
+	if baseWorkspace == "" {
+		baseWorkspace = strings.TrimSpace(def.Workspace)
+	}
+
+	// Spec 002 B15: in_place 模式下，同一 (worker_id, workspace_path) 仅允许一个非终态 Run 执行。
+	if wf.WorkerID != nil && wsMode == "in_place" && baseWorkspace != "" {
+		cnt, cErr := dal.Get().CountActiveInPlaceRuns(ctx, gen.CountActiveInPlaceRunsParams{
+			WorkerID:     wf.WorkerID,
+			WorkspaceDir: baseWorkspace,
+		})
+		if cErr != nil {
+			return RunDetail{}, fmt.Errorf("check active in_place runs: %w", cErr)
+		}
+		if cnt > 0 {
+			return RunDetail{}, errcode.Conflict("workspace is currently locked by an active in_place run")
+		}
 	}
 
 	var createdRun gen.WorkflowRun
@@ -371,14 +388,16 @@ func (s *runService) CreateRun(ctx context.Context, in CreateRunInput) (RunDetai
 			TriggeredBy:        in.TriggeredBy,
 			Params:             paramsRaw,
 			DefinitionSnapshot: resolvedSnapshot,
-			WorkspaceDir:       def.Workspace,
+			WorkspaceDir:       baseWorkspace,
 			Outputs:            []byte(`{}`),
+			WorkerID:           wf.WorkerID,
+			WorkspaceMode:      wsMode,
 		})
 		if txErr != nil {
 			return fmt.Errorf("create workflow run: %w", txErr)
 		}
 
-		wsDir := def.Workspace
+		wsDir := baseWorkspace
 		if strings.TrimSpace(wsDir) == "" {
 			wsBase := filepath.Join(os.TempDir(), "forgeflow-workspaces")
 			if mkErr := os.MkdirAll(wsBase, 0o750); mkErr != nil {
@@ -389,7 +408,7 @@ func (s *runService) CreateRun(ctx context.Context, in CreateRunInput) (RunDetai
 			if tmpErr != nil {
 				return fmt.Errorf("create isolated run workspace: %w", tmpErr)
 			}
-		} else {
+		} else if wf.WorkerID == nil {
 			if mkErr := os.MkdirAll(wsDir, 0o750); mkErr != nil {
 				return fmt.Errorf("create run workspace %q: %w", wsDir, mkErr)
 			}
@@ -782,6 +801,9 @@ func (s *runService) CancelRun(ctx context.Context, runID int64) (RunDetail, err
 		if cErr := q.CancelIncompleteStepRuns(ctx, runID); cErr != nil {
 			return fmt.Errorf("cancel incomplete step runs: %w", cErr)
 		}
+		if wtErr := q.CancelWorkerTasksByRunID(ctx, runID); wtErr != nil {
+			return fmt.Errorf("cancel worker tasks: %w", wtErr)
+		}
 		var uErr error
 		updatedRun, uErr = q.UpdateRunState(ctx, gen.UpdateRunStateParams{
 			ID:           runID,
@@ -1082,15 +1104,20 @@ func (s *runService) launchStep(
 		}
 
 		execCtx := &StepExecContext{
-			RunID:        runRow.ID,
-			Step:         stepDef,
-			Def:          def,
-			Params:       params,
-			StepOutputs:  stepOutputs,
-			WorkspaceDir: runRow.WorkspaceDir,
-			Revision:     stepRow.Revision,
-			Attempt:      stepRow.Attempt,
-			WorkspaceMu:  &ctrl.workspaceMu,
+			RunID:         runRow.ID,
+			StepRunID:     stepRow.ID,
+			Step:          stepDef,
+			Def:           def,
+			Params:        params,
+			StepOutputs:   stepOutputs,
+			WorkspaceDir:  runRow.WorkspaceDir,
+			WorkspaceMode: runRow.WorkspaceMode,
+			WorkerID:      runRow.WorkerID,
+			CLISessionID:  stepRow.CliSessionID,
+			Revision:      stepRow.Revision,
+			Attempt:       stepRow.Attempt,
+			WorkspaceMu:   &ctrl.workspaceMu,
+			DispatchTask:  s.dispatchWorkerTask,
 		}
 		res := exec.Execute(ctrl.ctx, execCtx)
 		stepRow.Attempt = execCtx.Attempt

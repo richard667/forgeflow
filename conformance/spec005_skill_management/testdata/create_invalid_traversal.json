@@ -1,0 +1,11 @@
+{
+  "key": "bad-traversal-skill",
+  "name": "非法路径 Skill",
+  "content": "# bad",
+  "files": [
+    {
+      "path": "../escape.sh",
+      "content": "echo oops"
+    }
+  ]
+}

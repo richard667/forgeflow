@@ -1,0 +1,16 @@
+{
+  "key": "go-code-review",
+  "name": "Go 代码评审规范",
+  "description": "检查 Go 并发安全、错误处理与分层约束",
+  "content": "---\nname: go-code-review\ndescription: Go 代码评审规范\n---\n\n# 评审要点\n1. 检查 error 处理与 context 透传。\n2. 严禁 handler 直连 dal。",
+  "files": [
+    {
+      "path": "references/checklist.md",
+      "content": "- go vet 零告警\n- 无竞态条件"
+    },
+    {
+      "path": "scripts/lint.sh",
+      "content": "#!/usr/bin/env bash\ngo vet ./...\n"
+    }
+  ]
+}

@@ -55,8 +55,13 @@ export function WorkflowStepNode({ data, selected }: NodeProps<FlowNode>) {
       <div className="mt-1.5 truncate text-sm font-semibold text-slate-900">{step.name || step.key}</div>
 
       {typeof step.with?.agent_ref === 'string' && step.with.agent_ref && (
-        <div className="mt-1 truncate rounded bg-indigo-50 px-1.5 py-0.5 font-mono text-[10px] font-medium text-indigo-700">
-          Agent: {step.with.agent_ref}
+        <div className="mt-1 truncate rounded bg-teal-50 px-1.5 py-0.5 font-mono text-[10px] font-medium text-teal-700">
+          CLI Agent: {step.with.agent_ref}
+        </div>
+      )}
+      {typeof step.with?.assistant_ref === 'string' && step.with.assistant_ref && (
+        <div className="mt-1 truncate rounded bg-purple-50 px-1.5 py-0.5 font-mono text-[10px] font-medium text-purple-700">
+          AI 小助手: {step.with.assistant_ref}
         </div>
       )}
 

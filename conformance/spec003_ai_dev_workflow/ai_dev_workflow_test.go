@@ -619,3 +619,251 @@ func TestSpec003_E2_E3_E5_E6_E7_ErrorContractsAndFallback(t *testing.T) {
 
 	_ = []struct{ spec string }{{spec: "E2"}, {spec: "E3"}, {spec: "E5"}, {spec: "E6"}, {spec: "E7"}}
 }
+
+func TestSpec003_B11_B12_DualModeAssistantAndCLIAgent(t *testing.T) {
+	harness.ResetDB(t, "")
+
+	const assistantSecret = "sk-dual-mode-secret-4321"
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id": "chatcmpl-dual",
+			"choices": []map[string]any{
+				{
+					"index": 0,
+					"message": map[string]any{
+						"role":    "assistant",
+						"content": `{"reply":"需求已明确","ready_to_complete":true,"draft_spec":"# Assistant Draft Spec\n- Dual mode works"}`,
+					},
+					"finish_reason": "stop",
+				},
+			},
+		})
+	}))
+	defer mockLLM.Close()
+
+	srv := harness.StartServer(t, "")
+	token := srv.SignToken(t, "architect")
+
+	// 1. Create a Skill
+	st, _, raw := srv.DoJSON(t, http.MethodPost, "/api/v1/skills", token, []byte(`{
+		"key":"dual-skill",
+		"name":"双模式规范",
+		"content":"# Dual Skill\nVerify workspace injection."
+	}`))
+	if st != http.StatusCreated {
+		t.Fatalf("create skill: %d %s", st, string(raw))
+	}
+
+	// 2. Enroll a Worker with claude CLI
+	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workers/enroll-tokens", token, []byte(`{"note":"b11"}`))
+	if st != http.StatusCreated {
+		t.Fatalf("enroll token: %d %s", st, string(raw))
+	}
+	var et struct {
+		Data struct {
+			Token string `json:"token"`
+		} `json:"data"`
+	}
+	harness.MustDecodeJSON(t, raw, &et)
+	enrollBody, _ := json.Marshal(map[string]any{
+		"enroll_token": et.Data.Token,
+		"name":         "cli-agent-worker",
+		"labels":       []string{"mac"},
+		"runtimes":     []map[string]any{{"cli_type": "claude", "binary_path": "/usr/bin/claude", "version": "1.2.0", "available": true}},
+	})
+	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workers/enroll", "", enrollBody)
+	if st != http.StatusCreated {
+		t.Fatalf("enroll worker: %d %s", st, string(raw))
+	}
+	var enrolled struct {
+		Data struct {
+			WorkerID    int64  `json:"worker_id"`
+			WorkerToken string `json:"worker_token"`
+		} `json:"data"`
+	}
+	harness.MustDecodeJSON(t, raw, &enrolled)
+
+	// 3. Create an Independent CLI Agent (Spec 004) & an AI Assistant (Spec 006)
+	cliAgentBody, _ := json.Marshal(map[string]any{
+		"key":             "worker-claude-coder",
+		"name":            "Worker Claude Coder",
+		"binding_mode":    "pinned",
+		"worker_id":       enrolled.Data.WorkerID,
+		"cli_type":        "claude",
+		"skill_keys":      []string{"dual-skill"},
+		"agents_md":       "# AGENTS.md\nAlways verify skills.",
+		"system_prompt":   "Implement cleanly.",
+		"permission_mode": "write_paths",
+	})
+	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/agents", token, cliAgentBody)
+	if st != http.StatusCreated {
+		t.Fatalf("create cli agent: %d %s", st, string(raw))
+	}
+
+	assistantBody, _ := json.Marshal(map[string]any{
+		"key":           "platform-req-helper",
+		"name":          "平台需求小助手",
+		"provider":      "openai_compatible",
+		"base_url":      mockLLM.URL + "/v1",
+		"model":         "gpt-4o-mini",
+		"api_key":       assistantSecret,
+		"system_prompt": "你是平台需求小助手。",
+		"skill_keys":    []string{"dual-skill"},
+	})
+	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/assistants", token, assistantBody)
+	if st != http.StatusCreated {
+		t.Fatalf("create assistant: %d %s", st, string(raw))
+	}
+
+	// 4. B11 static check: workflow using agent_ref WITHOUT worker_id must fail activation with 400
+	draftWF, _ := json.Marshal(map[string]any{
+		"key":        "dual-mode-wf",
+		"name":       "Dual Mode AI Workflow",
+		"definition": map[string]any{},
+	})
+	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workflows", token, draftWF)
+	if st != http.StatusCreated {
+		t.Fatalf("create draft wf: %d %s", st, string(raw))
+	}
+	var wf apiEnvelope[workflowDTO]
+	harness.MustDecodeJSON(t, raw, &wf)
+	wfPath := fmt.Sprintf("/api/v1/workflows/%d", wf.Data.ID)
+
+	badAct, _ := json.Marshal(map[string]any{
+		"name":   "Dual Mode AI Workflow",
+		"status": "active",
+		"definition": map[string]any{
+			"schema_version": "v1",
+			"steps": []map[string]any{
+				{
+					"key":  "code_step",
+					"name": "CLI Code",
+					"type": "agent",
+					"with": map[string]any{"agent_ref": "worker-claude-coder", "prompt": "write code"},
+				},
+			},
+		},
+	})
+	st, _, raw = srv.DoJSON(t, http.MethodPut, wfPath, token, badAct)
+	if st != http.StatusBadRequest {
+		t.Fatalf("[B11] agent_ref without bound worker_id expected 400, got %d body=%s", st, string(raw))
+	}
+
+	// 5. Activate valid dual-mode workflow: chat(assistant_ref) -> agent(agent_ref) -> agent(agent_ref repeated!)
+	validAct, _ := json.Marshal(map[string]any{
+		"name":           "Dual Mode AI Workflow",
+		"status":         "active",
+		"worker_id":      enrolled.Data.WorkerID,
+		"workspace_path": "/tmp/dual-repo",
+		"workspace_mode": "isolated_copy",
+		"definition": map[string]any{
+			"schema_version": "v1",
+			"steps": []map[string]any{
+				{
+					"key":  "clarify",
+					"name": "需求澄清（平台小助手）",
+					"type": "chat",
+					"with": map[string]any{
+						"assistant_ref": "platform-req-helper",
+						"output_file":   "artifacts/spec.md",
+					},
+					"outputs": map[string]any{
+						"spec_path": map[string]any{"from": "file", "path": "artifacts/spec.md"},
+					},
+				},
+				{
+					"key":        "cli_step_1",
+					"name":       "CLI 执行 1",
+					"type":       "agent",
+					"depends_on": []string{"clarify"},
+					"with": map[string]any{
+						"agent_ref": "worker-claude-coder",
+						"prompt":    "Review the spec",
+					},
+				},
+				{
+					"key":        "cli_step_2",
+					"name":       "CLI 执行 2（复用同一 Agent）",
+					"type":       "agent",
+					"depends_on": []string{"cli_step_1"},
+					"with": map[string]any{
+						"agent_ref": "worker-claude-coder",
+						"prompt":    "Implement the spec",
+					},
+				},
+			},
+		},
+	})
+	st, _, raw = srv.DoJSON(t, http.MethodPut, wfPath, token, validAct)
+	if st != http.StatusOK {
+		t.Fatalf("[B11] activate dual-mode workflow expected 200, got %d body=%s", st, string(raw))
+	}
+
+	// Trigger Run
+	st, _, raw = srv.DoJSON(t, http.MethodPost, wfPath+"/runs", token, []byte(`{}`))
+	if st != http.StatusCreated {
+		t.Fatalf("[B11] trigger dual-mode run expected 201, got %d body=%s", st, string(raw))
+	}
+	if strings.Contains(string(raw), assistantSecret) {
+		t.Fatalf("[B11] plaintext assistant api_key leaked in trigger run response!")
+	}
+	var run apiEnvelope[runDTO]
+	harness.MustDecodeJSON(t, raw, &run)
+
+	// B12: chat step with assistant_ref enters waiting_input automatically via Server LLM
+	pollRunStatus(t, srv, token, run.Data.ID, "waiting_input")
+
+	// Confirm chat step -> unlocks cli_step_1 dispatched to Worker!
+	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/runs/%d/steps/clarify/confirm", run.Data.ID), token, []byte(`{}`))
+	if st != http.StatusOK {
+		t.Fatalf("[B12] confirm assistant_ref chat step expected 200, got %d body=%s", st, string(raw))
+	}
+
+	// Worker polls cli_step_1 and receives materialized Skills & AGENTS.md!
+	pollPath := fmt.Sprintf("/api/v1/workers/%d/poll", enrolled.Data.WorkerID)
+	for _, expectedStep := range []string{"cli_step_1", "cli_step_2"} {
+		st, _, raw = srv.DoJSON(t, http.MethodPost, pollPath, enrolled.Data.WorkerToken, []byte(`{"timeout_sec":5}`))
+		if st != http.StatusOK {
+			t.Fatalf("[B12] poll %s expected 200, got %d body=%s", expectedStep, st, string(raw))
+		}
+		var pr struct {
+			Data struct {
+				Task *struct {
+					ID           int64  `json:"id"`
+					StepKey      string `json:"step_key"`
+					AgentProfile *struct {
+						Key      string `json:"key"`
+						CLIType  string `json:"cli_type"`
+						AgentsMD string `json:"agents_md"`
+						Skills   []struct {
+							Key     string `json:"key"`
+							Content string `json:"content"`
+						} `json:"skills"`
+					} `json:"agent_profile"`
+				} `json:"task"`
+			} `json:"data"`
+		}
+		harness.MustDecodeJSON(t, raw, &pr)
+		if pr.Data.Task == nil || pr.Data.Task.StepKey != expectedStep {
+			t.Fatalf("[B12] expected polled task %s, got %s", expectedStep, string(raw))
+		}
+		if pr.Data.Task.AgentProfile == nil || pr.Data.Task.AgentProfile.CLIType != "claude" ||
+			!strings.Contains(pr.Data.Task.AgentProfile.AgentsMD, "AGENTS.md") ||
+			len(pr.Data.Task.AgentProfile.Skills) != 1 || pr.Data.Task.AgentProfile.Skills[0].Key != "dual-skill" {
+			t.Fatalf("[B12] expected materialized agent profile with skills and agents_md, got %s", string(raw))
+		}
+		compPath := fmt.Sprintf("/api/v1/workers/%d/tasks/%d/complete", enrolled.Data.WorkerID, pr.Data.Task.ID)
+		st, _, raw = srv.DoJSON(t, http.MethodPost, compPath, enrolled.Data.WorkerToken, []byte(`{"status":"succeeded","exit_code":0,"output_text":"ok"}`))
+		if st != http.StatusOK {
+			t.Fatalf("[B12] complete %s expected 200, got %d body=%s", expectedStep, st, string(raw))
+		}
+	}
+
+	done := pollRunStatus(t, srv, token, run.Data.ID, "succeeded")
+	if findStep(t, done, "cli_step_2").Status != "succeeded" {
+		t.Fatalf("[B12] expected cli_step_2 succeeded, got %+v", done.Steps)
+	}
+
+	_ = []struct{ spec string }{{spec: "B11"}, {spec: "B12"}}
+}

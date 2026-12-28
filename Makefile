@@ -2,14 +2,18 @@ APP_NAME := forgeflow-server
 BIN_DIR := bin
 TEST_TARGET ?= ./...
 
-.PHONY: bin web run test conformance fmt check gen migrate
+.PHONY: bin web run test conformance e2e fmt check gen migrate
 
 web:
 	npm --prefix web run build
 
+e2e: web bin
+	npm --prefix web run test:e2e
+
 bin:
 	@mkdir -p $(BIN_DIR)
 	go build -o $(BIN_DIR)/$(APP_NAME) ./cmd/server
+	go build -o $(BIN_DIR)/forgeflow-worker ./cmd/worker
 
 run:
 	./scripts/run_dev.sh
