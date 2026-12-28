@@ -22,8 +22,9 @@ func main() {
 		os.Exit(1)
 	}
 	dbName := strings.TrimPrefix(u.Path, "/")
-	if !strings.Contains(strings.ToLower(dbName), "test") {
-		fmt.Fprintf(os.Stderr, "REFUSING to reset non-test database %q\n", dbName)
+	lower := strings.ToLower(dbName)
+	if lower != "test" && !strings.HasSuffix(lower, "_test") && !strings.HasPrefix(lower, "test_") {
+		fmt.Fprintf(os.Stderr, "REFUSING to reset non-test database %q (must be 'test', 'test_*', or '*_test')\n", dbName)
 		os.Exit(1)
 	}
 

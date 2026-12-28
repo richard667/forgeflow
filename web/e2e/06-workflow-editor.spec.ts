@@ -3,8 +3,17 @@ import { assertNoHorizontalOverflow, expect, loginAsAdmin, test, type Page } fro
 async function openCanvasWorkflow(page: Page) {
   await page.goto('/workflows')
   const row = page.locator('tbody tr', { hasText: 'E2E 画布编排测试' })
-  await expect(row).toBeVisible()
-  await row.getByRole('button', { name: '画布编排' }).click()
+  if ((await row.count()) === 0) {
+    // R42: 支持单跑本组用例，缺失预置工作流时自动通过 API 初始化。
+    const token = await page.evaluate(() => localStorage.getItem('forgeflow_token') || '')
+    await page.request.post('/api/v1/workflows', {
+      headers: { Authorization: `Bearer ${token}` },
+      data: { name: 'E2E 画布编排测试', description: 'auto-seeded for standalone test', definition: {} },
+    })
+    await page.reload()
+  }
+  await expect(row.first()).toBeVisible()
+  await row.first().getByRole('button', { name: '画布编排' }).click()
   await expect(page).toHaveURL(/\/workflows\/\d+$/)
   await expect(page.locator('.react-flow')).toBeVisible()
 }

@@ -20,7 +20,8 @@ func TestDiscoverCustomCLIAndHostInfo(t *testing.T) {
 		t.Fatalf("write fake cli: %v", err)
 	}
 
-	runtimes := Discover(context.Background(), []CustomSpec{
+	// 使用可控空内置探测列表，确保常规单测不依赖宿主机已安装 CLI 工具（消除 --version 探测抖动）。
+	runtimes := discoverWithProbes(context.Background(), nil, []CustomSpec{
 		{
 			CLIType:    "custom-agent",
 			BinaryPath: fakeCLI,

@@ -9,7 +9,7 @@ Implemented
 **不定义**：
 - Workflow 模板本身的基础 CRUD 与健康探针（见 [001-workflow-api.md](001-workflow-api.md)）。
 - AI 扩展节点（`chat`、`agent`、`harness`）、LLM / Hugging Face 模型声明与 Spec Review 打回续聊机制（见 [003-ai-dev-workflow.md](003-ai-dev-workflow.md)）。
-- 跨机分布式 Worker 调度、Cron 定时触发器与多副本部署机制。
+- Cron 定时触发器与多副本高可用部署机制（Worker 节点长轮询派发与原地工作区并发锁见 B14–B15）。
 
 ## Goal
 提供可校验、可追踪、可挂起恢复、可并发调度的研发流程执行内核，使通用发布流程与 AI 研发流程共享同一套 Run/StepRun 状态机与观测接口。

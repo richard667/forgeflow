@@ -50,11 +50,15 @@ func HostInfo() map[string]any {
 
 // Discover 扫描本机内置支持的 CLI 工具（claude / codex / opencode / gemini）与自定义 CLI 配置。
 func Discover(ctx context.Context, custom []CustomSpec) []RuntimeInfo {
+	return discoverWithProbes(ctx, defaultProbes, custom)
+}
+
+func discoverWithProbes(ctx context.Context, probes []builtinProbe, custom []CustomSpec) []RuntimeInfo {
 	extraDirs := commonExtraDirs()
-	results := make([]RuntimeInfo, 0, len(defaultProbes)+len(custom))
+	results := make([]RuntimeInfo, 0, len(probes)+len(custom))
 	seen := make(map[string]bool)
 
-	for _, probe := range defaultProbes {
+	for _, probe := range probes {
 		binPath := locateBinary(probe.candidates, extraDirs)
 		if binPath == "" {
 			continue

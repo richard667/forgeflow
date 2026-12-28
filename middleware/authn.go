@@ -65,16 +65,23 @@ func GenerateToken(userID string) (string, error) {
 	return signed, nil
 }
 
-// ParseToken 解析并校验 Bearer JWT。
+// ParseToken 解析并校验 Bearer JWT（R40：严格限定 HS256 算法并强制要求 exp 声明）。
 func ParseToken(tokenStr string) (*Claims, error) {
 	authCfg := config.Get().Auth
 	claims := &Claims{}
-	parsed, err := jwt.ParseWithClaims(tokenStr, claims, func(t *jwt.Token) (any, error) {
-		if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
-			return nil, fmt.Errorf("authn: unexpected signing method %v", t.Header["alg"])
-		}
-		return []byte(authCfg.JWTSecret), nil
-	}, jwt.WithIssuer(authCfg.JWTIssuer))
+	parsed, err := jwt.ParseWithClaims(
+		tokenStr,
+		claims,
+		func(t *jwt.Token) (any, error) {
+			if t.Method != jwt.SigningMethodHS256 {
+				return nil, fmt.Errorf("authn: unexpected signing method %v", t.Header["alg"])
+			}
+			return []byte(authCfg.JWTSecret), nil
+		},
+		jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}),
+		jwt.WithIssuer(authCfg.JWTIssuer),
+		jwt.WithExpirationRequired(),
+	)
 	if err != nil {
 		return nil, fmt.Errorf("authn: parse jwt: %w", err)
 	}

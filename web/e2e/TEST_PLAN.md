@@ -22,7 +22,7 @@ npm --prefix web run test:e2e:headed
 - 零意外 `console.error`
 - 无横向视口溢出（`scrollWidth <= innerWidth + 2`）
 
-## 测试用例矩阵（25 条）
+## 测试用例矩阵（27 条）
 
 | 模块 | 编号 | 文件 | 场景说明 |
 |---|---|---|---|

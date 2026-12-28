@@ -289,7 +289,8 @@ func (s *runService) PollWorkerTask(ctx context.Context, workerID int64, timeout
 	notifyCh := s.workerNotifyChan(workerID)
 	deadline := time.NewTimer(time.Duration(timeoutSec) * time.Second)
 	defer deadline.Stop()
-	ticker := time.NewTicker(400 * time.Millisecond)
+	// R41: 任务入队时由 notifyCh 立即唤醒，降低兜底轮询频率至 2s 以减少空闲节点数据库查询开销。
+	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 
 	for {

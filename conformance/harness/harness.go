@@ -230,7 +230,16 @@ auth:
 	runCtx, runCancel := context.WithCancel(context.Background())
 	cmd := exec.CommandContext(runCtx, binPath, "-config", cfgPath)
 	cmd.Dir = workDir
-	cmd.Env = append(os.Environ(), opts.Env...)
+	// R39: 剥离父进程中的 DB DSN 环境变量，防止覆盖临时 config.yaml 中指定的隔离测试库。
+	baseEnv := make([]string, 0, len(os.Environ()))
+	for _, kv := range os.Environ() {
+		upper := strings.ToUpper(kv)
+		if strings.HasPrefix(upper, "FORGEFLOW_DB_DSN=") || strings.HasPrefix(upper, "FORGEFLOW_DATABASE_DSN=") {
+			continue
+		}
+		baseEnv = append(baseEnv, kv)
+	}
+	cmd.Env = append(baseEnv, opts.Env...)
 	var logs bytes.Buffer
 	cmd.Stdout = &logs
 	cmd.Stderr = &logs
@@ -388,8 +397,9 @@ func assertSafeTestDatabase(t *testing.T, dsn string) {
 		t.Fatalf("invalid TEST_DATABASE_URL: %v", err)
 	}
 	dbName := strings.TrimPrefix(u.Path, "/")
-	if !strings.Contains(strings.ToLower(dbName), "test") {
-		t.Fatalf("REFUSING to ResetDB on non-test database %q: TEST_DATABASE_URL must point to an isolated test DB (e.g. forgeflow_test)", dbName)
+	lower := strings.ToLower(dbName)
+	if lower != "test" && !strings.HasSuffix(lower, "_test") && !strings.HasPrefix(lower, "test_") {
+		t.Fatalf("REFUSING to ResetDB on non-test database %q: database name must be 'test', start with 'test_', or end with '_test' (e.g. forgeflow_test)", dbName)
 	}
 }
 

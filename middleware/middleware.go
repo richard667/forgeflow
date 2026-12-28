@@ -83,10 +83,14 @@ func Timeout(d time.Duration) gin.HandlerFunc {
 	}
 }
 
-// RateLimit 提供单副本进程内令牌桶限流中间件。
+// RateLimit 提供单副本进程内令牌桶限流中间件；豁免 /healthz 与 /readyz 探针避免流量洪峰误杀存活检查（R40）。
 func RateLimit(rps float64, burst int) gin.HandlerFunc {
 	limiter := rate.NewLimiter(rate.Limit(rps), burst)
 	return func(c *gin.Context) {
+		if c.Request.URL.Path == "/healthz" || c.Request.URL.Path == "/readyz" {
+			c.Next()
+			return
+		}
 		if !limiter.Allow() {
 			reqID := logger.RequestIDFromContext(c.Request.Context())
 			logger.Warn(c.Request.Context(), "rate limit exceeded", zap.String("path", c.Request.URL.Path))
