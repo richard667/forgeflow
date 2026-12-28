@@ -1,0 +1,6 @@
+{
+  "trigger_type": "manual",
+  "params": {
+    "env": "prod"
+  }
+}

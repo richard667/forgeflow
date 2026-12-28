@@ -1,0 +1,12 @@
+{
+  "name": "非法环依赖",
+  "description": "cycle",
+  "status": "active",
+  "definition": {
+    "schema_version": "v1",
+    "steps": [
+      { "key": "a", "name": "A", "type": "command", "depends_on": ["b"], "with": { "cmd": "echo a" } },
+      { "key": "b", "name": "B", "type": "command", "depends_on": ["a"], "with": { "cmd": "echo b" } }
+    ]
+  }
+}

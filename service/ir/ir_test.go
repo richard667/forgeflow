@@ -1,0 +1,187 @@
+package ir
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+)
+
+func TestValidateDefinition_ValidAIWorkflow(t *testing.T) {
+	raw := json.RawMessage(`{
+		"schema_version": "v1",
+		"params": {"service_name": "demo", "deploy_env": "staging"},
+		"models": {
+			"analyst_llm": {"provider": "anthropic", "model": "claude-sonnet-4-20250514", "api_key_env": "ANTHROPIC_API_KEY"},
+			"hf_coder": {"provider": "huggingface", "model": "Qwen/Qwen2.5-Coder-32B-Instruct", "base_url": "https://router.huggingface.co/v1", "api_key_env": "HF_TOKEN"}
+		},
+		"steps": [
+			{
+				"key": "clarify_spec",
+				"name": "需求对话",
+				"type": "chat",
+				"with": {"model_ref": "analyst_llm", "system_prompt": "analyst", "initial_prompt": "for ${params.service_name}", "output_file": "artifacts/spec.md"},
+				"outputs": {"spec_path": {"from": "file", "path": "artifacts/spec.md"}}
+			},
+			{
+				"key": "review_spec",
+				"name": "Spec 评审",
+				"type": "agent",
+				"depends_on": ["clarify_spec"],
+				"with": {
+					"model_ref": "analyst_llm",
+					"system_prompt": "reviewer",
+					"input_files": ["${steps.clarify_spec.outputs.spec_path}"],
+					"output_format": "json",
+					"on_reject": {"target_step_key": "clarify_spec", "max_revisions": 3}
+				},
+				"outputs": {
+					"approved": {"from": "json", "path": "$.approved"},
+					"comments": {"from": "json", "path": "$.comments"}
+				}
+			},
+			{
+				"key": "implement_code",
+				"name": "写代码",
+				"type": "harness",
+				"depends_on": ["review_spec"],
+				"with": {"provider": "claude", "fallback": [{"provider": "codex"}], "model_ref": "hf_coder", "write_paths": ["cmd/", "service/"], "prompt": "code"},
+				"outputs": {"changed_files": {"from": "builtin", "path": "changed_files"}}
+			},
+			{
+				"key": "implement_tests",
+				"name": "写测试",
+				"type": "harness",
+				"depends_on": ["review_spec"],
+				"with": {"provider": "claude", "model_ref": "hf_coder", "write_paths": ["conformance/", "tests/"], "prompt": "test"},
+				"outputs": {"test_files": {"from": "builtin", "path": "changed_files"}}
+			},
+			{
+				"key": "deploy_and_test",
+				"name": "部署测试",
+				"type": "command",
+				"depends_on": ["implement_code", "implement_tests"],
+				"with": {"env": {"DEPLOY_ENV": "${params.deploy_env}"}, "cmd": "echo ok"},
+				"outputs": {"report_path": {"from": "file", "path": "artifacts/test_report.json"}}
+			}
+		],
+		"outputs": {
+			"spec": "${steps.clarify_spec.outputs.spec_path}",
+			"test_report": "${steps.deploy_and_test.outputs.report_path}"
+		}
+	}`)
+
+	def, err := ValidateDefinition(raw)
+	if err != nil {
+		t.Fatalf("expected valid definition, got error: %v", err)
+	}
+	if !def.Ancestors["deploy_and_test"]["clarify_spec"] {
+		t.Fatalf("expected clarify_spec to be transitive ancestor of deploy_and_test")
+	}
+	if !def.Descendants["clarify_spec"]["deploy_and_test"] {
+		t.Fatalf("expected deploy_and_test to be transitive descendant of clarify_spec")
+	}
+	merged, err := ValidateAndMergeParams(def, map[string]any{"deploy_env": "prod"})
+	if err != nil {
+		t.Fatalf("expected valid params, got %v", err)
+	}
+	if merged["deploy_env"] != "prod" || merged["service_name"] != "demo" {
+		t.Fatalf("unexpected merged params: %+v", merged)
+	}
+}
+
+func TestValidateDefinition_RejectsInvalidCases(t *testing.T) {
+	cases := []struct {
+		name    string
+		raw     string
+		wantSub string
+	}{
+		{
+			name:    "empty_steps",
+			raw:     `{"steps":[]}`,
+			wantSub: "non-empty array",
+		},
+		{
+			name:    "cycle",
+			raw:     `{"steps":[{"key":"a","name":"a","type":"command","depends_on":["b"],"with":{"cmd":"echo a"}},{"key":"b","name":"b","type":"command","depends_on":["a"],"with":{"cmd":"echo b"}}]}`,
+			wantSub: "cycle",
+		},
+		{
+			name:    "unknown_dep",
+			raw:     `{"steps":[{"key":"a","name":"a","type":"command","depends_on":["missing"],"with":{"cmd":"echo a"}}]}`,
+			wantSub: "unknown step",
+		},
+		{
+			name:    "plaintext_api_key",
+			raw:     `{"models":{"m":{"provider":"anthropic","model":"c","api_key":"sk-secret"}},"steps":[{"key":"a","name":"a","type":"command","with":{"cmd":"echo"}}]}`,
+			wantSub: "plaintext api_key",
+		},
+		{
+			name:    "path_traversal",
+			raw:     `{"steps":[{"key":"a","name":"a","type":"command","with":{"cmd":"echo"},"outputs":{"f":{"from":"file","path":"../etc/passwd"}}}]}`,
+			wantSub: "..",
+		},
+		{
+			name:    "absolute_path",
+			raw:     `{"steps":[{"key":"a","name":"a","type":"command","with":{"cmd":"echo"},"outputs":{"f":{"from":"file","path":"/tmp/x"}}}]}`,
+			wantSub: "absolute path",
+		},
+		{
+			name:    "non_upstream_output_ref",
+			raw:     `{"steps":[{"key":"a","name":"a","type":"command","with":{"cmd":"echo"},"outputs":{"x":{"from":"file","path":"a.txt"}}},{"key":"b","name":"b","type":"command","with":{"cmd":"cat ${steps.a.outputs.x}"}}]}`,
+			wantSub: "non-upstream",
+		},
+		{
+			name:    "top_level_output_undeclared_key",
+			raw:     `{"steps":[{"key":"a","name":"a","type":"command","with":{"cmd":"echo"}}],"outputs":{"bad":"${steps.a.outputs.missing}"}}`,
+			wantSub: "undeclared output",
+		},
+		{
+			name:    "on_reject_non_chat",
+			raw:     `{"models":{"m":{"provider":"anthropic","model":"c"}},"steps":[{"key":"a","name":"a","type":"command","with":{"cmd":"echo"}},{"key":"r","name":"r","type":"agent","depends_on":["a"],"with":{"model_ref":"m","system_prompt":"r","on_reject":{"target_step_key":"a"}}}]}`,
+			wantSub: "type chat",
+		},
+		{
+			name:    "parallel_harness_overlapping_write_paths",
+			raw:     `{"steps":[{"key":"h1","name":"h1","type":"harness","with":{"provider":"claude","prompt":"p","write_paths":["cmd/"]}},{"key":"h2","name":"h2","type":"harness","with":{"provider":"codex","prompt":"p","write_paths":["cmd/server/"]}}]}`,
+			wantSub: "overlapping write_paths",
+		},
+		{
+			name:    "parallel_harness_missing_write_paths",
+			raw:     `{"steps":[{"key":"h1","name":"h1","type":"harness","with":{"provider":"claude","prompt":"p","write_paths":["cmd/"]}},{"key":"h2","name":"h2","type":"harness","with":{"provider":"codex","prompt":"p"}}]}`,
+			wantSub: "non-overlapping write_paths",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := ValidateDefinition(json.RawMessage(tc.raw))
+			if err == nil {
+				t.Fatalf("expected error containing %q, got nil", tc.wantSub)
+			}
+			if !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("expected error containing %q, got %q", tc.wantSub, err.Error())
+			}
+		})
+	}
+}
+
+func TestRenderTemplateAndExtractJSONPath(t *testing.T) {
+	out, err := RenderTemplate(
+		"env=${params.env}, file=${steps.clarify.outputs.spec}",
+		map[string]any{"env": "prod"},
+		map[string]map[string]any{"clarify": {"spec": "artifacts/spec.md"}},
+	)
+	if err != nil {
+		t.Fatalf("render failed: %v", err)
+	}
+	if out != "env=prod, file=artifacts/spec.md" {
+		t.Fatalf("unexpected rendered string: %q", out)
+	}
+
+	var parsed any
+	_ = json.Unmarshal([]byte(`{"approved":true,"nested":{"comments":"looks good"}}`), &parsed)
+	val, ok := ExtractJSONPath(parsed, "$.nested.comments")
+	if !ok || val != "looks good" {
+		t.Fatalf("unexpected jsonpath value: ok=%v val=%v", ok, val)
+	}
+}

@@ -8,14 +8,15 @@ import (
 	"strings"
 	"time"
 
+	sq "github.com/Masterminds/squirrel"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/richard667/forgeflow/consts"
 	"github.com/richard667/forgeflow/consts/errcode"
 	"github.com/richard667/forgeflow/dal"
 	"github.com/richard667/forgeflow/dal/gen"
+	"github.com/richard667/forgeflow/service/ir"
 	"github.com/richard667/forgeflow/utils"
-	sq "github.com/Masterminds/squirrel"
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 )
 
 const (
@@ -212,6 +213,11 @@ func (s *workflowService) Update(ctx context.Context, in UpdateInput) (Workflow,
 	}
 	if err := validateJSONObject(in.Definition); err != nil {
 		return Workflow{}, errcode.InvalidParam(err.Error())
+	}
+	if in.Status == consts.WorkflowStatusActive {
+		if _, err := ir.ValidateDefinition(in.Definition); err != nil {
+			return Workflow{}, errcode.InvalidParam(err.Error())
+		}
 	}
 
 	row, err := dal.Get().UpdateWorkflow(ctx, gen.UpdateWorkflowParams{

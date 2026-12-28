@@ -5,9 +5,9 @@ import (
 	"errors"
 	"sync"
 
-	"github.com/richard667/forgeflow/dal/gen"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/richard667/forgeflow/dal/gen"
 )
 
 var (

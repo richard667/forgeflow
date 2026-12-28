@@ -3,11 +3,11 @@ package health
 import (
 	"net/http"
 
+	"github.com/gin-gonic/gin"
 	"github.com/richard667/forgeflow/consts/common"
 	"github.com/richard667/forgeflow/consts/errcode"
 	"github.com/richard667/forgeflow/logger"
 	"github.com/richard667/forgeflow/service"
-	"github.com/gin-gonic/gin"
 	"go.uber.org/zap"
 )
 

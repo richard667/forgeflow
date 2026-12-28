@@ -4,6 +4,7 @@ import (
 	"sync"
 
 	"github.com/richard667/forgeflow/service/health"
+	"github.com/richard667/forgeflow/service/run"
 	"github.com/richard667/forgeflow/service/workflow"
 )
 
@@ -11,6 +12,7 @@ import (
 type Registry struct {
 	Health   health.HealthService
 	Workflow workflow.WorkflowService
+	Run      run.RunService
 }
 
 var (
@@ -24,6 +26,7 @@ func Init() {
 		s = &Registry{
 			Health:   health.NewHealthService(),
 			Workflow: workflow.NewWorkflowService(),
+			Run:      run.NewRunService(),
 		}
 	})
 }

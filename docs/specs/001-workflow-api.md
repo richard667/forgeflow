@@ -1,13 +1,13 @@
 # Spec: Workflow 模板管理与健康检查 HTTP API
 
 ## Status
-Partially implemented (B1-B6 与 E1-E4 已实现并编写黑盒契约测试，待接入 PostgreSQL 环境执行验证)
+Implemented
 
 ## Scope
 本 spec 定义 forgeflow 的服务探针接口与 Workflow 模板（定义）管理 HTTP API 的可观察契约，包括路由、鉴权、请求校验、响应壳、cursor 分页与错误码语义。
 
 **不定义**：
-- Workflow 实际触发执行、DAG 节点调度与状态机流转（见 [002-workflow-execution.md](002-workflow-execution.md)）。
+- Workflow 发布为 `active` 或触发执行时的完整 `definition.steps` / DAG 静态校验、执行实例调度与状态机流转（见 [002-workflow-execution.md](002-workflow-execution.md) 与 [003-ai-dev-workflow.md](003-ai-dev-workflow.md)）。
 - 内部数据库索引实现、日志措辞与代码组织细节。
 - 多副本分布式限流与跨节点缓存失效机制（当前为单副本架构）。
 
@@ -17,10 +17,10 @@ Partially implemented (B1-B6 与 E1-E4 已实现并编写黑盒契约测试，�
 ## Behavior
 - **B1**: `GET /healthz` 无需鉴权，服务进程存活时返回 HTTP `200` 及 `{ "code": 0, "message": "ok", "request_id": "...", "data": { "status": "alive" } }`。
 - **B2**: `GET /readyz` 无需鉴权，数据库连接可用时返回 HTTP `200` 及 `data.status = "ready"`。
-- **B3**: `POST /api/v1/workflows` 携带有效 Bearer JWT 与合法 JSON 请求体（含唯一 `key`、非空 `name`、合法 `definition`）时，创建初始状态为 `draft`、版本为 `1` 的 Workflow 模板，返回 HTTP `201` 及包含 `id`、`key`、`status`、`version`、`created_at` 的 DTO。
+- **B3**: `POST /api/v1/workflows` 携带有效 Bearer JWT 与合法 JSON 请求体（含唯一 `key`、非空 `name`、`definition` 为合法 JSON 对象，草稿阶段允许空对象 `{}`）时，创建初始状态为 `draft`、版本为 `1` 的 Workflow 模板，返回 HTTP `201` 及包含 `id`、`key`、`status`、`version`、`created_at` 的 DTO。
 - **B4**: `GET /api/v1/workflows/:id` 携带有效 Bearer JWT 查询已存在模板时，返回 HTTP `200` 及完整模板 DTO（响应头与响应体均携带一致的 `request_id`）。
 - **B5**: `GET /api/v1/workflows` 支持可选过滤（`status`、`keyword`）与 keyset cursor 分页（`cursor`、`limit`），按 `(created_at DESC, id DESC)` 严格排序，返回 `items`（空结果必须为 `[]` 而非 `null`）与 `next_cursor`。
-- **B6**: `PUT /api/v1/workflows/:id` 更新模板名称、描述、状态或 `definition` 时，`version` 自增 1 并返回 HTTP `200` 与更新后的 DTO。
+- **B6**: `PUT /api/v1/workflows/:id` 更新模板名称、描述、状态或 `definition` 时，`version` 自增 1 并返回 HTTP `200` 与更新后的 DTO（当目标状态为 `active` 时，含保持 `active` 状态更新 `definition`，其 `definition` 须同时满足 [002-workflow-execution.md](002-workflow-execution.md) 与 [003-ai-dev-workflow.md](003-ai-dev-workflow.md) 的静态定义与 DAG 校验规则）。
 
 ## Errors
 - **E1**: `GET /readyz` 在数据库连接不可用时返回 HTTP `503` 及业务错误码 `100503`（Service Unavailable）。
@@ -36,10 +36,27 @@ Partially implemented (B1-B6 与 E1-E4 已实现并编写黑盒契约测试，�
   "name": "后端服务发布流程",
   "description": "代码检查 -> 单测 -> 人工审批 -> 生产发布",
   "definition": {
-    "stages": [
-      { "key": "ci", "name": "CI 检查", "type": "task" },
-      { "key": "approve", "name": "发布审批", "type": "approval", "depends_on": ["ci"] },
-      { "key": "deploy", "name": "生产部署", "type": "task", "depends_on": ["approve"] }
+    "schema_version": "v1",
+    "steps": [
+      {
+        "key": "ci",
+        "name": "CI 检查",
+        "type": "command",
+        "with": { "cmd": "make check && make test" }
+      },
+      {
+        "key": "approve",
+        "name": "发布审批",
+        "type": "approval",
+        "depends_on": ["ci"]
+      },
+      {
+        "key": "deploy",
+        "name": "生产部署",
+        "type": "command",
+        "depends_on": ["approve"],
+        "with": { "cmd": "./scripts/deploy.sh prod" }
+      }
     ]
   }
 }
@@ -50,3 +67,4 @@ Partially implemented (B1-B6 与 E1-E4 已实现并编写黑盒契约测试，�
 
 ## Related Specs
 - [002-workflow-execution.md](002-workflow-execution.md)
+- [003-ai-dev-workflow.md](003-ai-dev-workflow.md)

@@ -1,0 +1,17 @@
+{
+  "name": "命令超时流",
+  "description": "验证 timeout_sec 终止进程组",
+  "status": "active",
+  "definition": {
+    "schema_version": "v1",
+    "steps": [
+      {
+        "key": "timeout_step",
+        "name": "超时命令",
+        "type": "command",
+        "timeout_sec": 1,
+        "with": { "cmd": "sleep 10" }
+      }
+    ]
+  }
+}

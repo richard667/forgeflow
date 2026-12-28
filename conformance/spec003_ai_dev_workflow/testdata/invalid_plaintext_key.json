@@ -1,0 +1,14 @@
+{
+  "name": "非法明文密钥",
+  "description": "invalid plaintext api_key",
+  "status": "active",
+  "definition": {
+    "schema_version": "v1",
+    "models": {
+      "m1": { "provider": "anthropic", "model": "claude-sonnet-4-20250514", "api_key": "sk-ant-plain" }
+    },
+    "steps": [
+      { "key": "a", "name": "A", "type": "command", "with": { "cmd": "echo a" } }
+    ]
+  }
+}

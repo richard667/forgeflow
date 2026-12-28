@@ -1,0 +1,642 @@
+package run
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/richard667/forgeflow/consts"
+	"github.com/richard667/forgeflow/consts/errcode"
+	"github.com/richard667/forgeflow/dal"
+	"github.com/richard667/forgeflow/dal/gen"
+	"github.com/richard667/forgeflow/pkg/llm"
+	"github.com/richard667/forgeflow/service/ir"
+)
+
+const chatFormatInstruction = "\n\nWhen you have gathered enough requirement details to propose finalizing the specification, respond with a JSON object: {\"assistant_message\": \"...\", \"ready_to_complete\": true, \"draft_spec\": \"# Spec ...\"}; otherwise reply normally or with ready_to_complete=false."
+
+type chatExecutor struct{}
+
+// Execute 启动 chat 节点：生成首轮 AI 引导消息并持久化，随后将步骤置为 waiting_input（Spec 003 B3）。
+func (e *chatExecutor) Execute(ctx context.Context, ec *StepExecContext) StepExecResult {
+	cw := ec.Step.ChatWith
+	if cw == nil {
+		return StepExecResult{
+			Status:       consts.StepStatusFailed,
+			ErrorMessage: "missing chat with configuration",
+		}
+	}
+	modelCfg, ok := ec.Def.Models[cw.ModelRef]
+	if !ok {
+		return StepExecResult{
+			Status:       consts.StepStatusFailed,
+			ErrorMessage: fmt.Sprintf("model_ref %q not found", cw.ModelRef),
+		}
+	}
+
+	sysPrompt, err := ir.RenderTemplate(cw.SystemPrompt, ec.Params, ec.StepOutputs)
+	if err != nil {
+		return StepExecResult{Status: consts.StepStatusFailed, ErrorMessage: fmt.Sprintf("render system_prompt: %v", err)}
+	}
+	initPrompt := "请根据系统指令发起首轮需求澄清提问。"
+	if strings.TrimSpace(cw.InitialPrompt) != "" {
+		rendered, rErr := ir.RenderTemplate(cw.InitialPrompt, ec.Params, ec.StepOutputs)
+		if rErr != nil {
+			return StepExecResult{Status: consts.StepStatusFailed, ErrorMessage: fmt.Sprintf("render initial_prompt: %v", rErr)}
+		}
+		initPrompt = rendered
+	}
+
+	req := buildLLMRequest(modelCfg, sysPrompt+chatFormatInstruction, []llm.Message{
+		{Role: "user", Content: initPrompt},
+	}, false)
+
+	resp, err := callLLMWithRetry(ctx, ec.Step.TimeoutSec, ec.Step.Retry, req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return StepExecResult{Status: consts.StepStatusCancelled}
+		}
+		return StepExecResult{
+			Status:       consts.StepStatusFailed,
+			Stderr:       err.Error(),
+			ErrorMessage: err.Error(),
+		}
+	}
+
+	parsed := parseChatReply(resp.Content)
+	maxTurn, err := dal.Get().GetMaxChatTurn(context.Background(), gen.GetMaxChatTurnParams{
+		RunID:   ec.RunID,
+		StepKey: ec.Step.Key,
+	})
+	if err != nil {
+		return StepExecResult{Status: consts.StepStatusFailed, ErrorMessage: fmt.Sprintf("get max chat turn: %v", err)}
+	}
+
+	_, err = dal.Get().CreateChatMessage(context.Background(), gen.CreateChatMessageParams{
+		RunID:           ec.RunID,
+		StepKey:         ec.Step.Key,
+		Revision:        ec.Revision,
+		Turn:            maxTurn + 1,
+		Role:            "assistant",
+		Content:         parsed.AssistantMessage,
+		ReadyToComplete: parsed.ReadyToComplete,
+		DraftSpec:       parsed.DraftSpec,
+	})
+	if err != nil {
+		return StepExecResult{Status: consts.StepStatusFailed, ErrorMessage: fmt.Sprintf("persist initial chat message: %v", err)}
+	}
+
+	return StepExecResult{
+		Status: consts.StepStatusWaitingInput,
+		Stdout: parsed.AssistantMessage,
+	}
+}
+
+// SendChatMessage 向处于 waiting_input 的 chat 步骤提交用户消息并返回同步 AI 回复（Spec 003 B4 & E3/E4）。
+func (s *runService) SendChatMessage(ctx context.Context, runID int64, stepKey, content string) (ChatReplyDetail, error) {
+	if runID <= 0 || strings.TrimSpace(stepKey) == "" {
+		return ChatReplyDetail{}, errcode.InvalidParam("invalid run id or step key")
+	}
+
+	runRow, stepRow, def, stepDef, err := loadChatStepForInteraction(ctx, runID, stepKey)
+	if err != nil {
+		return ChatReplyDetail{}, err
+	}
+
+	// 原子抢占 waiting_input -> running，防止并发双发破坏轮次顺序。
+	if _, err := dal.Get().CompareAndSwapStepStatus(ctx, gen.CompareAndSwapStepStatusParams{
+		RunID:    runID,
+		StepKey:  stepKey,
+		Status:   int16(consts.StepStatusRunning),
+		Status_2: int16(consts.StepStatusWaitingInput),
+	}); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ChatReplyDetail{}, errcode.Conflict("chat step is not waiting for input")
+		}
+		return ChatReplyDetail{}, fmt.Errorf("cas chat step running: %w", err)
+	}
+
+	// 临时将 Run 标记为 running（不覆盖 finished_at）。
+	s.setRunRunningBestEffort(runRow)
+
+	// 保证在出错回退时，步骤与 Run 恢复保持 waiting_input，不丢失任何历史状态（Spec 003 B4/E3）。
+	revertToWaiting := func() {
+		bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, _ = dal.Get().CompareAndSwapStepStatus(bgCtx, gen.CompareAndSwapStepStatusParams{
+			RunID:    runID,
+			StepKey:  stepKey,
+			Status:   int16(consts.StepStatusWaitingInput),
+			Status_2: int16(consts.StepStatusRunning),
+		})
+		s.dispatch(runID)
+	}
+
+	history, err := dal.Get().ListChatMessages(ctx, gen.ListChatMessagesParams{
+		RunID:   runID,
+		StepKey: stepKey,
+	})
+	if err != nil {
+		revertToWaiting()
+		return ChatReplyDetail{}, fmt.Errorf("list chat messages: %w", err)
+	}
+
+	cw := stepDef.ChatWith
+	modelCfg := def.Models[cw.ModelRef]
+	params := decodeJSONMap(runRow.Params)
+	stepOutputs := loadStepOutputsMap(ctx, runID)
+
+	sysPrompt, err := ir.RenderTemplate(cw.SystemPrompt, params, stepOutputs)
+	if err != nil {
+		revertToWaiting()
+		return ChatReplyDetail{}, errcode.InvalidParam(err.Error())
+	}
+
+	llmMsgs := toLLMMessages(history)
+	llmMsgs = append(llmMsgs, llm.Message{Role: "user", Content: content})
+
+	req := buildLLMRequest(modelCfg, sysPrompt+chatFormatInstruction, llmMsgs, false)
+	resp, err := callLLMWithRetry(ctx, stepDef.TimeoutSec, stepDef.Retry, req)
+	if err != nil {
+		revertToWaiting()
+		return ChatReplyDetail{}, mapSyncLLMError(err)
+	}
+
+	parsed := parseChatReply(resp.Content)
+	maxTurn, err := dal.Get().GetMaxChatTurn(ctx, gen.GetMaxChatTurnParams{
+		RunID:   runID,
+		StepKey: stepKey,
+	})
+	if err != nil {
+		revertToWaiting()
+		return ChatReplyDetail{}, fmt.Errorf("get max chat turn: %w", err)
+	}
+
+	userTurn := maxTurn + 1
+	assistantTurn := maxTurn + 2
+
+	err = dal.WithTx(ctx, func(q gen.Querier) error {
+		if _, txErr := q.CreateChatMessage(ctx, gen.CreateChatMessageParams{
+			RunID:           runID,
+			StepKey:         stepKey,
+			Revision:        stepRow.Revision,
+			Turn:            userTurn,
+			Role:            "user",
+			Content:         content,
+			ReadyToComplete: false,
+			DraftSpec:       nil,
+		}); txErr != nil {
+			return fmt.Errorf("insert user chat message: %w", txErr)
+		}
+		if _, txErr := q.CreateChatMessage(ctx, gen.CreateChatMessageParams{
+			RunID:           runID,
+			StepKey:         stepKey,
+			Revision:        stepRow.Revision,
+			Turn:            assistantTurn,
+			Role:            "assistant",
+			Content:         parsed.AssistantMessage,
+			ReadyToComplete: parsed.ReadyToComplete,
+			DraftSpec:       parsed.DraftSpec,
+		}); txErr != nil {
+			return fmt.Errorf("insert assistant chat message: %w", txErr)
+		}
+		if _, txErr := q.UpdateStepRunState(ctx, gen.UpdateStepRunStateParams{
+			RunID:        runID,
+			StepKey:      stepKey,
+			Status:       int16(consts.StepStatusWaitingInput),
+			Revision:     stepRow.Revision,
+			Attempt:      maxInt32(stepRow.Attempt, 1),
+			ExitCode:     nil,
+			Output:       stepRow.Output,
+			ErrorMessage: nil,
+			StartedAt:    stepRow.StartedAt,
+			FinishedAt:   nil,
+		}); txErr != nil {
+			return fmt.Errorf("restore chat step waiting_input: %w", txErr)
+		}
+		return nil
+	})
+	if err != nil {
+		revertToWaiting()
+		return ChatReplyDetail{}, err
+	}
+
+	s.dispatch(runID)
+
+	return ChatReplyDetail{
+		Turn:             assistantTurn,
+		Revision:         stepRow.Revision,
+		AssistantMessage: parsed.AssistantMessage,
+		ReadyToComplete:  parsed.ReadyToComplete,
+		DraftSpec:        parsed.DraftSpec,
+	}, nil
+}
+
+// ConfirmChatStep 执行双向定稿：按三级优先级确定最终 Spec 内容并落盘、发布输出并恢复下游调度（Spec 003 B5）。
+func (s *runService) ConfirmChatStep(ctx context.Context, runID int64, stepKey, specContent string) (ChatConfirmDetail, error) {
+	if runID <= 0 || strings.TrimSpace(stepKey) == "" {
+		return ChatConfirmDetail{}, errcode.InvalidParam("invalid run id or step key")
+	}
+
+	runRow, stepRow, def, stepDef, err := loadChatStepForInteraction(ctx, runID, stepKey)
+	if err != nil {
+		return ChatConfirmDetail{}, err
+	}
+
+	if _, err := dal.Get().CompareAndSwapStepStatus(ctx, gen.CompareAndSwapStepStatusParams{
+		RunID:    runID,
+		StepKey:  stepKey,
+		Status:   int16(consts.StepStatusRunning),
+		Status_2: int16(consts.StepStatusWaitingInput),
+	}); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ChatConfirmDetail{}, errcode.Conflict("chat step is not waiting for input")
+		}
+		return ChatConfirmDetail{}, fmt.Errorf("cas chat step confirm: %w", err)
+	}
+
+	s.setRunRunningBestEffort(runRow)
+
+	revertToWaiting := func() {
+		bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, _ = dal.Get().CompareAndSwapStepStatus(bgCtx, gen.CompareAndSwapStepStatusParams{
+			RunID:    runID,
+			StepKey:  stepKey,
+			Status:   int16(consts.StepStatusWaitingInput),
+			Status_2: int16(consts.StepStatusRunning),
+		})
+		s.dispatch(runID)
+	}
+
+	cw := stepDef.ChatWith
+	params := decodeJSONMap(runRow.Params)
+	stepOutputs := loadStepOutputsMap(ctx, runID)
+
+	// Spec 003 B5 三级优先级：
+	// ① 请求体提供非空 spec_content；
+	// ② 当前修订最新轮次已生成 draft_spec；
+	// ③ 调用 with.model_ref 基于完整对话历史汇总生成。
+	finalSpec := strings.TrimSpace(specContent)
+	if finalSpec == "" {
+		draftPtr, dErr := dal.Get().GetLatestDraftSpec(ctx, gen.GetLatestDraftSpecParams{
+			RunID:    runID,
+			StepKey:  stepKey,
+			Revision: stepRow.Revision,
+		})
+		if dErr == nil && draftPtr != nil && strings.TrimSpace(*draftPtr) != "" {
+			finalSpec = *draftPtr
+		}
+	}
+	if finalSpec == "" {
+		history, hErr := dal.Get().ListChatMessages(ctx, gen.ListChatMessagesParams{
+			RunID:   runID,
+			StepKey: stepKey,
+		})
+		if hErr != nil {
+			revertToWaiting()
+			return ChatConfirmDetail{}, fmt.Errorf("list chat messages for confirm: %w", hErr)
+		}
+		sysPrompt, rErr := ir.RenderTemplate(cw.SystemPrompt, params, stepOutputs)
+		if rErr != nil {
+			revertToWaiting()
+			return ChatConfirmDetail{}, errcode.InvalidParam(rErr.Error())
+		}
+		msgs := toLLMMessages(history)
+		msgs = append(msgs, llm.Message{
+			Role:    "user",
+			Content: "请立即基于以上全部对话历史与评审意见，输出最终完整定稿的 Markdown Spec 文档正文。",
+		})
+		modelCfg := def.Models[cw.ModelRef]
+		resp, lErr := callLLMWithRetry(ctx, stepDef.TimeoutSec, stepDef.Retry, buildLLMRequest(modelCfg, sysPrompt, msgs, false))
+		if lErr != nil {
+			revertToWaiting()
+			return ChatConfirmDetail{}, mapSyncLLMError(lErr)
+		}
+		parsed := parseChatReply(resp.Content)
+		if parsed.DraftSpec != nil && strings.TrimSpace(*parsed.DraftSpec) != "" {
+			finalSpec = *parsed.DraftSpec
+		} else {
+			finalSpec = parsed.AssistantMessage
+		}
+	}
+
+	renderedOutFile, err := ir.RenderTemplate(cw.OutputFile, params, stepOutputs)
+	if err != nil {
+		revertToWaiting()
+		return ChatConfirmDetail{}, errcode.InvalidParam(err.Error())
+	}
+	fullPath, cleanedRel, err := ir.ResolveWorkspacePath(runRow.WorkspaceDir, renderedOutFile)
+	if err != nil {
+		revertToWaiting()
+		return ChatConfirmDetail{}, errcode.InvalidParam(err.Error())
+	}
+	if err := os.MkdirAll(filepath.Dir(fullPath), 0o750); err != nil {
+		revertToWaiting()
+		return ChatConfirmDetail{}, fmt.Errorf("mkdir for spec output: %w", err)
+	}
+	if err := os.WriteFile(fullPath, []byte(finalSpec), 0o600); err != nil {
+		revertToWaiting()
+		return ChatConfirmDetail{}, fmt.Errorf("write spec output file: %w", err)
+	}
+
+	outputs, artifacts, err := extractStepOutputs(stepDef, runRow.WorkspaceDir, params, stepOutputs, "", map[string]any{})
+	if err != nil {
+		revertToWaiting()
+		return ChatConfirmDetail{}, errcode.InvalidParam(err.Error())
+	}
+	if len(artifacts) == 0 {
+		artifacts = []string{cleanedRel}
+	}
+
+	now := time.Now().UTC()
+	outBytes, _ := json.Marshal(nonNilMap(outputs))
+	artBytes, _ := json.Marshal(nonNilSlice(artifacts))
+
+	if _, err := dal.Get().UpdateStepRunState(ctx, gen.UpdateStepRunStateParams{
+		RunID:        runID,
+		StepKey:      stepKey,
+		Status:       int16(consts.StepStatusSucceeded),
+		Revision:     stepRow.Revision,
+		Attempt:      maxInt32(stepRow.Attempt, 1),
+		ExitCode:     nil,
+		Output:       outBytes,
+		ErrorMessage: nil,
+		StartedAt:    stepRow.StartedAt,
+		FinishedAt:   &now,
+	}); err != nil {
+		return ChatConfirmDetail{}, fmt.Errorf("mark chat step succeeded: %w", err)
+	}
+
+	_, _ = dal.Get().UpsertStepAttempt(ctx, gen.UpsertStepAttemptParams{
+		RunID:        runID,
+		StepKey:      stepKey,
+		Revision:     stepRow.Revision,
+		Attempt:      maxInt32(stepRow.Attempt, 1),
+		Status:       int16(consts.StepStatusSucceeded),
+		Stdout:       fmt.Sprintf("confirmed spec written to %s\n", cleanedRel),
+		Stderr:       "",
+		ExitCode:     nil,
+		Artifacts:    artBytes,
+		Outputs:      outBytes,
+		ErrorMessage: nil,
+		StartedAt:    derefTime(stepRow.StartedAt, now),
+		FinishedAt:   &now,
+	})
+
+	// 同步唤醒调度器触发下游节点（如 review_spec）。
+	s.dispatch(runID)
+
+	return ChatConfirmDetail{
+		StepKey:  stepKey,
+		Revision: stepRow.Revision,
+		Status:   consts.StepStatusSucceeded.String(),
+		Outputs:  outputs,
+	}, nil
+}
+
+// ListChatMessages 按时间正序返回 chat 步骤全部历史对话（Spec 003 B6）。
+func (s *runService) ListChatMessages(ctx context.Context, runID int64, stepKey string) ([]ChatMessageDetail, error) {
+	if runID <= 0 || strings.TrimSpace(stepKey) == "" {
+		return nil, errcode.InvalidParam("invalid run id or step key")
+	}
+	stepRow, err := dal.Get().GetStepRun(ctx, gen.GetStepRunParams{
+		RunID:   runID,
+		StepKey: stepKey,
+	})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, errcode.NotFound("step run not found")
+		}
+		return nil, fmt.Errorf("get step run %d/%s: %w", runID, stepKey, err)
+	}
+	if stepRow.StepType != consts.StepTypeChat {
+		return nil, errcode.Conflict("step is not a chat step")
+	}
+
+	rows, err := dal.Get().ListChatMessages(ctx, gen.ListChatMessagesParams{
+		RunID:   runID,
+		StepKey: stepKey,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("list chat messages %d/%s: %w", runID, stepKey, err)
+	}
+
+	out := make([]ChatMessageDetail, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, ChatMessageDetail{
+			Revision:        r.Revision,
+			Turn:            r.Turn,
+			Role:            r.Role,
+			Content:         r.Content,
+			ReadyToComplete: r.ReadyToComplete,
+			DraftSpec:       r.DraftSpec,
+			CreatedAt:       r.CreatedAt,
+		})
+	}
+	return out, nil
+}
+
+func loadChatStepForInteraction(ctx context.Context, runID int64, stepKey string) (gen.WorkflowRun, gen.WorkflowStepRun, *ir.Definition, *ir.StepDef, error) {
+	runRow, err := dal.Get().GetRunByID(ctx, runID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return gen.WorkflowRun{}, gen.WorkflowStepRun{}, nil, nil, errcode.NotFound("run not found")
+		}
+		return gen.WorkflowRun{}, gen.WorkflowStepRun{}, nil, nil, fmt.Errorf("get run %d: %w", runID, err)
+	}
+	stepRow, err := dal.Get().GetStepRun(ctx, gen.GetStepRunParams{
+		RunID:   runID,
+		StepKey: stepKey,
+	})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return gen.WorkflowRun{}, gen.WorkflowStepRun{}, nil, nil, errcode.NotFound("step run not found")
+		}
+		return gen.WorkflowRun{}, gen.WorkflowStepRun{}, nil, nil, fmt.Errorf("get step run %d/%s: %w", runID, stepKey, err)
+	}
+	if consts.RunStatus(runRow.Status).IsTerminal() {
+		return gen.WorkflowRun{}, gen.WorkflowStepRun{}, nil, nil, errcode.Conflict("run is already in terminal state")
+	}
+	if stepRow.StepType != consts.StepTypeChat || consts.StepStatus(stepRow.Status) != consts.StepStatusWaitingInput {
+		return gen.WorkflowRun{}, gen.WorkflowStepRun{}, nil, nil, errcode.Conflict("step is not a chat step waiting for input")
+	}
+
+	def, err := ir.ValidateDefinition(runRow.DefinitionSnapshot)
+	if err != nil {
+		return gen.WorkflowRun{}, gen.WorkflowStepRun{}, nil, nil, fmt.Errorf("parse run definition snapshot: %w", err)
+	}
+	stepDef, ok := def.StepMap[stepKey]
+	if !ok || stepDef.ChatWith == nil {
+		return gen.WorkflowRun{}, gen.WorkflowStepRun{}, nil, nil, errcode.NotFound("step definition not found")
+	}
+	return runRow, stepRow, def, stepDef, nil
+}
+
+func (s *runService) setRunRunningBestEffort(runRow gen.WorkflowRun) {
+	bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	now := time.Now().UTC()
+	_, _ = dal.Get().UpdateRunState(bgCtx, gen.UpdateRunStateParams{
+		ID:           runRow.ID,
+		Status:       int16(consts.RunStatusRunning),
+		Outputs:      runRow.Outputs,
+		ErrorMessage: runRow.ErrorMessage,
+		StartedAt:    &now,
+		FinishedAt:   nil,
+	})
+}
+
+func loadStepOutputsMap(ctx context.Context, runID int64) map[string]map[string]any {
+	steps, err := dal.Get().ListStepRunsByRunID(ctx, runID)
+	if err != nil {
+		return map[string]map[string]any{}
+	}
+	m := make(map[string]map[string]any, len(steps))
+	for _, st := range steps {
+		m[st.StepKey] = decodeJSONMap(st.Output)
+	}
+	return m
+}
+
+func toLLMMessages(rows []gen.WorkflowChatMessage) []llm.Message {
+	msgs := make([]llm.Message, 0, len(rows))
+	for _, r := range rows {
+		switch r.Role {
+		case "assistant":
+			msgs = append(msgs, llm.Message{Role: "assistant", Content: r.Content})
+		case "review_feedback":
+			msgs = append(msgs, llm.Message{Role: "user", Content: "[Spec Review Feedback]: " + r.Content})
+		default:
+			msgs = append(msgs, llm.Message{Role: "user", Content: r.Content})
+		}
+	}
+	return msgs
+}
+
+type parsedChatReply struct {
+	AssistantMessage string
+	ReadyToComplete  bool
+	DraftSpec        *string
+}
+
+func parseChatReply(raw string) parsedChatReply {
+	candidate := stripMarkdownCodeFence(strings.TrimSpace(raw))
+	var structured struct {
+		AssistantMessage string `json:"assistant_message"`
+		ReadyToComplete  bool   `json:"ready_to_complete"`
+		DraftSpec        string `json:"draft_spec"`
+	}
+	if err := json.Unmarshal([]byte(candidate), &structured); err == nil && strings.TrimSpace(structured.AssistantMessage) != "" {
+		var draftPtr *string
+		if structured.ReadyToComplete && strings.TrimSpace(structured.DraftSpec) != "" {
+			d := structured.DraftSpec
+			draftPtr = &d
+		}
+		return parsedChatReply{
+			AssistantMessage: structured.AssistantMessage,
+			ReadyToComplete:  structured.ReadyToComplete,
+			DraftSpec:        draftPtr,
+		}
+	}
+	return parsedChatReply{
+		AssistantMessage: strings.TrimSpace(raw),
+		ReadyToComplete:  false,
+		DraftSpec:        nil,
+	}
+}
+
+func stripMarkdownCodeFence(s string) string {
+	trimmed := strings.TrimSpace(s)
+	if !strings.HasPrefix(trimmed, "```") {
+		return trimmed
+	}
+	lines := strings.Split(trimmed, "\n")
+	if len(lines) < 3 {
+		return trimmed
+	}
+	if strings.TrimSpace(lines[len(lines)-1]) == "```" {
+		return strings.TrimSpace(strings.Join(lines[1:len(lines)-1], "\n"))
+	}
+	return trimmed
+}
+
+func buildLLMRequest(cfg ir.ModelConfig, system string, msgs []llm.Message, jsonMode bool) llm.Request {
+	return llm.Request{
+		Provider:    cfg.Provider,
+		Model:       cfg.Model,
+		BaseURL:     cfg.BaseURL,
+		APIKeyEnv:   cfg.APIKeyEnv,
+		System:      system,
+		Messages:    msgs,
+		Temperature: cfg.Temperature,
+		MaxTokens:   cfg.MaxTokens,
+		JSONMode:    jsonMode,
+	}
+}
+
+func callLLMWithRetry(parentCtx context.Context, timeoutSec *int, retry *ir.RetryPolicy, req llm.Request) (llm.Response, error) {
+	maxRetries := 0
+	interval := time.Duration(0)
+	if retry != nil {
+		maxRetries = retry.Limit
+		interval = time.Duration(retry.IntervalSec) * time.Second
+	}
+
+	var lastErr error
+	for attempt := 0; attempt <= maxRetries; attempt++ {
+		if parentCtx.Err() != nil {
+			return llm.Response{}, parentCtx.Err()
+		}
+		if attempt > 0 && interval > 0 {
+			timer := time.NewTimer(interval)
+			select {
+			case <-parentCtx.Done():
+				timer.Stop()
+				return llm.Response{}, parentCtx.Err()
+			case <-timer.C:
+			}
+		}
+
+		callCtx := parentCtx
+		var cancel context.CancelFunc
+		if timeoutSec != nil && *timeoutSec > 0 {
+			callCtx, cancel = context.WithTimeout(parentCtx, time.Duration(*timeoutSec)*time.Second)
+		}
+		resp, err := llm.Get().Chat(callCtx, req)
+		if cancel != nil {
+			cancel()
+		}
+		if err == nil {
+			return resp, nil
+		}
+		lastErr = err
+
+		var missingKey *llm.MissingAPIKeyError
+		if errors.As(err, &missingKey) {
+			return llm.Response{}, err
+		}
+		var upErr *llm.UpstreamError
+		if errors.As(err, &upErr) && !upErr.Transient {
+			return llm.Response{}, err
+		}
+	}
+	return llm.Response{}, lastErr
+}
+
+func mapSyncLLMError(err error) error {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return errcode.GatewayTimeout("model request timed out", err)
+	}
+	var upErr *llm.UpstreamError
+	if errors.As(err, &upErr) && upErr.Timeout {
+		return errcode.GatewayTimeout("model request timed out", err)
+	}
+	return errcode.ServiceUnavailable("model service unavailable: "+err.Error(), err)
+}

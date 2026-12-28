@@ -1,0 +1,17 @@
+{
+  "name": "非法路径穿越",
+  "description": "traversal",
+  "status": "active",
+  "definition": {
+    "schema_version": "v1",
+    "steps": [
+      {
+        "key": "a",
+        "name": "A",
+        "type": "command",
+        "with": { "cmd": "echo a" },
+        "outputs": { "bad": { "from": "file", "path": "../escape.txt" } }
+      }
+    ]
+  }
+}

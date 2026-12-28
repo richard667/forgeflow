@@ -1,0 +1,6 @@
+{
+  "key": "spec002-parallel-approval",
+  "name": "Spec 002 并行审批发布流",
+  "description": "prep -> (branch_a || gate) -> final",
+  "definition": {}
+}

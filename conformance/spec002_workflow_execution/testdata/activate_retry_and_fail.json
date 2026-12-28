@@ -1,0 +1,36 @@
+{
+  "name": "重试与失败跳过流",
+  "description": "flaky succeeds on retry, missing artifact fails and skips downstream",
+  "status": "active",
+  "definition": {
+    "schema_version": "v1",
+    "steps": [
+      {
+        "key": "flaky",
+        "name": "首次失败重试成功",
+        "type": "command",
+        "retry": { "limit": 1, "interval_sec": 0 },
+        "with": {
+          "cmd": "if [ ! -f .retried ]; then touch .retried; echo first-fail >&2; exit 1; fi; echo second-ok"
+        }
+      },
+      {
+        "key": "missing_artifact",
+        "name": "缺失必填产物",
+        "type": "command",
+        "depends_on": ["flaky"],
+        "with": { "cmd": "echo no-file-created" },
+        "outputs": {
+          "must_exist": { "from": "file", "path": "artifacts/never.txt" }
+        }
+      },
+      {
+        "key": "downstream_skipped",
+        "name": "下游应被跳过",
+        "type": "command",
+        "depends_on": ["missing_artifact"],
+        "with": { "cmd": "echo should-not-run" }
+      }
+    ]
+  }
+}

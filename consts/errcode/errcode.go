@@ -48,7 +48,7 @@ func Wrap(code, httpStatus int, msg string, err error) *Error {
 	return &Error{Code: code, HTTPStatus: httpStatus, Message: msg, Err: err}
 }
 
-// 预定义常用业务错误构造函数。
+// InvalidParam 返回参数校验失败错误。
 func InvalidParam(msg string) *Error {
 	return New(CodeInvalidParam, http.StatusBadRequest, msg)
 }
@@ -68,9 +68,14 @@ func Conflict(msg string) *Error {
 	return New(CodeConflict, http.StatusConflict, msg)
 }
 
-// ServiceUnavailable 返回服务未就绪错误。
+// ServiceUnavailable 返回服务未就绪或上游不可用错误。
 func ServiceUnavailable(msg string, err error) *Error {
 	return Wrap(CodeServiceUnavailable, http.StatusServiceUnavailable, msg, err)
+}
+
+// GatewayTimeout 返回上游调用超时错误。
+func GatewayTimeout(msg string, err error) *Error {
+	return Wrap(CodeGatewayTimeout, http.StatusGatewayTimeout, msg, err)
 }
 
 // FromError 从任意 error 提取业务错误；非业务错误统一映射为 500 内部错误。

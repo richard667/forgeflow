@@ -11,23 +11,74 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/jackc/pgx/v5"
 )
+
+// ServerOptions 定义启动独立 forgeflow 黑盒测试进程的可选配置。
+type ServerOptions struct {
+	DBDSN             string
+	Env               []string
+	WorkDir           string
+	RequestTimeoutSec int
+	WriteTimeoutSec   int
+}
 
 // ServerInstance 表示一次黑盒契约测试拉起的独立 forgeflow 进程。
 type ServerInstance struct {
 	BaseURL   string
 	JWTSecret string
 	Client    *http.Client
+	WorkDir   string
+
+	cmd      *exec.Cmd
+	cancel   context.CancelFunc
+	logs     *bytes.Buffer
+	stopOnce sync.Once
+	exited   chan struct{}
 }
 
-// StartServer 编译并启动独立 forgeflow 服务进程；缺少 TEST_DATABASE_URL 时显式失败（不静默跳过）。
-func StartServer(t *testing.T, dbDSN string) *ServerInstance {
-	t.Helper()
+var (
+	buildOnce sync.Once
+	builtBin  string
+	buildErr  error
+)
 
+func ensureServerBinary(t *testing.T) string {
+	t.Helper()
+	buildOnce.Do(func() {
+		rootDir := findRepoRoot(t)
+		dir, err := os.MkdirTemp("", "forgeflow-conformance-bin-*")
+		if err != nil {
+			buildErr = err
+			return
+		}
+		binPath := filepath.Join(dir, "forgeflow-server")
+		buildCtx, buildCancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer buildCancel()
+
+		buildCmd := exec.CommandContext(buildCtx, "go", "build", "-o", binPath, "./cmd/server")
+		buildCmd.Dir = rootDir
+		if out, err := buildCmd.CombinedOutput(); err != nil {
+			buildErr = fmt.Errorf("build forgeflow-server failed: %w\n%s", err, string(out))
+			return
+		}
+		builtBin = binPath
+	})
+	if buildErr != nil {
+		t.Fatalf("%v", buildErr)
+	}
+	return builtBin
+}
+
+// ResetDB 获取跨进程文件锁并清空测试数据库中的业务表数据，保证多包并发跑 conformance 时互不污染。
+func ResetDB(t *testing.T, dbDSN string) {
+	t.Helper()
 	if dbDSN == "" {
 		dbDSN = os.Getenv("TEST_DATABASE_URL")
 	}
@@ -35,28 +86,95 @@ func StartServer(t *testing.T, dbDSN string) *ServerInstance {
 		t.Fatalf("TEST_DATABASE_URL is required for conformance tests (never silently skip)")
 	}
 
-	rootDir := findRepoRoot(t)
-	tmpDir := t.TempDir()
-	binPath := filepath.Join(tmpDir, "forgeflow-server")
+	lockPath := filepath.Join(os.TempDir(), "forgeflow-conformance-db.lock")
+	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatalf("open conformance db lock file: %v", err)
+	}
+	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX); err != nil {
+		_ = lockFile.Close()
+		t.Fatalf("acquire conformance db lock: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN) // 释放跨进程测试库锁
+		_ = lockFile.Close()                                   // 关闭锁文件句柄
+	})
 
-	buildCtx, buildCancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer buildCancel()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
 
-	buildCmd := exec.CommandContext(buildCtx, "go", "build", "-o", binPath, "./cmd/server")
-	buildCmd.Dir = rootDir
-	if out, err := buildCmd.CombinedOutput(); err != nil {
-		t.Fatalf("build forgeflow-server failed: %v\n%s", err, string(out))
+	conn, err := pgx.Connect(ctx, dbDSN)
+	if err != nil {
+		t.Fatalf("connect test database for reset: %v", err)
+	}
+	defer func() { _ = conn.Close(context.Background()) }() // 测试清理连接
+
+	tables := []string{
+		"workflow_chat_messages",
+		"workflow_step_attempts",
+		"workflow_step_runs",
+		"workflow_runs",
+		"workflows",
+	}
+	for _, tbl := range tables {
+		var exists bool
+		if err := conn.QueryRow(ctx,
+			"SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = 'public' AND table_name = $1)",
+			tbl,
+		).Scan(&exists); err != nil {
+			t.Fatalf("check table %s existence: %v", tbl, err)
+		}
+		if exists {
+			if _, err := conn.Exec(ctx, "TRUNCATE TABLE "+tbl+" RESTART IDENTITY CASCADE"); err != nil {
+				t.Fatalf("truncate table %s: %v", tbl, err)
+			}
+		}
+	}
+}
+
+// StartServer 编译并启动独立 forgeflow 服务进程；缺少 TEST_DATABASE_URL 时显式失败（不静默跳过）。
+func StartServer(t *testing.T, dbDSN string) *ServerInstance {
+	t.Helper()
+	return StartServerWithOptions(t, ServerOptions{DBDSN: dbDSN})
+}
+
+// StartServerWithOptions 使用扩展选项启动独立 forgeflow 服务进程。
+func StartServerWithOptions(t *testing.T, opts ServerOptions) *ServerInstance {
+	t.Helper()
+
+	dbDSN := opts.DBDSN
+	if dbDSN == "" {
+		dbDSN = os.Getenv("TEST_DATABASE_URL")
+	}
+	if dbDSN == "" {
+		t.Fatalf("TEST_DATABASE_URL is required for conformance tests (never silently skip)")
+	}
+
+	binPath := ensureServerBinary(t)
+
+	workDir := opts.WorkDir
+	if workDir == "" {
+		workDir = t.TempDir()
+	}
+
+	reqTimeout := opts.RequestTimeoutSec
+	if reqTimeout <= 0 {
+		reqTimeout = 20
+	}
+	writeTimeout := opts.WriteTimeoutSec
+	if writeTimeout <= 0 {
+		writeTimeout = 30
 	}
 
 	addr := pickFreeAddr(t)
 	jwtSecret := "conformance-test-secret"
-	cfgPath := filepath.Join(tmpDir, "config.yaml")
+	cfgPath := filepath.Join(workDir, fmt.Sprintf("config-%d.yaml", time.Now().UnixNano()))
 	cfgContent := fmt.Sprintf(`env: dev
 server:
   addr: %q
-  read_timeout_sec: 10
-  write_timeout_sec: 10
-  request_timeout_sec: 10
+  read_timeout_sec: 15
+  write_timeout_sec: %d
+  request_timeout_sec: %d
   shutdown_timeout_sec: 5
   rate_limit_rps: 500
   rate_limit_burst: 500
@@ -67,14 +185,15 @@ auth:
   jwt_secret: %q
   jwt_issuer: "forgeflow"
   jwt_ttl_hours: 1
-`, addr, dbDSN, jwtSecret)
+`, addr, writeTimeout, reqTimeout, dbDSN, jwtSecret)
 	if err := os.WriteFile(cfgPath, []byte(cfgContent), 0o600); err != nil {
 		t.Fatalf("write temp config: %v", err)
 	}
 
 	runCtx, runCancel := context.WithCancel(context.Background())
 	cmd := exec.CommandContext(runCtx, binPath, "-config", cfgPath)
-	cmd.Dir = tmpDir
+	cmd.Dir = workDir
+	cmd.Env = append(os.Environ(), opts.Env...)
 	var logs bytes.Buffer
 	cmd.Stdout = &logs
 	cmd.Stderr = &logs
@@ -83,21 +202,52 @@ auth:
 		t.Fatalf("start forgeflow-server: %v", err)
 	}
 
-	t.Cleanup(func() {
-		runCancel()
-		_ = cmd.Wait() // 清理子进程，退出码忽略
-		if t.Failed() {
-			t.Logf("server logs:\n%s", logs.String())
-		}
-	})
+	exited := make(chan struct{})
+	go func() {
+		_ = cmd.Wait() // 等待进程退出
+		close(exited)
+	}()
 
 	inst := &ServerInstance{
 		BaseURL:   "http://" + addr,
 		JWTSecret: jwtSecret,
-		Client:    &http.Client{Timeout: 5 * time.Second},
+		Client:    &http.Client{Timeout: time.Duration(writeTimeout) * time.Second},
+		WorkDir:   workDir,
+		cmd:       cmd,
+		cancel:    runCancel,
+		logs:      &logs,
+		exited:    exited,
 	}
+
+	t.Cleanup(func() {
+		inst.Stop()
+		if t.Failed() {
+			t.Logf("server logs:\n%s", inst.logs.String())
+		}
+	})
+
 	waitHealthy(t, inst.BaseURL)
 	return inst
+}
+
+// Stop 优雅停止服务进程，便于测试进程重启与恢复契约。
+func (s *ServerInstance) Stop() {
+	s.stopOnce.Do(func() {
+		if s.cmd != nil && s.cmd.Process != nil {
+			_ = s.cmd.Process.Signal(syscall.SIGTERM) // 通知优雅关闭
+		}
+		select {
+		case <-s.exited:
+		case <-time.After(5 * time.Second):
+			s.cancel()
+			<-s.exited
+		}
+	})
+}
+
+// Logs 返回当前测试进程采集的标准输出与错误日志。
+func (s *ServerInstance) Logs() string {
+	return s.logs.String()
 }
 
 // SignToken 为黑盒测试签发有效 Bearer JWT。
@@ -119,7 +269,7 @@ func (s *ServerInstance) SignToken(t *testing.T, userID string) string {
 	return signed
 }
 
-// DoJSON 发送 HTTP 请求并解析响应体。
+// DoJSON 发送 HTTP JSON 请求并读取原始响应体。
 func (s *ServerInstance) DoJSON(t *testing.T, method, path, token string, body []byte) (int, http.Header, []byte) {
 	t.Helper()
 	var r io.Reader

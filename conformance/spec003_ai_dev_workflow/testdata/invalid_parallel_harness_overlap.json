@@ -1,0 +1,12 @@
+{
+  "name": "并行 harness 路径重叠",
+  "description": "overlapping write_paths",
+  "status": "active",
+  "definition": {
+    "schema_version": "v1",
+    "steps": [
+      { "key": "h1", "name": "H1", "type": "harness", "with": { "provider": "claude", "write_paths": ["cmd/"], "prompt": "p1" } },
+      { "key": "h2", "name": "H2", "type": "harness", "with": { "provider": "codex", "write_paths": ["cmd/server/"], "prompt": "p2" } }
+    ]
+  }
+}

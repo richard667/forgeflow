@@ -1,6 +1,7 @@
 package spec001_workflow_api_test
 
 import (
+	"bytes"
 	"fmt"
 	"net/http"
 	"os"
@@ -113,6 +114,7 @@ func TestSpec001_E2_Unauthorized(t *testing.T) {
 }
 
 func TestSpec001_E3_InvalidInputFixtures(t *testing.T) {
+	harness.ResetDB(t, "")
 	srv := harness.StartServer(t, "")
 	token := srv.SignToken(t, "tester")
 
@@ -140,10 +142,20 @@ func TestSpec001_E3_InvalidInputFixtures(t *testing.T) {
 }
 
 func TestSpec001_B3_B4_B5_B6_E4_WorkflowCRUDLifecycle(t *testing.T) {
+	harness.ResetDB(t, "")
 	srv := harness.StartServer(t, "")
 	token := srv.SignToken(t, "release-bot")
 
-	// B3: 创建模板
+	// B5: 空结果必须返回 [] 而非 null
+	emptyStatus, _, emptyRaw := srv.DoJSON(t, http.MethodGet, "/api/v1/workflows?keyword=non-existent-kw", token, nil)
+	if emptyStatus != http.StatusOK {
+		t.Fatalf("[B5] expected 200 on empty list, got %d: %s", emptyStatus, string(emptyRaw))
+	}
+	if !bytes.Contains(emptyRaw, []byte(`"items":[]`)) {
+		t.Fatalf("[B5] expected empty items as [], got %s", string(emptyRaw))
+	}
+
+	// B3: 创建第一条模板
 	t.Run("B3_create", func(t *testing.T) {
 		_ = struct{ spec string }{spec: "B3"}
 	})
@@ -157,6 +169,14 @@ func TestSpec001_B3_B4_B5_B6_E4_WorkflowCRUDLifecycle(t *testing.T) {
 	if created.Data.ID <= 0 || created.Data.Status != "draft" || created.Data.Version != 1 {
 		t.Fatalf("[B3] unexpected created workflow: %+v", created.Data)
 	}
+
+	// 创建第二条模板以验证 cursor 分页顺序
+	secondStatus, _, secondRaw := srv.DoJSON(t, http.MethodPost, "/api/v1/workflows", token, readFixture(t, "create_valid_second.json"))
+	if secondStatus != http.StatusCreated {
+		t.Fatalf("[B3] expected 201 for second workflow, got %d: %s", secondStatus, string(secondRaw))
+	}
+	var second apiEnvelope[workflowDTO]
+	harness.MustDecodeJSON(t, secondRaw, &second)
 
 	// E4: 重复 key 返回 409 + 100409
 	dupStatus, _, dupRaw := srv.DoJSON(t, http.MethodPost, "/api/v1/workflows", token, createBody)
@@ -192,6 +212,17 @@ func TestSpec001_B3_B4_B5_B6_E4_WorkflowCRUDLifecycle(t *testing.T) {
 		t.Fatalf("[E4] expected code 100404, got %d", nfEnv.Code)
 	}
 
+	// E4: 更新不存在的 ID 返回 404 + 100404
+	updNFStatus, _, updNFRaw := srv.DoJSON(t, http.MethodPut, "/api/v1/workflows/999999999", token, readFixture(t, "update_valid.json"))
+	if updNFStatus != http.StatusNotFound {
+		t.Fatalf("[E4] expected 404 on PUT unknown id, got %d: %s", updNFStatus, string(updNFRaw))
+	}
+	var updNFEnv apiEnvelope[any]
+	harness.MustDecodeJSON(t, updNFRaw, &updNFEnv)
+	if updNFEnv.Code != 100404 {
+		t.Fatalf("[E4] expected code 100404 on PUT unknown id, got %d", updNFEnv.Code)
+	}
+
 	// B6: 更新模板并自增版本号
 	updStatus, _, updRaw := srv.DoJSON(t, http.MethodPut, idPath, token, readFixture(t, "update_valid.json"))
 	if updStatus != http.StatusOK {
@@ -203,15 +234,35 @@ func TestSpec001_B3_B4_B5_B6_E4_WorkflowCRUDLifecycle(t *testing.T) {
 		t.Fatalf("[B6] expected version=2 status=active, got %+v", updated.Data)
 	}
 
-	// B5: 列表过滤与游标分页
-	listStatus, _, listRaw := srv.DoJSON(t, http.MethodGet, "/api/v1/workflows?status=active&limit=10", token, nil)
-	if listStatus != http.StatusOK {
-		t.Fatalf("[B5] expected 200, got %d: %s", listStatus, string(listRaw))
+	// B5: 状态过滤 + cursor 游标分页按 (created_at DESC, id DESC) 严格排序
+	page1Status, _, page1Raw := srv.DoJSON(t, http.MethodGet, "/api/v1/workflows?limit=1", token, nil)
+	if page1Status != http.StatusOK {
+		t.Fatalf("[B5] expected 200 on page1, got %d: %s", page1Status, string(page1Raw))
+	}
+	var page1 apiEnvelope[listData]
+	harness.MustDecodeJSON(t, page1Raw, &page1)
+	if len(page1.Data.Items) != 1 || page1.Data.Items[0].ID != second.Data.ID || page1.Data.NextCursor == "" {
+		t.Fatalf("[B5] unexpected page1: %+v", page1.Data)
+	}
+
+	page2Status, _, page2Raw := srv.DoJSON(t, http.MethodGet, "/api/v1/workflows?limit=1&cursor="+page1.Data.NextCursor, token, nil)
+	if page2Status != http.StatusOK {
+		t.Fatalf("[B5] expected 200 on page2, got %d: %s", page2Status, string(page2Raw))
+	}
+	var page2 apiEnvelope[listData]
+	harness.MustDecodeJSON(t, page2Raw, &page2)
+	if len(page2.Data.Items) != 1 || page2.Data.Items[0].ID != created.Data.ID || page2.Data.NextCursor != "" {
+		t.Fatalf("[B5] unexpected page2: %+v", page2.Data)
+	}
+
+	activeStatus, _, activeRaw := srv.DoJSON(t, http.MethodGet, "/api/v1/workflows?status=active&limit=10", token, nil)
+	if activeStatus != http.StatusOK {
+		t.Fatalf("[B5] expected 200 on status=active, got %d: %s", activeStatus, string(activeRaw))
 	}
 	var listed apiEnvelope[listData]
-	harness.MustDecodeJSON(t, listRaw, &listed)
-	if len(listed.Data.Items) == 0 {
-		t.Fatalf("[B5] expected at least 1 active workflow")
+	harness.MustDecodeJSON(t, activeRaw, &listed)
+	if len(listed.Data.Items) != 1 || listed.Data.Items[0].ID != created.Data.ID {
+		t.Fatalf("[B5] expected only 1 active workflow, got %+v", listed.Data.Items)
 	}
 
 	_ = []struct{ spec string }{{spec: "B4"}, {spec: "B5"}, {spec: "B6"}, {spec: "E4"}}

@@ -1,0 +1,204 @@
+-- name: CreateRun :one
+INSERT INTO workflow_runs (
+    workflow_id,
+    workflow_version,
+    status,
+    trigger_type,
+    triggered_by,
+    params,
+    definition_snapshot,
+    workspace_dir,
+    outputs
+) VALUES (
+    $1, $2, $3, $4, $5, $6, $7, $8, $9
+)
+RETURNING id, workflow_id, workflow_version, status, trigger_type, triggered_by, params, started_at, finished_at, created_at, definition_snapshot, workspace_dir, outputs, error_message;
+
+-- name: GetRunByID :one
+SELECT id, workflow_id, workflow_version, status, trigger_type, triggered_by, params, started_at, finished_at, created_at, definition_snapshot, workspace_dir, outputs, error_message
+FROM workflow_runs
+WHERE id = $1;
+
+-- name: UpdateRunWorkspace :exec
+UPDATE workflow_runs
+SET workspace_dir = $2
+WHERE id = $1;
+
+-- name: UpdateRunState :one
+UPDATE workflow_runs
+SET
+    status = $2,
+    outputs = $3,
+    error_message = $4,
+    started_at = COALESCE(started_at, $5),
+    finished_at = COALESCE($6, finished_at)
+WHERE id = $1
+RETURNING id, workflow_id, workflow_version, status, trigger_type, triggered_by, params, started_at, finished_at, created_at, definition_snapshot, workspace_dir, outputs, error_message;
+
+-- name: MarkOrphanStepRunsFailed :exec
+UPDATE workflow_step_runs
+SET
+    status = 5,
+    error_message = COALESCE(error_message, $1),
+    finished_at = COALESCE(finished_at, NOW())
+WHERE status = 2;
+
+-- name: MarkOrphanRunsFailed :exec
+UPDATE workflow_runs
+SET
+    status = 5,
+    error_message = COALESCE(error_message, $1),
+    finished_at = COALESCE(finished_at, NOW())
+WHERE status IN (1, 2);
+
+-- name: CreateStepRun :one
+INSERT INTO workflow_step_runs (
+    run_id,
+    step_key,
+    status,
+    output,
+    step_type,
+    revision,
+    attempt
+) VALUES (
+    $1, $2, $3, $4, $5, $6, $7
+)
+RETURNING id, run_id, step_key, status, output, error_message, started_at, finished_at, created_at, step_type, revision, attempt, exit_code;
+
+-- name: GetStepRun :one
+SELECT id, run_id, step_key, status, output, error_message, started_at, finished_at, created_at, step_type, revision, attempt, exit_code
+FROM workflow_step_runs
+WHERE run_id = $1 AND step_key = $2;
+
+-- name: ListStepRunsByRunID :many
+SELECT id, run_id, step_key, status, output, error_message, started_at, finished_at, created_at, step_type, revision, attempt, exit_code
+FROM workflow_step_runs
+WHERE run_id = $1
+ORDER BY id ASC;
+
+-- name: UpdateStepRunState :one
+UPDATE workflow_step_runs
+SET
+    status = $3,
+    revision = $4,
+    attempt = $5,
+    exit_code = $6,
+    output = $7,
+    error_message = $8,
+    started_at = $9,
+    finished_at = $10
+WHERE run_id = $1 AND step_key = $2
+RETURNING id, run_id, step_key, status, output, error_message, started_at, finished_at, created_at, step_type, revision, attempt, exit_code;
+
+-- name: CompareAndSwapStepStatus :one
+UPDATE workflow_step_runs
+SET status = $3
+WHERE run_id = $1 AND step_key = $2 AND status = $4
+RETURNING id, run_id, step_key, status, output, error_message, started_at, finished_at, created_at, step_type, revision, attempt, exit_code;
+
+-- name: ResetStepRunForRevision :exec
+UPDATE workflow_step_runs
+SET
+    status = $3,
+    revision = $4,
+    attempt = 0,
+    exit_code = NULL,
+    output = '{}'::jsonb,
+    error_message = NULL,
+    started_at = NULL,
+    finished_at = NULL
+WHERE run_id = $1 AND step_key = $2;
+
+-- name: CancelIncompleteStepRuns :exec
+UPDATE workflow_step_runs
+SET
+    status = 6,
+    finished_at = COALESCE(finished_at, NOW())
+WHERE run_id = $1 AND status IN (1, 2, 3, 7);
+
+-- name: UpsertStepAttempt :one
+INSERT INTO workflow_step_attempts (
+    run_id,
+    step_key,
+    revision,
+    attempt,
+    status,
+    stdout,
+    stderr,
+    exit_code,
+    artifacts,
+    outputs,
+    error_message,
+    started_at,
+    finished_at
+) VALUES (
+    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13
+)
+ON CONFLICT (run_id, step_key, revision, attempt) DO UPDATE SET
+    status = EXCLUDED.status,
+    stdout = EXCLUDED.stdout,
+    stderr = EXCLUDED.stderr,
+    exit_code = EXCLUDED.exit_code,
+    artifacts = EXCLUDED.artifacts,
+    outputs = EXCLUDED.outputs,
+    error_message = EXCLUDED.error_message,
+    finished_at = EXCLUDED.finished_at
+RETURNING id, run_id, step_key, revision, attempt, status, stdout, stderr, exit_code, artifacts, outputs, error_message, started_at, finished_at, created_at;
+
+-- name: GetLatestStepAttempt :one
+SELECT id, run_id, step_key, revision, attempt, status, stdout, stderr, exit_code, artifacts, outputs, error_message, started_at, finished_at, created_at
+FROM workflow_step_attempts
+WHERE run_id = $1 AND step_key = $2
+ORDER BY revision DESC, attempt DESC
+LIMIT 1;
+
+-- name: GetLatestStepAttemptByRevision :one
+SELECT id, run_id, step_key, revision, attempt, status, stdout, stderr, exit_code, artifacts, outputs, error_message, started_at, finished_at, created_at
+FROM workflow_step_attempts
+WHERE run_id = $1 AND step_key = $2 AND revision = $3
+ORDER BY attempt DESC
+LIMIT 1;
+
+-- name: GetStepAttemptByRevisionAndAttempt :one
+SELECT id, run_id, step_key, revision, attempt, status, stdout, stderr, exit_code, artifacts, outputs, error_message, started_at, finished_at, created_at
+FROM workflow_step_attempts
+WHERE run_id = $1 AND step_key = $2 AND revision = $3 AND attempt = $4;
+
+-- name: ListStepAttempts :many
+SELECT id, run_id, step_key, revision, attempt, status, stdout, stderr, exit_code, artifacts, outputs, error_message, started_at, finished_at, created_at
+FROM workflow_step_attempts
+WHERE run_id = $1 AND step_key = $2
+ORDER BY revision ASC, attempt ASC;
+
+-- name: CreateChatMessage :one
+INSERT INTO workflow_chat_messages (
+    run_id,
+    step_key,
+    revision,
+    turn,
+    role,
+    content,
+    ready_to_complete,
+    draft_spec
+) VALUES (
+    $1, $2, $3, $4, $5, $6, $7, $8
+)
+RETURNING id, run_id, step_key, revision, turn, role, content, ready_to_complete, draft_spec, created_at;
+
+-- name: ListChatMessages :many
+SELECT id, run_id, step_key, revision, turn, role, content, ready_to_complete, draft_spec, created_at
+FROM workflow_chat_messages
+WHERE run_id = $1 AND step_key = $2
+ORDER BY id ASC;
+
+-- name: GetLatestDraftSpec :one
+SELECT draft_spec
+FROM workflow_chat_messages
+WHERE run_id = $1 AND step_key = $2 AND revision = $3 AND draft_spec IS NOT NULL AND draft_spec <> ''
+ORDER BY id DESC
+LIMIT 1;
+
+-- name: GetMaxChatTurn :one
+SELECT COALESCE(MAX(turn), 0)::int AS max_turn
+FROM workflow_chat_messages
+WHERE run_id = $1 AND step_key = $2;

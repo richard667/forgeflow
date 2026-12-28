@@ -7,15 +7,16 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/richard667/forgeflow/consts"
 	"github.com/richard667/forgeflow/consts/errcode"
 	"github.com/richard667/forgeflow/dal"
 	"github.com/richard667/forgeflow/dal/gen"
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 )
 
 type stubQuerier struct {
+	gen.Querier
 	createFn  func(ctx context.Context, arg gen.CreateWorkflowParams) (gen.Workflow, error)
 	getByIDFn func(ctx context.Context, id int64) (gen.Workflow, error)
 	updateFn  func(ctx context.Context, arg gen.UpdateWorkflowParams) (gen.Workflow, error)
@@ -69,7 +70,7 @@ func TestWorkflowService_Create(t *testing.T) {
 		got, err := svc.Create(context.Background(), CreateInput{
 			Key:        "ci-pipeline",
 			Name:       "CI 流水线",
-			Definition: json.RawMessage(`{"stages":[]}`),
+			Definition: json.RawMessage(`{"steps":[]}`),
 			CreatedBy:  "alice",
 		})
 		if err != nil {

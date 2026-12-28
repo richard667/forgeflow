@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/gin-gonic/gin"
 	"github.com/richard667/forgeflow/consts"
 	"github.com/richard667/forgeflow/consts/common"
 	"github.com/richard667/forgeflow/consts/errcode"
@@ -13,7 +14,6 @@ import (
 	"github.com/richard667/forgeflow/middleware"
 	"github.com/richard667/forgeflow/service"
 	wfsvc "github.com/richard667/forgeflow/service/workflow"
-	"github.com/gin-gonic/gin"
 	"go.uber.org/zap"
 )
 

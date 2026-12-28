@@ -1,0 +1,16 @@
+{
+  "key": "frontend-release",
+  "name": "前端服务发布流程",
+  "description": "构建 -> 发布",
+  "definition": {
+    "schema_version": "v1",
+    "steps": [
+      {
+        "key": "build",
+        "name": "构建前端",
+        "type": "command",
+        "with": { "cmd": "echo build" }
+      }
+    ]
+  }
+}

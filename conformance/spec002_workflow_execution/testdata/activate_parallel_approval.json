@@ -1,0 +1,63 @@
+{
+  "name": "Spec 002 并行审批发布流",
+  "description": "prep -> (branch_a || gate) -> final",
+  "status": "active",
+  "definition": {
+    "schema_version": "v1",
+    "params": {
+      "default_tag": "v1"
+    },
+    "steps": [
+      {
+        "key": "prep",
+        "name": "准备阶段",
+        "type": "command",
+        "with": {
+          "cmd": "mkdir -p artifacts && echo \"prep-${params.default_tag}\" > artifacts/prep.txt && echo prep-done"
+        },
+        "outputs": {
+          "prep_file": { "from": "file", "path": "artifacts/prep.txt" },
+          "code": { "from": "builtin", "path": "exit_code" }
+        }
+      },
+      {
+        "key": "branch_a",
+        "name": "并行构建分支",
+        "type": "command",
+        "depends_on": ["prep"],
+        "with": {
+          "env": {
+            "TARGET_ENV": "${params.env}"
+          },
+          "cmd": "echo '{\"env\":\"'\"$TARGET_ENV\"'\",\"ok\":true}'"
+        },
+        "outputs": {
+          "env_out": { "from": "json", "path": "$.env" },
+          "ok": { "from": "json", "path": "$.ok" }
+        }
+      },
+      {
+        "key": "gate",
+        "name": "发布审批",
+        "type": "approval",
+        "depends_on": ["prep"]
+      },
+      {
+        "key": "final",
+        "name": "汇聚发布",
+        "type": "command",
+        "depends_on": ["branch_a", "gate"],
+        "with": {
+          "cmd": "mkdir -p artifacts && printf '# Release\\nenv=%s\\nprep=%s\\n' \"${steps.branch_a.outputs.env_out}\" \"$(cat ${steps.prep.outputs.prep_file})\" > artifacts/final.md && echo final-ok"
+        },
+        "outputs": {
+          "report": { "from": "file", "path": "artifacts/final.md" }
+        }
+      }
+    ],
+    "outputs": {
+      "final_report": "${steps.final.outputs.report}",
+      "deployed_env": "${steps.branch_a.outputs.env_out}"
+    }
+  }
+}

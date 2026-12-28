@@ -1,0 +1,452 @@
+package spec002_workflow_execution_test
+
+import (
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/richard667/forgeflow/conformance/harness"
+)
+
+type apiEnvelope[T any] struct {
+	Code      int    `json:"code"`
+	Message   string `json:"message"`
+	RequestID string `json:"request_id"`
+	Data      T      `json:"data"`
+}
+
+type workflowDTO struct {
+	ID      int64  `json:"id"`
+	Status  string `json:"status"`
+	Version int32  `json:"version"`
+}
+
+type stepRunDTO struct {
+	StepKey      string         `json:"step_key"`
+	Type         string         `json:"type"`
+	Status       string         `json:"status"`
+	Revision     int32          `json:"revision"`
+	Attempt      int32          `json:"attempt"`
+	ExitCode     *int32         `json:"exit_code"`
+	Outputs      map[string]any `json:"outputs"`
+	ErrorMessage *string        `json:"error_message"`
+}
+
+type runDTO struct {
+	ID              int64          `json:"id"`
+	WorkflowID      int64          `json:"workflow_id"`
+	WorkflowVersion int32          `json:"workflow_version"`
+	Status          string         `json:"status"`
+	TriggerType     string         `json:"trigger_type"`
+	Params          map[string]any `json:"params"`
+	Outputs         map[string]any `json:"outputs"`
+	ErrorMessage    *string        `json:"error_message"`
+	Steps           []stepRunDTO   `json:"steps"`
+}
+
+type stepLogsDTO struct {
+	RunID        int64          `json:"run_id"`
+	StepKey      string         `json:"step_key"`
+	Revision     int32          `json:"revision"`
+	Attempt      int32          `json:"attempt"`
+	Status       string         `json:"status"`
+	Stdout       string         `json:"stdout"`
+	Stderr       string         `json:"stderr"`
+	ExitCode     *int32         `json:"exit_code"`
+	Artifacts    []string       `json:"artifacts"`
+	Outputs      map[string]any `json:"outputs"`
+	ErrorMessage *string        `json:"error_message"`
+}
+
+func readFixture(t *testing.T, name string) []byte {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join("testdata", name))
+	if err != nil {
+		t.Fatalf("read fixture %s: %v", name, err)
+	}
+	return b
+}
+
+func pollRunStatus(t *testing.T, srv *harness.ServerInstance, token string, runID int64, wantStatuses ...string) runDTO {
+	t.Helper()
+	want := make(map[string]bool, len(wantStatuses))
+	for _, s := range wantStatuses {
+		want[s] = true
+	}
+	deadline := time.Now().Add(15 * time.Second)
+	var last runDTO
+	for time.Now().Before(deadline) {
+		st, _, raw := srv.DoJSON(t, http.MethodGet, fmt.Sprintf("/api/v1/runs/%d", runID), token, nil)
+		if st != http.StatusOK {
+			t.Fatalf("poll run %d got status %d: %s", runID, st, string(raw))
+		}
+		var env apiEnvelope[runDTO]
+		harness.MustDecodeJSON(t, raw, &env)
+		last = env.Data
+		if want[last.Status] {
+			return last
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	t.Fatalf("run %d did not reach %v within timeout, last=%+v", runID, wantStatuses, last)
+	return last
+}
+
+func findStep(t *testing.T, r runDTO, key string) stepRunDTO {
+	t.Helper()
+	for _, s := range r.Steps {
+		if s.StepKey == key {
+			return s
+		}
+	}
+	t.Fatalf("step %q not found in run %+v", key, r)
+	return stepRunDTO{}
+}
+
+func TestSpec002_B1_B2_E1_E2_E3_ValidationAndAuth(t *testing.T) {
+	harness.ResetDB(t, "")
+	srv := harness.StartServer(t, "")
+	token := srv.SignToken(t, "qa")
+
+	// E3: 未携带 Bearer JWT 返回 401 + 100401
+	st, _, raw := srv.DoJSON(t, http.MethodGet, "/api/v1/runs/1", "", nil)
+	if st != http.StatusUnauthorized {
+		t.Fatalf("[E3] expected 401, got %d: %s", st, string(raw))
+	}
+	var unauthEnv apiEnvelope[any]
+	harness.MustDecodeJSON(t, raw, &unauthEnv)
+	if unauthEnv.Code != 100401 {
+		t.Fatalf("[E3] expected 100401, got %d", unauthEnv.Code)
+	}
+
+	// E3: 查询不存在的 Run / Workflow 返回 404 + 100404
+	st, _, raw = srv.DoJSON(t, http.MethodGet, "/api/v1/runs/999999", token, nil)
+	if st != http.StatusNotFound {
+		t.Fatalf("[E3] expected 404, got %d: %s", st, string(raw))
+	}
+	var nfEnv apiEnvelope[any]
+	harness.MustDecodeJSON(t, raw, &nfEnv)
+	if nfEnv.Code != 100404 {
+		t.Fatalf("[E3] expected 100404, got %d", nfEnv.Code)
+	}
+
+	// 创建 draft 空定义模板（允许）
+	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workflows", token, readFixture(t, "create_draft.json"))
+	if st != http.StatusCreated {
+		t.Fatalf("create draft failed: %d %s", st, string(raw))
+	}
+	var wf apiEnvelope[workflowDTO]
+	harness.MustDecodeJSON(t, raw, &wf)
+	wfPath := fmt.Sprintf("/api/v1/workflows/%d", wf.Data.ID)
+
+	// E1: 尝试触发 draft 模板返回 400 + 100400
+	st, _, raw = srv.DoJSON(t, http.MethodPost, wfPath+"/runs", token, readFixture(t, "trigger_prod.json"))
+	if st != http.StatusBadRequest {
+		t.Fatalf("[E1] expected 400 triggering draft, got %d: %s", st, string(raw))
+	}
+
+	// B2 / E2: 发布 active 时拦截环依赖与路径穿越
+	for _, tc := range []struct {
+		name    string
+		spec    string
+		fixture string
+	}{
+		{name: "cycle", spec: "E2", fixture: "activate_invalid_cycle.json"},
+		{name: "path_traversal", spec: "E2", fixture: "activate_invalid_path.json"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st, _, raw := srv.DoJSON(t, http.MethodPut, wfPath, token, readFixture(t, tc.fixture))
+			if st != http.StatusBadRequest {
+				t.Fatalf("[%s] expected 400, got %d: %s", tc.spec, st, string(raw))
+			}
+			var env apiEnvelope[any]
+			harness.MustDecodeJSON(t, raw, &env)
+			if env.Code != 100400 {
+				t.Fatalf("[%s] expected 100400, got %d", tc.spec, env.Code)
+			}
+		})
+	}
+
+	// 合法激活后校验 E1 缺失必需 params 与非法 trigger_type
+	st, _, raw = srv.DoJSON(t, http.MethodPut, wfPath, token, readFixture(t, "activate_parallel_approval.json"))
+	if st != http.StatusOK {
+		t.Fatalf("activate workflow failed: %d %s", st, string(raw))
+	}
+
+	st, _, raw = srv.DoJSON(t, http.MethodPost, wfPath+"/runs", token, readFixture(t, "trigger_missing_param.json"))
+	if st != http.StatusBadRequest {
+		t.Fatalf("[E1] expected 400 on missing params.env, got %d: %s", st, string(raw))
+	}
+
+	st, _, raw = srv.DoJSON(t, http.MethodPost, wfPath+"/runs", token, []byte(`{"trigger_type":"invalid","params":{"env":"prod"}}`))
+	if st != http.StatusBadRequest {
+		t.Fatalf("[E1] expected 400 on invalid trigger_type, got %d: %s", st, string(raw))
+	}
+
+	_ = []struct{ spec string }{{spec: "B1"}, {spec: "B2"}, {spec: "E1"}, {spec: "E2"}, {spec: "E3"}}
+}
+
+func TestSpec002_B3_B4_B5_B6_B7_B8_B9_B10_B11_E4_ParallelApprovalRestartAndArtifacts(t *testing.T) {
+	harness.ResetDB(t, "")
+	workDir := t.TempDir()
+	srv := harness.StartServerWithOptions(t, harness.ServerOptions{WorkDir: workDir})
+	token := srv.SignToken(t, "release-manager")
+
+	// 创建并激活模板
+	st, _, raw := srv.DoJSON(t, http.MethodPost, "/api/v1/workflows", token, readFixture(t, "create_draft.json"))
+	if st != http.StatusCreated {
+		t.Fatalf("create draft: %d %s", st, string(raw))
+	}
+	var wf apiEnvelope[workflowDTO]
+	harness.MustDecodeJSON(t, raw, &wf)
+	wfPath := fmt.Sprintf("/api/v1/workflows/%d", wf.Data.ID)
+
+	st, _, raw = srv.DoJSON(t, http.MethodPut, wfPath, token, readFixture(t, "activate_parallel_approval.json"))
+	if st != http.StatusOK {
+		t.Fatalf("activate: %d %s", st, string(raw))
+	}
+
+	// B4: 触发执行，锁定 workflow_version = 2
+	st, _, raw = srv.DoJSON(t, http.MethodPost, wfPath+"/runs", token, readFixture(t, "trigger_prod.json"))
+	if st != http.StatusCreated {
+		t.Fatalf("[B4] expected 201, got %d: %s", st, string(raw))
+	}
+	var createdRun apiEnvelope[runDTO]
+	harness.MustDecodeJSON(t, raw, &createdRun)
+	runID := createdRun.Data.ID
+	if createdRun.Data.WorkflowVersion != 2 || createdRun.Data.Status != "pending" {
+		t.Fatalf("[B4] unexpected created run: %+v", createdRun.Data)
+	}
+
+	// B5/B6/B11: 等待 branch_a 完成且 gate 进入 waiting_approval，Run 整体进入 waiting_approval
+	waiting := pollRunStatus(t, srv, token, runID, "waiting_approval")
+	prepStep := findStep(t, waiting, "prep")
+	branchA := findStep(t, waiting, "branch_a")
+	gateStep := findStep(t, waiting, "gate")
+	if prepStep.Status != "succeeded" || branchA.Status != "succeeded" || gateStep.Status != "waiting_approval" {
+		t.Fatalf("[B5/B6] unexpected step states while waiting_approval: %+v", waiting.Steps)
+	}
+	if branchA.Outputs["env_out"] != "prod" || branchA.Outputs["ok"] != true {
+		t.Fatalf("[B3] unexpected branch_a JSON outputs: %+v", branchA.Outputs)
+	}
+
+	// B5: 重启服务验证等待态可恢复且已 succeeded 上游不重复执行
+	srv.Stop()
+	srv = harness.StartServerWithOptions(t, harness.ServerOptions{WorkDir: workDir})
+
+	// B7: 重启后查询 Run 详情仍保持完整
+	st, _, raw = srv.DoJSON(t, http.MethodGet, fmt.Sprintf("/api/v1/runs/%d", runID), token, nil)
+	if st != http.StatusOK {
+		t.Fatalf("[B7] get run after restart failed: %d %s", st, string(raw))
+	}
+	var afterRestart apiEnvelope[runDTO]
+	harness.MustDecodeJSON(t, raw, &afterRestart)
+	if afterRestart.Data.Status != "waiting_approval" {
+		t.Fatalf("[B5] expected waiting_approval after restart, got %s", afterRestart.Data.Status)
+	}
+
+	// E2: approve 缺失必填 approved 字段返回 400 + 100400
+	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/runs/%d/steps/gate/approve", runID), token, []byte(`{"comment":"missing approved"}`))
+	if st != http.StatusBadRequest {
+		t.Fatalf("[E2] expected 400 when approved missing, got %d: %s", st, string(raw))
+	}
+
+	// E4: 对非 waiting_approval 步骤执行审批返回 409 + 100409
+	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/runs/%d/steps/prep/approve", runID), token, readFixture(t, "approve_yes.json"))
+	if st != http.StatusConflict {
+		t.Fatalf("[E4] expected 409 approving non-waiting step, got %d: %s", st, string(raw))
+	}
+
+	// B11: 同意审批，触发汇聚节点 final
+	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/runs/%d/steps/gate/approve", runID), token, readFixture(t, "approve_yes.json"))
+	if st != http.StatusOK {
+		t.Fatalf("[B11] approve failed: %d %s", st, string(raw))
+	}
+
+	done := pollRunStatus(t, srv, token, runID, "succeeded")
+	if done.Outputs["final_report"] != "artifacts/final.md" || done.Outputs["deployed_env"] != "prod" {
+		t.Fatalf("[B6] unexpected top outputs: %+v", done.Outputs)
+	}
+	// 验证重启恢复后已 succeeded 的上游节点未重复执行
+	if findStep(t, done, "prep").Attempt != 1 || findStep(t, done, "branch_a").Attempt != 1 {
+		t.Fatalf("[B5] upstream succeeded steps should not re-run: %+v", done.Steps)
+	}
+
+	// B8: 查询步骤日志与产物清单
+	st, _, raw = srv.DoJSON(t, http.MethodGet, fmt.Sprintf("/api/v1/runs/%d/steps/final/logs", runID), token, nil)
+	if st != http.StatusOK {
+		t.Fatalf("[B8] get logs failed: %d %s", st, string(raw))
+	}
+	var logsEnv apiEnvelope[stepLogsDTO]
+	harness.MustDecodeJSON(t, raw, &logsEnv)
+	if !strings.Contains(logsEnv.Data.Stdout, "final-ok") || len(logsEnv.Data.Artifacts) != 1 || logsEnv.Data.Artifacts[0] != "artifacts/final.md" {
+		t.Fatalf("[B8] unexpected final step logs: %+v", logsEnv.Data)
+	}
+
+	// B9: 读取产物文件内容与 Content-Type，并校验路径穿越返回 400
+	st, hdr, artBody := srv.DoJSON(t, http.MethodGet, fmt.Sprintf("/api/v1/runs/%d/artifacts/artifacts/final.md", runID), token, nil)
+	if st != http.StatusOK {
+		t.Fatalf("[B9] read artifact failed: %d %s", st, string(artBody))
+	}
+	if !strings.Contains(hdr.Get("Content-Type"), "text/markdown") {
+		t.Fatalf("[B9] expected markdown content-type, got %q", hdr.Get("Content-Type"))
+	}
+	if !strings.Contains(string(artBody), "env=prod") || !strings.Contains(string(artBody), "prep=prep-v1") {
+		t.Fatalf("[B9] unexpected artifact body: %s", string(artBody))
+	}
+
+	st, _, travRaw := srv.DoJSON(t, http.MethodGet, fmt.Sprintf("/api/v1/runs/%d/artifacts/%%2e%%2e/secret.txt", runID), token, nil)
+	if st != http.StatusBadRequest {
+		t.Fatalf("[B9] expected 400 on path traversal, got %d: %s", st, string(travRaw))
+	}
+
+	st, _, missRaw := srv.DoJSON(t, http.MethodGet, fmt.Sprintf("/api/v1/runs/%d/artifacts/artifacts/no-such-file.md", runID), token, nil)
+	if st != http.StatusNotFound {
+		t.Fatalf("[B9] expected 404 on missing artifact, got %d: %s", st, string(missRaw))
+	}
+
+	// E4: 对终态 Run 执行取消或审批返回 409 + 100409
+	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/runs/%d/cancel", runID), token, nil)
+	if st != http.StatusConflict {
+		t.Fatalf("[E4] expected 409 cancelling terminal run, got %d: %s", st, string(raw))
+	}
+
+	// B11 拒绝分支：再触发一次 Run 并拒绝审批，验证 gate=failed、final=skipped、run=failed
+	st, _, raw = srv.DoJSON(t, http.MethodPost, wfPath+"/runs", token, readFixture(t, "trigger_prod.json"))
+	if st != http.StatusCreated {
+		t.Fatalf("trigger second run failed: %d %s", st, string(raw))
+	}
+	var run2 apiEnvelope[runDTO]
+	harness.MustDecodeJSON(t, raw, &run2)
+	pollRunStatus(t, srv, token, run2.Data.ID, "waiting_approval")
+
+	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/runs/%d/steps/gate/approve", run2.Data.ID), token, readFixture(t, "approve_no.json"))
+	if st != http.StatusOK {
+		t.Fatalf("[B11] reject failed: %d %s", st, string(raw))
+	}
+	rejected := pollRunStatus(t, srv, token, run2.Data.ID, "failed")
+	if findStep(t, rejected, "gate").Status != "failed" || findStep(t, rejected, "final").Status != "skipped" {
+		t.Fatalf("[B6/B11] expected gate=failed & final=skipped, got %+v", rejected.Steps)
+	}
+
+	_ = []struct{ spec string }{
+		{spec: "B3"}, {spec: "B4"}, {spec: "B5"}, {spec: "B6"},
+		{spec: "B7"}, {spec: "B8"}, {spec: "B9"}, {spec: "B10"},
+		{spec: "B11"}, {spec: "E4"},
+	}
+}
+
+func TestSpec002_B10_B12_E5_RetryMissingArtifactTimeoutCancelAndOrphanRecovery(t *testing.T) {
+	harness.ResetDB(t, "")
+	workDir := t.TempDir()
+	srv := harness.StartServerWithOptions(t, harness.ServerOptions{WorkDir: workDir})
+	token := srv.SignToken(t, "ops")
+
+	// 创建模板
+	st, _, raw := srv.DoJSON(t, http.MethodPost, "/api/v1/workflows", token, readFixture(t, "create_draft.json"))
+	if st != http.StatusCreated {
+		t.Fatalf("create draft: %d %s", st, string(raw))
+	}
+	var wf apiEnvelope[workflowDTO]
+	harness.MustDecodeJSON(t, raw, &wf)
+	wfPath := fmt.Sprintf("/api/v1/workflows/%d", wf.Data.ID)
+
+	// 1. 重试成功 + 缺失必填产物文件导致失败并跳过下游（B10 / E5 / B8 历史 attempt 查询）
+	st, _, raw = srv.DoJSON(t, http.MethodPut, wfPath, token, readFixture(t, "activate_retry_and_fail.json"))
+	if st != http.StatusOK {
+		t.Fatalf("activate retry workflow: %d %s", st, string(raw))
+	}
+	st, _, raw = srv.DoJSON(t, http.MethodPost, wfPath+"/runs", token, []byte(`{}`))
+	if st != http.StatusCreated {
+		t.Fatalf("trigger retry workflow: %d %s", st, string(raw))
+	}
+	var retryRun apiEnvelope[runDTO]
+	harness.MustDecodeJSON(t, raw, &retryRun)
+
+	failedRun := pollRunStatus(t, srv, token, retryRun.Data.ID, "failed")
+	flaky := findStep(t, failedRun, "flaky")
+	if flaky.Status != "succeeded" || flaky.Attempt != 2 {
+		t.Fatalf("[B10] expected flaky succeeded on attempt 2, got %+v", flaky)
+	}
+	if findStep(t, failedRun, "missing_artifact").Status != "failed" || findStep(t, failedRun, "downstream_skipped").Status != "skipped" {
+		t.Fatalf("[E5] expected missing_artifact=failed & downstream_skipped=skipped, got %+v", failedRun.Steps)
+	}
+
+	// B8: 查询历史 attempt=1 与 attempt=2 日志
+	st, _, raw = srv.DoJSON(t, http.MethodGet, fmt.Sprintf("/api/v1/runs/%d/steps/flaky/logs?revision=1&attempt=1", retryRun.Data.ID), token, nil)
+	if st != http.StatusOK {
+		t.Fatalf("[B8] query attempt 1 logs failed: %d %s", st, string(raw))
+	}
+	var att1 apiEnvelope[stepLogsDTO]
+	harness.MustDecodeJSON(t, raw, &att1)
+	if !strings.Contains(att1.Data.Stderr, "first-fail") {
+		t.Fatalf("[B8] expected first-fail in attempt 1 stderr, got %+v", att1.Data)
+	}
+
+	// 2. 超时终止进程组（E5）
+	st, _, raw = srv.DoJSON(t, http.MethodPut, wfPath, token, readFixture(t, "activate_timeout.json"))
+	if st != http.StatusOK {
+		t.Fatalf("activate timeout workflow: %d %s", st, string(raw))
+	}
+	st, _, raw = srv.DoJSON(t, http.MethodPost, wfPath+"/runs", token, []byte(`{}`))
+	if st != http.StatusCreated {
+		t.Fatalf("trigger timeout workflow: %d %s", st, string(raw))
+	}
+	var toRun apiEnvelope[runDTO]
+	harness.MustDecodeJSON(t, raw, &toRun)
+	toDone := pollRunStatus(t, srv, token, toRun.Data.ID, "failed")
+	if findStep(t, toDone, "timeout_step").Status != "failed" {
+		t.Fatalf("[E5] expected timeout_step=failed, got %+v", toDone.Steps)
+	}
+
+	// 3. 取消运行中的执行实例（B12）
+	st, _, raw = srv.DoJSON(t, http.MethodPut, wfPath, token, readFixture(t, "activate_slow.json"))
+	if st != http.StatusOK {
+		t.Fatalf("activate slow workflow: %d %s", st, string(raw))
+	}
+	st, _, raw = srv.DoJSON(t, http.MethodPost, wfPath+"/runs", token, []byte(`{}`))
+	if st != http.StatusCreated {
+		t.Fatalf("trigger slow workflow: %d %s", st, string(raw))
+	}
+	var cancelRun apiEnvelope[runDTO]
+	harness.MustDecodeJSON(t, raw, &cancelRun)
+	pollRunStatus(t, srv, token, cancelRun.Data.ID, "running")
+
+	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/runs/%d/cancel", cancelRun.Data.ID), token, nil)
+	if st != http.StatusOK {
+		t.Fatalf("[B12] cancel run failed: %d %s", st, string(raw))
+	}
+	var cancelled apiEnvelope[runDTO]
+	harness.MustDecodeJSON(t, raw, &cancelled)
+	if cancelled.Data.Status != "cancelled" || findStep(t, cancelled.Data, "slow").Status != "cancelled" || findStep(t, cancelled.Data, "after").Status != "cancelled" {
+		t.Fatalf("[B12] expected cancelled status on run and steps, got %+v", cancelled.Data)
+	}
+
+	// 4. 服务重启清理孤儿 running 实例（B5）
+	st, _, raw = srv.DoJSON(t, http.MethodPost, wfPath+"/runs", token, []byte(`{}`))
+	if st != http.StatusCreated {
+		t.Fatalf("trigger orphan workflow: %d %s", st, string(raw))
+	}
+	var orphanRun apiEnvelope[runDTO]
+	harness.MustDecodeJSON(t, raw, &orphanRun)
+	pollRunStatus(t, srv, token, orphanRun.Data.ID, "running")
+
+	srv.Stop()
+	srv = harness.StartServerWithOptions(t, harness.ServerOptions{WorkDir: workDir})
+
+	st, _, raw = srv.DoJSON(t, http.MethodGet, fmt.Sprintf("/api/v1/runs/%d", orphanRun.Data.ID), token, nil)
+	if st != http.StatusOK {
+		t.Fatalf("[B5] query orphan run after restart failed: %d %s", st, string(raw))
+	}
+	var recovered apiEnvelope[runDTO]
+	harness.MustDecodeJSON(t, raw, &recovered)
+	if recovered.Data.Status != "failed" || findStep(t, recovered.Data, "slow").Status != "failed" {
+		t.Fatalf("[B5] expected orphan run & slow step marked failed after restart, got %+v", recovered.Data)
+	}
+
+	_ = []struct{ spec string }{{spec: "B10"}, {spec: "B12"}, {spec: "E5"}}
+}

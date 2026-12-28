@@ -8,15 +8,18 @@ import (
 	"os/signal"
 	"sync"
 	"syscall"
+	"time"
 
+	"github.com/gin-gonic/gin"
 	"github.com/richard667/forgeflow/config"
 	"github.com/richard667/forgeflow/dal"
 	healthhandler "github.com/richard667/forgeflow/handler/health"
+	runhandler "github.com/richard667/forgeflow/handler/run"
 	wfhandler "github.com/richard667/forgeflow/handler/workflow"
 	"github.com/richard667/forgeflow/logger"
 	"github.com/richard667/forgeflow/middleware"
+	"github.com/richard667/forgeflow/pkg/llm"
 	"github.com/richard667/forgeflow/service"
-	"github.com/gin-gonic/gin"
 	"go.uber.org/zap"
 )
 
@@ -36,7 +39,15 @@ func main() {
 	dal.Init(ctx, cfg.Database.DSN, cfg.Database.MaxConns)
 	defer dal.Close()
 
+	llm.Init()
 	service.Init()
+
+	// 服务启动恢复：标记重启瞬间滞留的孤儿 running/pending 实例与步骤为 failed，保留等待态可恢复（Spec 002 B5）。
+	recoverCtx, recoverCancel := context.WithTimeout(ctx, 5*time.Second)
+	if err := service.Get().Run.RecoverOnStartup(recoverCtx); err != nil {
+		logger.Warn(recoverCtx, "recover orphan runs on startup failed", zap.Error(err))
+	}
+	recoverCancel()
 
 	if cfg.Env == "prod" {
 		gin.SetMode(gin.ReleaseMode)
@@ -53,6 +64,7 @@ func main() {
 
 	healthhandler.RegisterRoutes(router)
 	wfhandler.RegisterRoutes(router)
+	runhandler.RegisterRoutes(router)
 
 	srv := &http.Server{
 		Addr:         cfg.Server.Addr,
@@ -85,6 +97,7 @@ func main() {
 		if err := srv.Shutdown(shutdownCtx); err != nil {
 			logger.Error(shutdownCtx, "graceful shutdown failed", zap.Error(err))
 		}
+		service.Get().Run.Shutdown(shutdownCtx)
 	}
 	wg.Wait()
 }

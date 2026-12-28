@@ -1,0 +1,24 @@
+{
+  "name": "长耗时命令流",
+  "description": "用于验证超时、取消与重启孤儿清理",
+  "status": "active",
+  "definition": {
+    "schema_version": "v1",
+    "steps": [
+      {
+        "key": "slow",
+        "name": "耗时命令",
+        "type": "command",
+        "timeout_sec": 30,
+        "with": { "cmd": "sleep 20" }
+      },
+      {
+        "key": "after",
+        "name": "后续步骤",
+        "type": "command",
+        "depends_on": ["slow"],
+        "with": { "cmd": "echo after" }
+      }
+    ]
+  }
+}

@@ -1,28 +1,63 @@
-# Spec: 研发流程执行实例与状态机编排
+# Spec: 研发流程执行实例、定义格式与状态机编排
 
 ## Status
-Not implemented
+Implemented
 
 ## Scope
-本 spec 定义基于已发布（`active`）Workflow 模板触发执行实例（Run）、DAG 节点（StepRun）调度、人工审批门禁与取消/重试的可观察行为契约。
+本 spec 定义 forgeflow 的 `workflows.definition` 基础格式、执行实例（`Run`）与节点实例（`StepRun`）的状态机、DAG 并行调度、`command` / `approval` 基础节点执行、状态/日志/产物查询、以及取消与重试的可观察行为契约。
 
 **不定义**：
-- Workflow 模板本身的定义与 CRUD（见 [001-workflow-api.md](001-workflow-api.md)）。
-- 外部 CI/CD 执行器的底层协议适配细节。
+- Workflow 模板本身的基础 CRUD 与健康探针（见 [001-workflow-api.md](001-workflow-api.md)）。
+- AI 扩展节点（`chat`、`agent`、`harness`）、LLM / Hugging Face 模型声明与 Spec Review 打回续聊机制（见 [003-ai-dev-workflow.md](003-ai-dev-workflow.md)）。
+- 跨机分布式 Worker 调度、Cron 定时触发器与多副本部署机制。
 
 ## Goal
-提供可追踪、可审批、可回溯的研发生产流程执行引擎，确保每个阶段状态转移严格受控且幂等。
+提供可校验、可追踪、可挂起恢复、可并发调度的研发流程执行内核，使通用发布流程与 AI 研发流程共享同一套 Run/StepRun 状态机与观测接口。
 
 ## Behavior
-- **B1**: `POST /api/v1/workflows/:id/runs` 对 `active` 状态的模板创建执行实例，初始状态为 `pending`，锁定当前 `workflow_version` 快照，返回 HTTP `201`。
-- **B2**: 执行实例状态机严格遵循 `pending -> running -> (waiting_approval -> running)* -> succeeded | failed | cancelled`，终态不可逆转。
-- **B3**: 遇到 `type = approval` 节点时，实例挂起进入 `waiting_approval`；调用 `POST /api/v1/runs/:id/steps/:step_key/approve` 后继续调度下游依赖节点。
-- **B4**: `POST /api/v1/runs/:id/cancel` 可取消处于 `pending`、`running` 或 `waiting_approval` 的执行实例，未完成节点转为 `cancelled`。
+
+### 一、基础定义格式与校验时机
+
+- **B1**: 合法的可执行 `workflows.definition` 为 JSON 对象，包含顶层字段：
+  - `schema_version`（可选，默认 `"v1"`）：定义格式版本标识。
+  - `workspace`（可选，string）：默认工作目录；未指定时为每次 Run 分配独立隔离工作目录。
+  - `params`（可选，object）：运行入参默认值映射，触发 Run 时传入的 `params` 覆盖同名默认值。
+  - `steps`（必填，非空数组）：步骤列表，每个步骤包含统一公共字段 `key`（工作流内唯一）、`name`、`type`（允许集合为 `command` | `approval` | `chat` | `agent` | `harness`）、可选 `depends_on`（`[]string`）、`timeout_sec`（正整数）、`retry`（`{ "limit": int, "interval_sec": int }`）、`outputs`（声明产出的映射）以及节点专属配置 `with`（object）。
+  - `outputs`（可选，object）：整条工作流最终导出的结果引用映射。
+- **B2**: 静态定义与 DAG 预检在两个时机触发：**将模板更新为 `active`（发布）时**以及**触发 Run（`POST /api/v1/workflows/:id/runs`）时**；`draft` 草稿保存仅按 [001-workflow-api.md](001-workflow-api.md) 校验 JSON 对象格式。静态预检必须验证：
+  - `steps` 非空、`key` 唯一、`type` 合法、所有 `depends_on` 存在且有向图无环；
+  - 变量引用 `${steps.<step_key>.outputs.<k>}` 在步骤内仅指向自身前置上游已声明的输出键，在顶层 `outputs` 中须指向已存在步骤及其已声明的输出键；
+  - 所有声明的工作区路径（包括 `outputs` 中 `from = "file"` 的 `path` 以及节点 `with` 中的文件路径与白名单路径）必须为工作区内相对路径，禁止绝对路径或包含 `..` 的路径穿越。
+- **B3**: 统一的 `outputs` 提取声明规则适用于所有节点类型，每条输出映射为对象 `{ "from": "file" | "json" | "builtin", "path": "..." }`：
+  - `from = "file"`：`path` 为相对工作区的文件路径，节点结束时校验该文件存在并发布其规范相对路径。
+  - `from = "json"`：`path` 为 JSONPath（如 `$.approved`），从节点结构化 JSON 结果中提取对应值。
+  - `from = "builtin"`：`path` 为该节点类型内置元信息字段名（如 `exit_code`、`changed_files`）。
+
+### 二、Run 与 StepRun 状态机、调度与查询
+
+- **B4**: `POST /api/v1/workflows/:id/runs`（需 Bearer JWT）对 `active` 状态的模板创建执行实例，请求体中 `trigger_type` 可选（允许 `manual` | `webhook` | `schedule`，默认 `"manual"`）、`params` 可选（默认 `{}`）。触发前校验工作流模板中引用的所有 `${params.<k>}` 均已在请求 `params` 或 `definition.params` 默认值中提供；校验通过后锁定当前 `workflow_version` 与 `definition` 快照，初始状态为 `pending`，返回 HTTP `201` 及包含 `id`、`workflow_id`、`workflow_version`、`status`、`created_at` 的 DTO。
+- **B5**: 状态枚举与合法转移：
+  - `Run` 状态集合：`pending`、`running`、`waiting_approval`、`waiting_input`、`succeeded`、`failed`、`cancelled`。状态转移严格遵循 `pending -> running -> (waiting_approval | waiting_input -> running)* -> succeeded | failed | cancelled`，终态（`succeeded`、`failed`、`cancelled`）不可逆转。
+  - `StepRun` 状态集合：`pending`、`running`、`waiting_approval`、`waiting_input`、`succeeded`、`failed`、`skipped`、`cancelled`。
+  - **并发分支等待态规则**：只要仍有任意步骤处于 `running` 或就绪状态，`Run` 保持 `running`；仅当无 `running` 或就绪步骤、且存在处于等待态的步骤时，`Run` 才切入等待态（若同时存在 `waiting_input` 与 `waiting_approval`，`Run` 状态优先展示为 `waiting_input`）。
+  - **重启可恢复性**：服务重启后，通过 `GET /api/v1/runs/:id` 仍可读取重启前已记录的 `Run` 与 `StepRun` 状态、输出及修订信息；重启瞬间滞留于 `running` 的孤儿步骤与对应 `Run` 自动标记为 `failed`（记录重启中断原因），处于 `waiting_approval` / `waiting_input` 的等待态节点保持原状态可继续恢复，且恢复执行时已经处于 `succeeded` 的上游节点不得重复执行。
+- **B6**: DAG 并行调度与汇聚：当某节点全部 `depends_on` 节点均处于 `succeeded` 时该节点就绪；无互相依赖的多个就绪节点可并行运行；多上游汇聚节点必须等待全部前置均 `succeeded` 后启动。任意节点重试耗尽后仍 `failed` 时，其未开始的下游节点标记为 `skipped`，待在途并行节点结束后 `Run` 置为 `failed`；全部节点终结且无节点失败时，`Run` 汇总顶层 `outputs` 并置为 `succeeded`。
+- **B7**: `GET /api/v1/runs/:id`（需 Bearer JWT）返回 HTTP `200` 及完整 `Run` 详情，包括 `status`、`workflow_version`、`params`、`outputs`、`started_at`、`finished_at` 以及所有 `steps`（每个 `StepRun` 含 `step_key`、`type`、`status`、`revision`、`attempt`、`exit_code`、`outputs`、`error_message`、`started_at`、`finished_at`）。
+- **B8**: `GET /api/v1/runs/:id/steps/:step_key/logs`（需 Bearer JWT）返回 HTTP `200` 及该步骤的 `stdout`、`stderr` 日志内容与产物路径列表（支持按 `revision` / `attempt` 查询历史执行记录）。
+- **B9**: `GET /api/v1/runs/:id/artifacts/*path`（需 Bearer JWT）读取该 Run 工作区中指定相对路径的产物文件内容并返回 HTTP `200` 与对应 `Content-Type`；路径非法或包含 `..` 穿越时返回 HTTP `400`（`100400`），产物不存在时返回 HTTP `404`（`100404`）。
+
+### 三、基础节点执行与控制（`command` / `approval` / `cancel`）
+
+- **B10**: `type = "command"` 节点在工作目录中执行 `with.cmd`（支持注入 `with.env`），捕获 `stdout`/`stderr` 与进程退出码 `exit_code`。退出码为 `0` 且 `outputs` 中声明的 `from = "file"` 产物均存在时置为 `succeeded`；非 `0` 或超时时按 `retry` 重试，耗尽后置为 `failed`。
+- **B11**: 遇到 `type = "approval"` 节点时，将该 `StepRun` 置为 `waiting_approval` 并按 B5 规则更新 `Run` 状态；调用 `POST /api/v1/runs/:id/steps/:step_key/approve`（需 Bearer JWT，请求体中 `approved` 为必填 `bool`，`comment` 为可选 `string`）后：同意则节点置为 `succeeded` 并恢复调度下游；拒绝则节点置为 `failed` 并按 B6 跳过下游、结束 `Run`。
+- **B12**: `POST /api/v1/runs/:id/cancel`（需 Bearer JWT）可取消处于 `pending`、`running`、`waiting_approval` 或 `waiting_input` 的执行实例：立即中止所有在途子进程与外部调用，将 `Run` 与未完成节点置为 `cancelled`，已记录日志与历史产物保留可读。
 
 ## Errors
-- **E1**: 尝试触发 `draft` 或 `archived` 状态的 Workflow 模板时，返回 HTTP `400` 及业务错误码 `100400`。
-- **E2**: 对终态（`succeeded`/`failed`/`cancelled`）实例执行审批或取消时，返回 HTTP `409` 及业务错误码 `100409`。
-- **E3**: 非法 DAG（存在环依赖或引用不存在的 `depends_on` 节点）在触发时拒绝执行并返回 HTTP `400`。
+- **E1**: 尝试触发 `draft` 或 `archived` 状态的 Workflow 模板、传入非法 `trigger_type`、或缺失工作流引用的 `${params.<k>}` 参数时，返回 HTTP `400` 及业务错误码 `100400`。
+- **E2**: 发布为 `active` 或触发执行时发现非法 `definition`（缺失 `steps`、`key` 重复、未知 `type`、环依赖、引用不存在的 `depends_on`、引用非上游输出、非法 `outputs` 声明或存在绝对路径/`..` 路径穿越）时，拒绝执行并返回 HTTP `400` 及业务错误码 `100400`（指明字段路径与原因）；审批接口缺失必填 `approved` 字段时同样返回 HTTP `400`（`100400`）。
+- **E3**: 调用 `/api/v1/workflows/:id/runs` 或 `/api/v1/runs/*` 未携带有效 Bearer JWT 时，返回 HTTP `401` 及业务错误码 `100401`；查询或操作不存在的 Workflow / Run / Step / Artifact 时返回 HTTP `404` 及业务错误码 `100404`。
+- **E4**: 对终态（`succeeded` / `failed` / `cancelled`）实例执行审批或取消，或对非 `waiting_approval` 步骤执行审批时，返回 HTTP `409` 及业务错误码 `100409`。
+- **E5**: `command` 节点超时或非零退出、或缺少 `outputs` 声明的必填产物文件时，终止进程组、记录完整 `stdout`/`stderr` 与 `exit_code`，节点置为 `failed`。
 
 ## Examples
 触发研发发布流程示例：
@@ -36,8 +71,29 @@ Not implemented
 }
 ```
 
+查询运行实例响应示例（`GET /api/v1/runs/101`）：
+```json
+{
+  "code": 0,
+  "message": "ok",
+  "request_id": "req-run-101",
+  "data": {
+    "id": 101,
+    "workflow_id": 1,
+    "workflow_version": 2,
+    "status": "waiting_approval",
+    "steps": [
+      { "step_key": "ci", "type": "command", "status": "succeeded", "revision": 1, "attempt": 1, "exit_code": 0 },
+      { "step_key": "approve", "type": "approval", "status": "waiting_approval", "revision": 1, "attempt": 1 },
+      { "step_key": "deploy", "type": "command", "status": "pending", "revision": 1, "attempt": 0 }
+    ]
+  }
+}
+```
+
 ## Conformance
-none yet
+- [workflow_execution_test.go](../../conformance/spec002_workflow_execution/workflow_execution_test.go)
 
 ## Related Specs
 - [001-workflow-api.md](001-workflow-api.md)
+- [003-ai-dev-workflow.md](003-ai-dev-workflow.md)

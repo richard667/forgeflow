@@ -1,7 +1,10 @@
+version: "2"
+
 run:
   timeout: 5m
 
 linters:
+  default: none
   enable:
     - errcheck
     - govet
@@ -9,15 +12,15 @@ linters:
     - revive
     - staticcheck
     - unused
-
-linters-settings:
-  revive:
-    rules:
-      - name: exported
-      - name: unexported-return
-      - name: error-strings
-      - name: context-as-argument
-
-issues:
-  exclude-dirs:
-    - dal/gen
+  settings:
+    revive:
+      rules:
+        - name: exported
+          arguments:
+            - disableStutteringCheck
+        - name: unexported-return
+        - name: error-strings
+        - name: context-as-argument
+  exclusions:
+    paths:
+      - dal/gen

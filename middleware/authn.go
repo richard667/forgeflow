@@ -8,12 +8,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gin-gonic/gin"
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/richard667/forgeflow/config"
 	"github.com/richard667/forgeflow/consts/common"
 	"github.com/richard667/forgeflow/consts/errcode"
 	"github.com/richard667/forgeflow/logger"
-	"github.com/gin-gonic/gin"
-	"github.com/golang-jwt/jwt/v5"
 	"go.uber.org/zap"
 )
 
