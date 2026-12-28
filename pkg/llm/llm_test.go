@@ -117,6 +117,7 @@ func TestInlineThinkSplitterAndAnthropicStream(t *testing.T) {
 			`data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"tu_1","name":"read_file"}}`,
 			`data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"a.go\"}"}}`,
 			`data: {"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"完成！"}}`,
+			`data: {"type":"message_stop"}`,
 		}
 		for _, l := range lines {
 			_, _ = w.Write([]byte(l + "\n\n"))
@@ -144,4 +145,55 @@ func TestInlineThinkSplitterAndAnthropicStream(t *testing.T) {
 	if len(events) < 4 {
 		t.Fatalf("expected >=4 stream events, got %v", events)
 	}
+}
+
+func TestChatStream_R22_ErrorFramesAndPrematureEOF(t *testing.T) {
+	t.Run("openai_error_frame_rejected", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n"))
+			_, _ = w.Write([]byte("data: {\"error\":{\"message\":\"upstream overloaded\"}}\n\n"))
+		}))
+		defer srv.Close()
+		c := NewHTTPClient(srv.Client())
+		_, err := c.ChatStream(context.Background(), Request{
+			Provider: "openai_compatible", Model: "m", BaseURL: srv.URL, APIKey: "sk-test",
+			Messages: []Message{{Role: "user", Content: "hi"}},
+		}, nil)
+		if err == nil {
+			t.Fatalf("[R22] expected error on OpenAI in-stream error frame")
+		}
+	})
+
+	t.Run("openai_premature_eof_rejected", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"halfway\"}}]}\n\n"))
+		}))
+		defer srv.Close()
+		c := NewHTTPClient(srv.Client())
+		_, err := c.ChatStream(context.Background(), Request{
+			Provider: "openai_compatible", Model: "m", BaseURL: srv.URL, APIKey: "sk-test",
+			Messages: []Message{{Role: "user", Content: "hi"}},
+		}, nil)
+		if err == nil {
+			t.Fatalf("[R22] expected error on OpenAI premature EOF without [DONE]")
+		}
+	})
+
+	t.Run("anthropic_error_event_rejected", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("event: error\ndata: {\"type\":\"error\",\"error\":{\"message\":\"rate_limit\"}}\n\n"))
+		}))
+		defer srv.Close()
+		c := NewHTTPClient(srv.Client())
+		_, err := c.ChatStream(context.Background(), Request{
+			Provider: "anthropic", Model: "claude", BaseURL: srv.URL, APIKey: "sk-test",
+			Messages: []Message{{Role: "user", Content: "hi"}},
+		}, nil)
+		if err == nil {
+			t.Fatalf("[R22] expected error on Anthropic error event")
+		}
+	})
 }

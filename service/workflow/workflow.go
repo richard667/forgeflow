@@ -102,6 +102,10 @@ func (s *workflowService) Create(ctx context.Context, in CreateInput) (Workflow,
 	} else if len(key) < 2 || len(key) > 64 {
 		return Workflow{}, errcode.InvalidParam("key must be 2-64 chars")
 	}
+	trimmedName := strings.TrimSpace(in.Name)
+	if trimmedName == "" || len([]rune(trimmedName)) > 128 {
+		return Workflow{}, errcode.InvalidParam("name is required and must be 1-128 characters after trimming")
+	}
 	if err := validateJSONObject(in.Definition); err != nil {
 		return Workflow{}, errcode.InvalidParam(err.Error())
 	}
@@ -115,7 +119,7 @@ func (s *workflowService) Create(ctx context.Context, in CreateInput) (Workflow,
 
 	row, err := dal.Get().CreateWorkflow(ctx, gen.CreateWorkflowParams{
 		Key:           key,
-		Name:          strings.TrimSpace(in.Name),
+		Name:          trimmedName,
 		Description:   strings.TrimSpace(in.Description),
 		Status:        int16(consts.WorkflowStatusDraft),
 		Definition:    in.Definition,
@@ -238,6 +242,10 @@ func (s *workflowService) Update(ctx context.Context, in UpdateInput) (Workflow,
 	if in.ID <= 0 {
 		return Workflow{}, errcode.InvalidParam("invalid workflow id")
 	}
+	trimmedName := strings.TrimSpace(in.Name)
+	if trimmedName == "" || len([]rune(trimmedName)) > 128 {
+		return Workflow{}, errcode.InvalidParam("name is required and must be 1-128 characters after trimming")
+	}
 	if err := validateJSONObject(in.Definition); err != nil {
 		return Workflow{}, errcode.InvalidParam(err.Error())
 	}
@@ -256,7 +264,7 @@ func (s *workflowService) Update(ctx context.Context, in UpdateInput) (Workflow,
 
 	row, err := dal.Get().UpdateWorkflow(ctx, gen.UpdateWorkflowParams{
 		ID:            in.ID,
-		Name:          strings.TrimSpace(in.Name),
+		Name:          trimmedName,
 		Description:   strings.TrimSpace(in.Description),
 		Status:        int16(in.Status),
 		Definition:    in.Definition,

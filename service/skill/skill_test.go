@@ -37,3 +37,16 @@ func TestSanitizeSkillRelativePath(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateSkillFields_R36_PathTreeConflictsRejected(t *testing.T) {
+	cases := [][]SkillFile{
+		{{Path: "a", Content: "file"}, {Path: "a/b", Content: "nested"}},
+		{{Path: "a/b", Content: "nested"}, {Path: "a", Content: "file"}},
+		{{Path: "SKILL.md/nested.txt", Content: "conflict with SKILL.md"}},
+	}
+	for i, files := range cases {
+		if _, _, _, err := validateSkillFields("Skill", "# Body", files); err == nil {
+			t.Fatalf("[R36] case %d: expected path tree conflict rejected for %+v", i, files)
+		}
+	}
+}

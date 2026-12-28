@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	sq "github.com/Masterminds/squirrel"
@@ -50,19 +51,20 @@ type StepRunDetail struct {
 
 // RunDetail 表示执行实例完整详情的领域模型。
 type RunDetail struct {
-	ID              int64           `json:"id"`
-	WorkflowID      int64           `json:"workflow_id"`
-	WorkflowVersion int32           `json:"workflow_version"`
-	Status          string          `json:"status"`
-	TriggerType     string          `json:"trigger_type"`
-	TriggeredBy     string          `json:"triggered_by"`
-	Params          map[string]any  `json:"params"`
-	Outputs         map[string]any  `json:"outputs"`
-	ErrorMessage    *string         `json:"error_message,omitempty"`
-	StartedAt       *time.Time      `json:"started_at,omitempty"`
-	FinishedAt      *time.Time      `json:"finished_at,omitempty"`
-	CreatedAt       time.Time       `json:"created_at"`
-	Steps           []StepRunDetail `json:"steps"`
+	ID                 int64           `json:"id"`
+	WorkflowID         int64           `json:"workflow_id"`
+	WorkflowVersion    int32           `json:"workflow_version"`
+	Status             string          `json:"status"`
+	TriggerType        string          `json:"trigger_type"`
+	TriggeredBy        string          `json:"triggered_by"`
+	Params             map[string]any  `json:"params"`
+	Outputs            map[string]any  `json:"outputs"`
+	DefinitionSnapshot json.RawMessage `json:"definition_snapshot,omitempty"`
+	ErrorMessage       *string         `json:"error_message,omitempty"`
+	StartedAt          *time.Time      `json:"started_at,omitempty"`
+	FinishedAt         *time.Time      `json:"finished_at,omitempty"`
+	CreatedAt          time.Time       `json:"created_at"`
+	Steps              []StepRunDetail `json:"steps"`
 }
 
 // StepLogsDetail 表示步骤执行日志与产物清单。
@@ -233,6 +235,9 @@ type runService struct {
 	workerNotify map[int64]chan struct{}
 	taskWaiters  map[int64]chan WorkerTaskCompletion
 
+	recoverMu sync.Mutex
+	recovered atomic.Bool
+
 	executors map[string]StepExecutor
 }
 
@@ -264,8 +269,13 @@ func (s *runService) RecoverOnStartup(ctx context.Context) error {
 	if dal.Get() == nil {
 		return nil
 	}
+	s.recoverMu.Lock()
+	defer s.recoverMu.Unlock()
+	if s.recovered.Load() {
+		return nil
+	}
 	msg := "interrupted by server restart"
-	return dal.WithTx(ctx, func(q gen.Querier) error {
+	err := dal.WithTx(ctx, func(q gen.Querier) error {
 		if err := q.CancelOrphanWorkerTasks(ctx); err != nil {
 			return fmt.Errorf("cancel orphan worker tasks: %w", err)
 		}
@@ -277,6 +287,18 @@ func (s *runService) RecoverOnStartup(ctx context.Context) error {
 		}
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	s.recovered.Store(true)
+	return nil
+}
+
+func (s *runService) ensureRecovered(ctx context.Context) error {
+	if s.recovered.Load() {
+		return nil
+	}
+	return s.RecoverOnStartup(ctx)
 }
 
 // Shutdown 取消所有活跃执行实例的上下文并等待后台调度协程退出。
@@ -1292,19 +1314,20 @@ func toRunDetail(r gen.WorkflowRun, steps []gen.WorkflowStepRun) RunDetail {
 		stepDTOs = append(stepDTOs, toStepRunDetail(st))
 	}
 	return RunDetail{
-		ID:              r.ID,
-		WorkflowID:      r.WorkflowID,
-		WorkflowVersion: r.WorkflowVersion,
-		Status:          consts.RunStatus(r.Status).String(),
-		TriggerType:     consts.TriggerType(r.TriggerType).String(),
-		TriggeredBy:     r.TriggeredBy,
-		Params:          decodeJSONMap(r.Params),
-		Outputs:         decodeJSONMap(r.Outputs),
-		ErrorMessage:    r.ErrorMessage,
-		StartedAt:       r.StartedAt,
-		FinishedAt:      r.FinishedAt,
-		CreatedAt:       r.CreatedAt,
-		Steps:           stepDTOs,
+		ID:                 r.ID,
+		WorkflowID:         r.WorkflowID,
+		WorkflowVersion:    r.WorkflowVersion,
+		Status:             consts.RunStatus(r.Status).String(),
+		TriggerType:        consts.TriggerType(r.TriggerType).String(),
+		TriggeredBy:        r.TriggeredBy,
+		Params:             decodeJSONMap(r.Params),
+		Outputs:            decodeJSONMap(r.Outputs),
+		DefinitionSnapshot: append(json.RawMessage(nil), r.DefinitionSnapshot...),
+		ErrorMessage:       r.ErrorMessage,
+		StartedAt:          r.StartedAt,
+		FinishedAt:         r.FinishedAt,
+		CreatedAt:          r.CreatedAt,
+		Steps:              stepDTOs,
 	}
 }
 

@@ -135,14 +135,17 @@ type CreateSessionInput struct {
 	CreatedBy     string
 }
 
-// UpdateSessionInput 定义更新独立聊天会话绑定节点/目录或标题的入参。
+// UpdateSessionInput 定义更新独立聊天会话绑定节点/目录或标题的入参（R25：未传字段保持原值不覆盖）。
 type UpdateSessionInput struct {
-	AssistantID   int64
-	SessionID     int64
-	Title         string
-	WorkerID      *int64
-	WorkspacePath string
-	SpecDir       string
+	AssistantID      int64
+	SessionID        int64
+	Title            *string
+	HasWorkerID      bool
+	WorkerID         *int64
+	HasWorkspacePath bool
+	WorkspacePath    string
+	HasSpecDir       bool
+	SpecDir          string
 }
 
 // Message 表示独立会话中的单条对话消息（含持久化思考过程与工具调用轨迹）。
@@ -523,9 +526,14 @@ func (s *assistantService) CreateSession(ctx context.Context, in CreateSessionIn
 	if t == "" {
 		t = "新对话"
 	}
-	sd, err := sanitizeSpecDir(in.SpecDir)
-	if err != nil {
-		return Session{}, errcode.InvalidParam(err.Error())
+	// R25: 创建会话时未显式指定 spec_dir 则保留空串，使读写 Spec 时能正确继承小助手自定义的 spec_dir。
+	sd := ""
+	if strings.TrimSpace(in.SpecDir) != "" {
+		var err error
+		sd, err = sanitizeSpecDir(in.SpecDir)
+		if err != nil {
+			return Session{}, errcode.InvalidParam(err.Error())
+		}
 	}
 	row, err := dal.Get().CreateAssistantSession(ctx, gen.CreateAssistantSessionParams{
 		AssistantID:   in.AssistantID,
@@ -541,19 +549,51 @@ func (s *assistantService) CreateSession(ctx context.Context, in CreateSessionIn
 	return toSessionDomain(row), nil
 }
 
-// UpdateSession 更新独立聊天会话的绑定节点、仓库目录或标题（Spec 006 B4）。
+// UpdateSession 更新独立聊天会话的绑定节点、仓库目录或标题（R25：仅更新调用方实际传入的字段，未传字段原样保留）。
 func (s *assistantService) UpdateSession(ctx context.Context, in UpdateSessionInput) (Session, error) {
-	sd, err := sanitizeSpecDir(in.SpecDir)
+	existing, err := dal.Get().GetAssistantSessionByID(ctx, gen.GetAssistantSessionByIDParams{
+		ID:          in.SessionID,
+		AssistantID: in.AssistantID,
+	})
 	if err != nil {
-		return Session{}, errcode.InvalidParam(err.Error())
+		if errors.Is(err, pgx.ErrNoRows) {
+			return Session{}, errcode.NotFound("session not found")
+		}
+		return Session{}, fmt.Errorf("get assistant session %d: %w", in.SessionID, err)
 	}
+
+	nextTitle := ""
+	if in.Title != nil {
+		nextTitle = strings.TrimSpace(*in.Title)
+	}
+	nextWorkerID := existing.WorkerID
+	if in.HasWorkerID {
+		nextWorkerID = in.WorkerID
+	}
+	nextWorkspace := existing.WorkspacePath
+	if in.HasWorkspacePath {
+		nextWorkspace = strings.TrimSpace(in.WorkspacePath)
+	}
+	nextSpecDir := existing.SpecDir
+	if in.HasSpecDir {
+		if strings.TrimSpace(in.SpecDir) == "" {
+			nextSpecDir = ""
+		} else {
+			sd, sErr := sanitizeSpecDir(in.SpecDir)
+			if sErr != nil {
+				return Session{}, errcode.InvalidParam(sErr.Error())
+			}
+			nextSpecDir = sd
+		}
+	}
+
 	row, err := dal.Get().UpdateAssistantSession(ctx, gen.UpdateAssistantSessionParams{
 		ID:            in.SessionID,
 		AssistantID:   in.AssistantID,
-		Column3:       strings.TrimSpace(in.Title),
-		WorkerID:      in.WorkerID,
-		WorkspacePath: strings.TrimSpace(in.WorkspacePath),
-		SpecDir:       sd,
+		Column3:       nextTitle,
+		WorkerID:      nextWorkerID,
+		WorkspacePath: nextWorkspace,
+		SpecDir:       nextSpecDir,
 	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -646,6 +686,13 @@ func (s *assistantService) SendMessage(ctx context.Context, in SendMessageInput,
 	rtCfg, err := s.buildRuntimeConfig(ctx, row)
 	if err != nil {
 		return SendMessageResult{}, err
+	}
+	// R24 / Spec 006 E4: 未配置加密 api_key 且 api_key_env 未解析出有效密钥时返回 503，不发送匿名请求。
+	if strings.TrimSpace(rtCfg.APIKeyPlain) == "" {
+		envName := strings.TrimSpace(row.ApiKeyEnv)
+		if envName == "" || strings.TrimSpace(os.Getenv(envName)) == "" {
+			return SendMessageResult{}, errcode.ServiceUnavailable("assistant API key is not configured", nil)
+		}
 	}
 
 	historyRows, err := dal.Get().ListAssistantMessages(ctx, sessRow.ID)
@@ -756,6 +803,19 @@ func (s *assistantService) resolveEffectiveWorkspace(ctx context.Context, a Assi
 				return "", "", errcode.NotFound("session not found")
 			}
 			return "", "", fmt.Errorf("get session %d: %w", *sessionID, err)
+		}
+		// R26: 明确拒绝指向非本机远程节点的 Spec 读写，避免静默落盘到 Server 本机。
+		if sess.WorkerID != nil && *sess.WorkerID > 0 {
+			w, wErr := dal.Get().GetWorkerByID(ctx, *sess.WorkerID)
+			if wErr != nil {
+				if errors.Is(wErr, pgx.ErrNoRows) {
+					return "", "", errcode.InvalidParam(fmt.Sprintf("session worker_id %d not found", *sess.WorkerID))
+				}
+				return "", "", fmt.Errorf("lookup session worker %d: %w", *sess.WorkerID, wErr)
+			}
+			if !w.IsBuiltin {
+				return "", "", errcode.InvalidParam(fmt.Sprintf("writing specs to remote worker %q is not supported; please select the local builtin node", w.Name))
+			}
 		}
 		if ws == "" {
 			ws = strings.TrimSpace(sess.WorkspacePath)

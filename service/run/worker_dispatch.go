@@ -260,6 +260,10 @@ func (s *runService) PollWorkerTask(ctx context.Context, workerID int64, timeout
 	if workerID <= 0 {
 		return nil, errcode.InvalidParam("invalid worker id")
 	}
+	// R04/R40: 启动恢复尚未完成前禁止领取任何任务；若 DB 已恢复则自动补执行恢复。
+	if err := s.ensureRecovered(ctx); err != nil {
+		return nil, errcode.ServiceUnavailable("startup orphan recovery not completed", err)
+	}
 	if timeoutSec <= 0 {
 		timeoutSec = 10
 	}
@@ -480,6 +484,38 @@ func resolveLLMRequestForStep(
 	jsonMode bool,
 ) (llm.Request, error) {
 	if ref := strings.TrimSpace(assistantRef); ref != "" {
+		// R23: 优先使用 Run 创建时冻结在 definition_snapshot 中的非敏感配置与 Skills，仅动态加载受控凭据。
+		if frozen, hasFrozen := def.Assistants[ref]; hasFrozen && strings.TrimSpace(frozen.Provider) != "" && strings.TrimSpace(frozen.Model) != "" {
+			plainKey := ""
+			apiKeyEnv := frozen.APIKeyEnv
+			if rtCfg, rErr := assistantsvc.NewAssistantService().ResolveRuntimeConfig(ctx, ref); rErr == nil {
+				plainKey = rtCfg.APIKeyPlain
+				if apiKeyEnv == "" {
+					apiKeyEnv = rtCfg.Assistant.APIKeyEnv
+				}
+			}
+			sysPrompt := frozen.SystemPrompt
+			if override := strings.TrimSpace(stepSystemPrompt); override != "" && override != strings.TrimSpace(frozen.SystemPrompt) {
+				if sysPrompt != "" {
+					sysPrompt = sysPrompt + "\n\n" + override
+				} else {
+					sysPrompt = override
+				}
+			}
+			return llm.Request{
+				Provider:    frozen.Provider,
+				Model:       frozen.Model,
+				BaseURL:     frozen.BaseURL,
+				APIKey:      plainKey,
+				APIKeyEnv:   apiKeyEnv,
+				System:      sysPrompt,
+				Messages:    msgs,
+				Temperature: frozen.Temperature,
+				MaxTokens:   frozen.MaxTokens,
+				JSONMode:    jsonMode,
+			}, nil
+		}
+
 		rtCfg, err := assistantsvc.NewAssistantService().ResolveRuntimeConfig(ctx, ref)
 		if err != nil {
 			return llm.Request{}, err

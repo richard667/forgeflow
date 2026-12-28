@@ -104,7 +104,7 @@ export function RunDetailPage() {
   const [chatMsgs, setChatMsgs] = useState<ChatMessageDetail[]>([])
   const [chatInput, setChatInput] = useState('')
   const [chatSending, setChatSending] = useState(false)
-  const [draftSpec, setDraftSpec] = useState('')
+  const [draftByKey, setDraftByKey] = useState<Record<string, { text: string; edited: boolean }>>({})
   const [specPreview, setSpecPreview] = useState(false)
   const [confirming, setConfirming] = useState(false)
 
@@ -155,21 +155,33 @@ export function RunDetailPage() {
     [run, selectedStepKey],
   )
 
+  // R34: 按 run + step + revision 隔离 Spec 草案与人工编辑状态，避免切换步骤或打回后提交过期草案。
+  const draftStateKey = run && selectedStep ? `${run.id}:${selectedStep.step_key}:${selectedStep.revision}` : ''
+  const currentDraftEntry = draftStateKey ? draftByKey[draftStateKey] : undefined
+  const draftSpec = currentDraftEntry?.text ?? ''
+
   const loadStepDetails = useCallback(async () => {
     if (!run || !selectedStep) return
+    const targetKey = `${run.id}:${selectedStep.step_key}:${selectedStep.revision}`
     try {
       if (selectedStep.type === 'chat') {
         const msgs = await api.listChatMessages(run.id, selectedStep.step_key)
         setChatMsgs(msgs)
-        const latestDraft = [...msgs].reverse().find((m) => m.draft_spec)?.draft_spec
-        if (latestDraft && !draftSpec) setDraftSpec(latestDraft)
+        const latestInRev = [...msgs].reverse().find((m) => m.revision === selectedStep.revision && m.role === 'assistant')
+        const latestDraft = latestInRev?.draft_spec || ''
+        if (latestDraft) {
+          setDraftByKey((prev) => {
+            if (prev[targetKey]?.edited) return prev
+            return { ...prev, [targetKey]: { text: latestDraft, edited: false } }
+          })
+        }
       }
       const l = await api.getStepLogs(run.id, selectedStep.step_key)
       setLogs(l)
     } catch {
       // ignore transient
     }
-  }, [run, selectedStep, draftSpec])
+  }, [run, selectedStep])
 
   useEffect(() => {
     void loadStepDetails()
@@ -178,6 +190,10 @@ export function RunDetailPage() {
   const graph = useMemo(() => {
     if (!run) return { nodes: [], edges: [] }
     const stepMap = Object.fromEntries(run.steps.map((s) => [s.step_key, s]))
+    // R33: 优先使用该 Run 冻结的 definition_snapshot 构图，避免修改模板后历史 Run 图与真实步骤错位。
+    if (run.definition_snapshot?.steps?.length) {
+      return definitionToGraph(run.definition_snapshot, stepMap)
+    }
     if (workflow?.definition?.steps?.length) {
       return definitionToGraph(workflow.definition, stepMap)
     }
@@ -197,7 +213,12 @@ export function RunDetailPage() {
     try {
       const reply = await api.sendChatMessage(run.id, selectedStep.step_key, chatInput.trim())
       setChatInput('')
-      if (reply.draft_spec) setDraftSpec(reply.draft_spec)
+      if (draftStateKey) {
+        setDraftByKey((prev) => ({
+          ...prev,
+          [draftStateKey]: { text: reply.draft_spec || '', edited: false },
+        }))
+      }
       await loadStepDetails()
       await refreshRun()
     } catch (err) {
@@ -212,7 +233,9 @@ export function RunDetailPage() {
     setConfirming(true)
     setError('')
     try {
-      await api.confirmChatStep(run.id, selectedStep.step_key, draftSpec.trim() || undefined)
+      // R34: 仅当用户明确手工编辑过草案内容时才传 spec_content，否则交给服务端按最新轮次/全历史汇总。
+      const explicitSpec = currentDraftEntry?.edited ? currentDraftEntry.text.trim() || undefined : undefined
+      await api.confirmChatStep(run.id, selectedStep.step_key, explicitSpec)
       await refreshRun()
       await loadStepDetails()
     } catch (err) {
@@ -498,7 +521,11 @@ export function RunDetailPage() {
                   ) : (
                     <textarea
                       value={draftSpec}
-                      onChange={(e) => setDraftSpec(e.target.value)}
+                      onChange={(e) => {
+                        if (!draftStateKey) return
+                        const val = e.target.value
+                        setDraftByKey((prev) => ({ ...prev, [draftStateKey]: { text: val, edited: true } }))
+                      }}
                       placeholder="AI 提议定稿时会自动填充草案；也可手工编辑或留空后直接点击「确认定稿」由模型汇总生成。"
                       className="flex-1 resize-none p-3.5 font-mono text-xs text-slate-800 focus:outline-none"
                     />

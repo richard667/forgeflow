@@ -402,3 +402,34 @@ func TestSpec001_B9_WorkflowWorkerAndWorkspaceBinding(t *testing.T) {
 
 	_ = []struct{ spec string }{{spec: "B9"}}
 }
+
+// TestSpec001_E3_R29_WhitespaceOnlyNameRejected 验证全空格工作流名称在创建和更新时均返回 400（R29）。
+func TestSpec001_E3_R29_WhitespaceOnlyNameRejected(t *testing.T) {
+	harness.ResetDB(t, "")
+	srv := harness.StartServer(t, "")
+	token := srv.SignToken(t, "admin")
+
+	badCreate := []byte(`{"name":"    ","definition":{}}`)
+	st, _, raw := srv.DoJSON(t, http.MethodPost, "/api/v1/workflows", token, badCreate)
+	if st != http.StatusBadRequest {
+		t.Fatalf("[R29] whitespace-only name on create expected 400, got %d body=%s", st, string(raw))
+	}
+
+	okCreate := []byte(`{"name":"Valid WF","definition":{}}`)
+	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workflows", token, okCreate)
+	if st != http.StatusCreated {
+		t.Fatalf("create valid wf: %d %s", st, string(raw))
+	}
+	var created struct {
+		Data struct {
+			ID int64 `json:"id"`
+		} `json:"data"`
+	}
+	harness.MustDecodeJSON(t, raw, &created)
+
+	badUpd := []byte(`{"name":"   \t  ","status":"draft","definition":{}}`)
+	st, _, raw = srv.DoJSON(t, http.MethodPut, fmt.Sprintf("/api/v1/workflows/%d", created.Data.ID), token, badUpd)
+	if st != http.StatusBadRequest {
+		t.Fatalf("[R29] whitespace-only name on update expected 400, got %d body=%s", st, string(raw))
+	}
+}

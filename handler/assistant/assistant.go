@@ -138,13 +138,6 @@ type createSessionReq struct {
 	SpecDir       string `json:"spec_dir"`
 }
 
-type updateSessionReq struct {
-	Title         string `json:"title"`
-	WorkerID      *int64 `json:"worker_id"`
-	WorkspacePath string `json:"workspace_path"`
-	SpecDir       string `json:"spec_dir"`
-}
-
 type sendMessageReq struct {
 	Content string `json:"content"`
 	Stream  bool   `json:"stream"`
@@ -324,19 +317,53 @@ func UpdateSession(c *gin.Context) {
 		writeError(c, errcode.InvalidParam("invalid session id"))
 		return
 	}
-	var req updateSessionReq
-	if err := c.ShouldBindJSON(&req); err != nil {
+	var rawMap map[string]json.RawMessage
+	if err := c.ShouldBindJSON(&rawMap); err != nil {
 		writeError(c, errcode.InvalidParam(err.Error()))
 		return
 	}
-	sess, err := service.Get().Assistant.UpdateSession(ctx, assistantsvc.UpdateSessionInput{
-		AssistantID:   id,
-		SessionID:     sid,
-		Title:         req.Title,
-		WorkerID:      req.WorkerID,
-		WorkspacePath: req.WorkspacePath,
-		SpecDir:       req.SpecDir,
-	})
+	in := assistantsvc.UpdateSessionInput{
+		AssistantID: id,
+		SessionID:   sid,
+	}
+	if rawTitle, ok := rawMap["title"]; ok {
+		var t string
+		if err := json.Unmarshal(rawTitle, &t); err != nil {
+			writeError(c, errcode.InvalidParam("invalid title"))
+			return
+		}
+		in.Title = &t
+	}
+	if rawWID, ok := rawMap["worker_id"]; ok {
+		in.HasWorkerID = true
+		if string(rawWID) != "null" {
+			var wid int64
+			if err := json.Unmarshal(rawWID, &wid); err != nil {
+				writeError(c, errcode.InvalidParam("invalid worker_id"))
+				return
+			}
+			in.WorkerID = &wid
+		}
+	}
+	if rawWS, ok := rawMap["workspace_path"]; ok {
+		var ws string
+		if err := json.Unmarshal(rawWS, &ws); err != nil {
+			writeError(c, errcode.InvalidParam("invalid workspace_path"))
+			return
+		}
+		in.HasWorkspacePath = true
+		in.WorkspacePath = ws
+	}
+	if rawSD, ok := rawMap["spec_dir"]; ok {
+		var sd string
+		if err := json.Unmarshal(rawSD, &sd); err != nil {
+			writeError(c, errcode.InvalidParam("invalid spec_dir"))
+			return
+		}
+		in.HasSpecDir = true
+		in.SpecDir = sd
+	}
+	sess, err := service.Get().Assistant.UpdateSession(ctx, in)
 	if err != nil {
 		writeError(c, err)
 		return

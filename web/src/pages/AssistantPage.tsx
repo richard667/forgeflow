@@ -155,10 +155,13 @@ export function AssistantPage() {
   const [input, setInput] = useState('')
   const [useStream, setUseStream] = useState(true)
   const [sending, setSending] = useState(false)
+  const [streamingSessionId, setStreamingSessionId] = useState<number | null>(null)
   const [streamingThinking, setStreamingThinking] = useState('')
   const [streamingToolCalls, setStreamingToolCalls] = useState<ToolCallDTO[]>([])
   const [streamingReply, setStreamingReply] = useState('')
   const [error, setError] = useState('')
+  const activeSessionIdRef = useRef<number | null>(null)
+  const loadMsgSeqRef = useRef(0)
 
   // 小助手配置弹窗
   const [modalOpen, setModalOpen] = useState(false)
@@ -230,24 +233,40 @@ export function AssistantPage() {
   }, [selectedId, loadSessions])
 
   useEffect(() => {
+    activeSessionIdRef.current = activeSessionId
     if (!selectedId || !activeSessionId) {
       setMessages([])
       return
     }
     const sess = sessions.find((s) => s.id === activeSessionId)
     if (sess) {
-      setSessionWorkerId(sess.worker_id ?? workers[0]?.id ?? null)
+      const builtinWorker = workers.find((w) => w.is_builtin) || workers[0]
+      setSessionWorkerId(sess.worker_id ?? builtinWorker?.id ?? null)
       setSessionWorkspacePath(sess.workspace_path || '')
       setSessionSpecDir(sess.spec_dir || 'docs/specs')
     }
+    const reqSeq = ++loadMsgSeqRef.current
+    const targetSid = activeSessionId
     api
-      .listAssistantMessages(selectedId, activeSessionId)
-      .then((res) => setMessages(res.items || []))
-      .catch((err) => setError(err instanceof ApiError ? err.message : '加载消息历史失败'))
+      .listAssistantMessages(selectedId, targetSid)
+      .then((res) => {
+        if (loadMsgSeqRef.current === reqSeq && activeSessionIdRef.current === targetSid) {
+          setMessages(res.items || [])
+        }
+      })
+      .catch((err) => {
+        if (loadMsgSeqRef.current === reqSeq && activeSessionIdRef.current === targetSid) {
+          setError(err instanceof ApiError ? err.message : '加载消息历史失败')
+        }
+      })
   }, [selectedId, activeSessionId, sessions, workers])
 
-  const persistSessionWorkspace = async (nextWorkerId: number | null, nextPath: string, nextSpecDir: string) => {
-    if (!selectedId || !activeSessionId) return
+  const persistSessionWorkspace = async (
+    nextWorkerId: number | null,
+    nextPath: string,
+    nextSpecDir: string,
+  ): Promise<boolean> => {
+    if (!selectedId || !activeSessionId) return true
     try {
       const updated = await api.updateAssistantSession(selectedId, activeSessionId, {
         worker_id: nextWorkerId,
@@ -255,8 +274,10 @@ export function AssistantPage() {
         spec_dir: nextSpecDir.trim() || 'docs/specs',
       })
       setSessions((prev) => prev.map((s) => (s.id === updated.id ? updated : s)))
+      return true
     } catch (err) {
       setError(err instanceof ApiError ? err.message : '保存会话绑定目录失败')
+      return false
     }
   }
 
@@ -310,14 +331,16 @@ export function AssistantPage() {
       if (!targetSessionId) {
         const created = await api.createAssistantSession(selectedId, {
           title: content.slice(0, 24),
-          worker_id: sessionWorkerId ?? workers[0]?.id ?? null,
+          worker_id: sessionWorkerId ?? workers.find((w) => w.is_builtin)?.id ?? workers[0]?.id ?? null,
           workspace_path: sessionWorkspacePath.trim(),
           spec_dir: sessionSpecDir.trim() || 'docs/specs',
         })
         setSessions((prev) => [created, ...prev])
         setActiveSessionId(created.id)
+        activeSessionIdRef.current = created.id
         targetSessionId = created.id
       }
+      setStreamingSessionId(targetSessionId)
 
       const tempUserMsg: AssistantMessageDTO = {
         id: -Date.now(),
@@ -343,21 +366,28 @@ export function AssistantPage() {
         onDelta: (chunk) => setStreamingReply((prev) => prev + chunk),
       })
 
+      setStreamingSessionId(null)
       setStreamingThinking('')
       setStreamingToolCalls([])
       setStreamingReply('')
-      setMessages((prev) => [
-        ...prev.filter((m) => m.id !== tempUserMsg.id),
-        res.user_message,
-        res.assistant_message,
-      ])
+      // R27: 仅当当前仍停留在原会话时才更新消息列表，避免切换会话后串流覆盖。
+      if (activeSessionIdRef.current === targetSessionId) {
+        setMessages((prev) => [
+          ...prev.filter((m) => m.id !== tempUserMsg.id),
+          res.user_message,
+          res.assistant_message,
+        ])
+      }
       setSessions((prev) => [res.session, ...prev.filter((s) => s.id !== res.session.id)])
     } catch (err) {
+      setStreamingSessionId(null)
       setStreamingThinking('')
       setStreamingToolCalls([])
       setStreamingReply('')
-      setMessages((prev) => prev.filter((m) => m.id > 0))
-      setInput(content)
+      if (activeSessionIdRef.current === targetSessionId) {
+        setMessages((prev) => prev.filter((m) => m.id > 0))
+        setInput(content)
+      }
       setError(err instanceof ApiError ? err.message : '发送消息失败')
     } finally {
       setSending(false)
@@ -435,7 +465,11 @@ export function AssistantPage() {
     setSavedSpecResult(null)
     try {
       if (activeSessionId) {
-        await persistSessionWorkspace(sessionWorkerId, targetPath, targetSpecDir)
+        const saved = await persistSessionWorkspace(sessionWorkerId, targetPath, targetSpecDir)
+        if (!saved) {
+          setSaveSpecError('保存会话绑定目录失败，已中止写入')
+          return
+        }
       }
       const res = await api.writeAssistantSpec(selectedAssistant.id, {
         session_id: activeSessionId,
@@ -473,15 +507,18 @@ export function AssistantPage() {
   const openEditModal = (a: AssistantDTO) => {
     setEditingId(a.id)
     setEditingKey(a.key)
+    // R28: 完整保留原有 provider（含 huggingface）、api_key_env、temperature、max_tokens 等未在简版表单展示的字段。
     setForm({
       name: a.name,
       description: a.description,
-      provider: a.provider === 'anthropic' ? 'anthropic' : 'openai_compatible',
+      provider: a.provider,
       base_url: a.base_url || '',
       model: a.model,
       api_key: '',
       clear_api_key: false,
-      api_key_env: '',
+      api_key_env: a.api_key_env || '',
+      temperature: a.temperature,
+      max_tokens: a.max_tokens,
       system_prompt: a.system_prompt || '',
       workspace_path: a.workspace_path || '',
       spec_dir: a.spec_dir || 'docs/specs',
@@ -523,6 +560,9 @@ export function AssistantPage() {
           model: form.model,
           api_key: form.api_key || undefined,
           clear_api_key: form.clear_api_key,
+          api_key_env: form.api_key_env,
+          temperature: form.temperature,
+          max_tokens: form.max_tokens,
           system_prompt: form.system_prompt,
           workspace_path: form.workspace_path?.trim() || '',
           spec_dir: form.spec_dir?.trim() || 'docs/specs',
@@ -547,7 +587,11 @@ export function AssistantPage() {
     }
   }
 
-  const isLiveStreaming = sending && (streamingThinking !== '' || streamingToolCalls.length > 0 || streamingReply !== '')
+  const isLiveStreaming =
+    sending &&
+    streamingSessionId !== null &&
+    streamingSessionId === activeSessionId &&
+    (streamingThinking !== '' || streamingToolCalls.length > 0 || streamingReply !== '')
 
   return (
     <div className="flex h-full min-h-0 bg-slate-50">
@@ -712,8 +756,8 @@ export function AssistantPage() {
               >
                 <option value="">选择节点...</option>
                 {workers.map((w) => (
-                  <option key={w.id} value={w.id}>
-                    {w.name} ({w.status})
+                  <option key={w.id} value={w.id} disabled={!w.is_builtin}>
+                    {w.name} ({w.status}){!w.is_builtin ? ' · 远程节点暂不支持写 Spec' : ''}
                   </option>
                 ))}
               </select>
@@ -1048,6 +1092,7 @@ export function AssistantPage() {
                   >
                     <option value="openai_compatible">openai_compatible (OpenAI/DeepSeek/vLLM)</option>
                     <option value="anthropic">anthropic (Claude API)</option>
+                    {form.provider === 'huggingface' && <option value="huggingface">huggingface (已配置)</option>}
                   </select>
                 </div>
                 <div>

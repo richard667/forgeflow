@@ -299,6 +299,7 @@ export interface RunDetail {
   triggered_by: string
   params: Record<string, unknown>
   outputs: Record<string, unknown>
+  definition_snapshot?: WorkflowDefinition
   error_message?: string
   started_at?: string
   finished_at?: string

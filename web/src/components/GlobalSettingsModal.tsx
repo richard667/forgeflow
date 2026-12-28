@@ -43,14 +43,43 @@ export function GlobalSettingsModal({
   const [modelList, setModelList] = useState<Array<{ alias: string; cfg: ModelConfig }>>(
     Object.entries(models).map(([alias, cfg]) => ({ alias, cfg: { ...cfg } })),
   )
-  const [paramList, setParamList] = useState<Array<{ key: string; value: string }>>(
-    Object.entries(params).map(([key, value]) => ({ key, value: String(value ?? '') })),
+  const [paramList, setParamList] = useState<
+    Array<{ key: string; rawText: string; origValue: unknown; dirty: boolean; wasNonString: boolean }>
+  >(
+    Object.entries(params).map(([key, value]) => ({
+      key,
+      rawText: typeof value === 'string' ? value : JSON.stringify(value),
+      origValue: value,
+      dirty: false,
+      wasNonString: typeof value !== 'string',
+    })),
   )
   const [outputList, setOutputList] = useState<Array<{ key: string; value: string }>>(
     Object.entries(outputs).map(([key, value]) => ({ key, value })),
   )
 
   if (!open) return null
+
+  const parseParamValue = (item: { rawText: string; origValue: unknown; dirty: boolean; wasNonString: boolean }): unknown => {
+    // R32: 未编辑的参数原样保留原始类型（boolean/number/object/array/null），不强制字符串化。
+    if (!item.dirty) return item.origValue
+    const trimmed = item.rawText.trim()
+    if (
+      item.wasNonString ||
+      trimmed === 'true' ||
+      trimmed === 'false' ||
+      trimmed === 'null' ||
+      (trimmed.startsWith('{') && trimmed.endsWith('}')) ||
+      (trimmed.startsWith('[') && trimmed.endsWith(']'))
+    ) {
+      try {
+        return JSON.parse(trimmed)
+      } catch {
+        return item.rawText
+      }
+    }
+    return item.rawText
+  }
 
   const handleConfirm = () => {
     const nextModels: Record<string, ModelConfig> = {}
@@ -59,7 +88,7 @@ export function GlobalSettingsModal({
     }
     const nextParams: Record<string, unknown> = {}
     for (const item of paramList) {
-      if (item.key.trim()) nextParams[item.key.trim()] = item.value
+      if (item.key.trim()) nextParams[item.key.trim()] = parseParamValue(item)
     }
     const nextOutputs: Record<string, string> = {}
     for (const item of outputList) {
@@ -243,7 +272,9 @@ export function GlobalSettingsModal({
               <h3 className="text-xs font-semibold uppercase text-slate-500">默认运行参数 (params)</h3>
               <button
                 type="button"
-                onClick={() => setParamList((p) => [...p, { key: '', value: '' }])}
+                onClick={() =>
+                  setParamList((p) => [...p, { key: '', rawText: '', origValue: '', dirty: true, wasNonString: false }])
+                }
                 className="inline-flex items-center gap-1 text-xs font-medium text-indigo-600"
               >
                 <Plus className="h-3.5 w-3.5" />
@@ -259,12 +290,14 @@ export function GlobalSettingsModal({
                   className="w-1/3 rounded-md border border-slate-300 px-2.5 py-1.5 font-mono text-xs"
                 />
                 <input
-                  value={p.value}
+                  value={p.rawText}
                   onChange={(e) =>
-                    setParamList((l) => l.map((x, i) => (i === idx ? { ...x, value: e.target.value } : x)))
+                    setParamList((l) =>
+                      l.map((x, i) => (i === idx ? { ...x, rawText: e.target.value, dirty: true } : x)),
+                    )
                   }
-                  placeholder="默认值"
-                  className="flex-1 rounded-md border border-slate-300 px-2.5 py-1.5 text-xs"
+                  placeholder="默认值（支持字符串或 JSON：true/123/{}/[]）"
+                  className="flex-1 rounded-md border border-slate-300 px-2.5 py-1.5 font-mono text-xs"
                 />
                 <button
                   type="button"

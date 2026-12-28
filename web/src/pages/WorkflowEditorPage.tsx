@@ -777,7 +777,12 @@ function EditorCanvas() {
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4">
           <div className="w-full max-w-md rounded-2xl bg-white p-6 shadow-xl">
             <h3 className="text-base font-bold text-slate-900">触发执行实例</h3>
-            <p className="mt-1 text-xs text-slate-500">输入 JSON 格式运行参数（将覆盖 definition.params 同名默认值）</p>
+            {workflow && (
+              <div className="mt-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-800">
+                本次将按已发布版本 <span className="font-mono font-semibold">v{workflow.version}</span> 运行；若画布刚有修改，请先点击「发布上线」保存后再触发。
+              </div>
+            )}
+            <p className="mt-2 text-xs text-slate-500">输入 JSON 格式运行参数（将覆盖 definition.params 同名默认值）</p>
             <textarea
               rows={6}
               value={runParamsText}

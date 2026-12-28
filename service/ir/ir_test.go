@@ -233,3 +233,32 @@ func TestResolveWorkflowBindings_R02LegacyAgentRefFallbackToAssistant(t *testing
 		t.Fatalf("expected legacy system prompt injected, got %q", def.Steps[0].ChatWith.SystemPrompt)
 	}
 }
+
+func TestValidateDefinition_R30_R31_StepKeyAndOutputPathRefValidation(t *testing.T) {
+	// R30: Slash or space in step key must be rejected
+	for _, badKey := range []string{"step/1", " leading", "trailing ", "a b"} {
+		raw := []byte(`{"schema_version":"v1","steps":[{"key":"` + badKey + `","name":"Bad","type":"command","with":{"cmd":"echo hi"}}]}`)
+		if _, err := ValidateDefinition(raw); err == nil {
+			t.Fatalf("[R30] expected invalid step key %q rejected", badKey)
+		}
+	}
+
+	// R31: Reference to unknown step inside outputs[k].path must be rejected at validation time
+	rawBadRef := []byte(`{
+		"schema_version": "v1",
+		"steps": [
+			{
+				"key": "s1",
+				"name": "Step 1",
+				"type": "command",
+				"with": {"cmd": "echo hi"},
+				"outputs": {
+					"report": {"from": "file", "path": "${steps.ghost.outputs.file}"}
+				}
+			}
+		]
+	}`)
+	if _, err := ValidateDefinition(rawBadRef); err == nil {
+		t.Fatalf("[R31] expected unknown step ref in outputs.path rejected")
+	}
+}

@@ -253,14 +253,21 @@ func validateSkillFields(name, content string, files []SkillFile) (string, strin
 	}
 
 	normalized := make([]SkillFile, 0, len(files))
-	seen := make(map[string]bool, len(files))
+	seen := make(map[string]bool, len(files)+1)
+	seen["SKILL.md"] = true
 	for _, f := range files {
 		cleanPath, err := sanitizeSkillRelativePath(f.Path)
 		if err != nil {
 			return "", "", nil, err
 		}
 		if seen[cleanPath] {
-			return "", "", nil, fmt.Errorf("duplicate skill file path %q", cleanPath)
+			return "", "", nil, fmt.Errorf("duplicate or reserved skill file path %q", cleanPath)
+		}
+		// R36: 校验路径树冲突（避免 a 与 a/b 或 SKILL.md/foo 同存导致物化目录/文件冲突）。
+		for existing := range seen {
+			if strings.HasPrefix(cleanPath, existing+"/") || strings.HasPrefix(existing, cleanPath+"/") {
+				return "", "", nil, fmt.Errorf("skill file path %q conflicts with %q", cleanPath, existing)
+			}
 		}
 		seen[cleanPath] = true
 		normalized = append(normalized, SkillFile{

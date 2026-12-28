@@ -5,7 +5,6 @@ import (
 	"errors"
 	"flag"
 	"net/http"
-	"os"
 	"os/signal"
 	"sync"
 	"syscall"
@@ -52,12 +51,11 @@ func main() {
 	llm.Init()
 	service.Init()
 
-	// 服务启动恢复：在同一事务内清理重启瞬间滞留的孤儿任务、步骤与实例，恢复失败时中止启动防止领取旧任务（R04 / Spec 002 B5）。
-	recoverCtx, recoverCancel := context.WithTimeout(ctx, 10*time.Second)
+	// 服务启动恢复：在同一事务内清理重启瞬间滞留的孤儿任务、步骤与实例；若此时 DB 暂不可用，不阻塞 /healthz 启动，
+	// 但 runService 会在恢复成功前拒绝 Worker 领取新任务并在 DB 恢复后自动重试恢复（R04 / R40 / Spec 001 E1）。
+	recoverCtx, recoverCancel := context.WithTimeout(ctx, 5*time.Second)
 	if err := service.Get().Run.RecoverOnStartup(recoverCtx); err != nil {
-		recoverCancel()
-		logger.Error(ctx, "recover orphan runs on startup failed", zap.Error(err))
-		os.Exit(1)
+		logger.Warn(ctx, "recover orphan runs on startup deferred until database is ready", zap.Error(err))
 	}
 	recoverCancel()
 

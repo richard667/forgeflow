@@ -14,18 +14,20 @@ import (
 
 var (
 	envNamePattern  = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+	stepKeyPattern  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
 	stepRefPattern  = regexp.MustCompile(`\$\{steps\.([A-Za-z0-9_-]+)\.outputs\.([A-Za-z0-9_-]+)\}`)
 	paramRefPattern = regexp.MustCompile(`\$\{params\.([A-Za-z0-9_.-]+)\}`)
 )
 
 // Definition 表示 forgeflow 统一的工作流 IR 定义。
 type Definition struct {
-	SchemaVersion string                 `json:"schema_version,omitempty"`
-	Workspace     string                 `json:"workspace,omitempty"`
-	Params        map[string]any         `json:"params,omitempty"`
-	Models        map[string]ModelConfig `json:"models,omitempty"`
-	Steps         []StepDef              `json:"steps"`
-	Outputs       map[string]string      `json:"outputs,omitempty"`
+	SchemaVersion string                           `json:"schema_version,omitempty"`
+	Workspace     string                           `json:"workspace,omitempty"`
+	Params        map[string]any                   `json:"params,omitempty"`
+	Models        map[string]ModelConfig           `json:"models,omitempty"`
+	Assistants    map[string]ResolvedAssistantMeta `json:"assistants,omitempty"`
+	Steps         []StepDef                        `json:"steps"`
+	Outputs       map[string]string                `json:"outputs,omitempty"`
 
 	// 以下为静态解析后的派生索引（不序列化）。
 	StepMap     map[string]*StepDef        `json:"-"`
@@ -123,11 +125,17 @@ type BoundWorkerMeta struct {
 	Runtimes []string // 已发现且可用的 cli_type 列表
 }
 
-// ResolvedAssistantMeta 表示从 AI 小助手模块解析的非敏感元信息（严禁包含明文 api_key）。
+// ResolvedAssistantMeta 表示物化锁定进 Run 快照的 AI 小助手非敏感配置（R23，严禁包含明文 api_key）。
 type ResolvedAssistantMeta struct {
-	Key          string
-	Name         string
-	SystemPrompt string
+	Key          string   `json:"key"`
+	Name         string   `json:"name"`
+	Provider     string   `json:"provider,omitempty"`
+	Model        string   `json:"model,omitempty"`
+	BaseURL      string   `json:"base_url,omitempty"`
+	APIKeyEnv    string   `json:"api_key_env,omitempty"`
+	Temperature  *float64 `json:"temperature,omitempty"`
+	MaxTokens    *int     `json:"max_tokens,omitempty"`
+	SystemPrompt string   `json:"system_prompt,omitempty"`
 }
 
 // ChatWith 定义 chat 节点专属配置（Spec 003 B3-B6 / B11-B12）。
@@ -219,6 +227,10 @@ func ValidateDefinition(raw json.RawMessage) (*Definition, error) {
 		prefix := fmt.Sprintf("definition.steps[%d]", i)
 		if strings.TrimSpace(s.Key) == "" {
 			return nil, fmt.Errorf("%s.key: is required", prefix)
+		}
+		// R30: 统一可寻址步骤 key 语法，禁止斜线、空白符及非法字符。
+		if !stepKeyPattern.MatchString(s.Key) {
+			return nil, fmt.Errorf("%s.key: invalid step key %q (must match ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$)", prefix, s.Key)
 		}
 		if _, dup := def.StepMap[s.Key]; dup {
 			return nil, fmt.Errorf("%s.key: duplicate step key %q", prefix, s.Key)
@@ -678,6 +690,15 @@ func validateStepReferences(def *Definition) error {
 		}
 		var refs []string
 		collectStrings(withVal, &refs)
+		// R31: 同时检查步骤 outputs 路径中的模板引用，禁止发布期漏检未知/非上游引用。
+		for outKey, outSpec := range s.Outputs {
+			if !stepKeyPattern.MatchString(outKey) {
+				return fmt.Errorf("definition.steps[%d].outputs.%s: invalid output key", i, outKey)
+			}
+			if outSpec.Path != "" {
+				refs = append(refs, outSpec.Path)
+			}
+		}
 		for _, text := range refs {
 			matches := stepRefPattern.FindAllStringSubmatch(text, -1)
 			for _, m := range matches {
@@ -1021,6 +1042,17 @@ func ResolveWorkflowBindings(
 				withMap["system_prompt"] = meta.SystemPrompt
 			}
 		}
+	}
+
+	// R23: 将所有引用的 AI 小助手非敏感配置（含已拼接 Skills 的系统提示词）冻结进 Run 快照，严禁存明文 api_key。
+	if len(assistantCache) > 0 {
+		frozenAssistants := make(map[string]ResolvedAssistantMeta, len(assistantCache))
+		for k, v := range assistantCache {
+			if v != nil {
+				frozenAssistants[k] = *v
+			}
+		}
+		doc["assistants"] = frozenAssistants
 	}
 
 	resolvedRaw, err := json.Marshal(doc)

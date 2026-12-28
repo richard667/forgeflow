@@ -191,13 +191,19 @@ export function SkillListPage() {
 
   const handleImportPresets = async () => {
     setError('')
+    const failed: string[] = []
     for (const preset of PRESET_SKILLS) {
       if (skills.some((s) => s.key === preset.key)) continue
       try {
         await api.createSkill(preset)
-      } catch {
-        // ignore conflict
+      } catch (err) {
+        // R37: 仅忽略已存在冲突（409），其他错误明确汇总展示给用户。
+        if (err instanceof ApiError && err.status === 409) continue
+        failed.push(`${preset.name}: ${err instanceof ApiError ? err.message : '导入失败'}`)
       }
+    }
+    if (failed.length > 0) {
+      setError(`部分预置 Skill 导入失败：${failed.join('；')}`)
     }
     await loadSkills()
   }

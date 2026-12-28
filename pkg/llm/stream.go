@@ -147,6 +147,7 @@ func (c *httpClient) streamOpenAICompatible(
 	scanner := bufio.NewScanner(resp.Body)
 	scanner.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
 
+	sawDone := false
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" || strings.HasPrefix(line, ":") {
@@ -157,12 +158,15 @@ func (c *httpClient) streamOpenAICompatible(
 		}
 		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
 		if data == "[DONE]" {
+			sawDone = true
 			break
 		}
 
 		var chunk struct {
+			Error   any `json:"error"`
 			Choices []struct {
-				Delta struct {
+				FinishReason *string `json:"finish_reason"`
+				Delta        struct {
 					Content          string `json:"content"`
 					ReasoningContent string `json:"reasoning_content"`
 					Reasoning        string `json:"reasoning"`
@@ -178,10 +182,24 @@ func (c *httpClient) streamOpenAICompatible(
 			} `json:"choices"`
 		}
 		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
-			continue
+			return Response{}, &UpstreamError{
+				Transient: true,
+				Message:   SanitizeSecret(fmt.Sprintf("invalid openai stream chunk: %v", err), apiKey),
+			}
+		}
+		// R22: 流内错误帧必须立即判定失败，绝不当作完整回答落库。
+		if chunk.Error != nil {
+			errRaw, _ := json.Marshal(chunk.Error)
+			return Response{}, &UpstreamError{
+				Transient: true,
+				Message:   SanitizeSecret(fmt.Sprintf("upstream openai stream error: %s", string(errRaw)), apiKey),
+			}
 		}
 		if len(chunk.Choices) == 0 {
 			continue
+		}
+		if chunk.Choices[0].FinishReason != nil && strings.TrimSpace(*chunk.Choices[0].FinishReason) != "" {
+			sawDone = true
 		}
 		delta := chunk.Choices[0].Delta
 
@@ -227,6 +245,13 @@ func (c *httpClient) streamOpenAICompatible(
 		return Response{}, &UpstreamError{
 			Transient: true,
 			Message:   SanitizeSecret(fmt.Sprintf("read openai stream: %v", err), apiKey),
+		}
+	}
+	// R22: 无 [DONE] 或 finish_reason 标志的普通 EOF 视为上游流中途截断失败。
+	if !sawDone {
+		return Response{}, &UpstreamError{
+			Transient: true,
+			Message:   "upstream openai stream closed prematurely without completion signal",
 		}
 	}
 
@@ -329,8 +354,14 @@ func (c *httpClient) streamAnthropic(
 	scanner := bufio.NewScanner(resp.Body)
 	scanner.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
 
+	sawStop := false
+	lastEventName := ""
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
+		if strings.HasPrefix(line, "event:") {
+			lastEventName = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
+			continue
+		}
 		if !strings.HasPrefix(line, "data:") {
 			continue
 		}
@@ -341,6 +372,7 @@ func (c *httpClient) streamAnthropic(
 
 		var ev struct {
 			Type         string `json:"type"`
+			Error        any    `json:"error"`
 			Index        int    `json:"index"`
 			ContentBlock struct {
 				Type string `json:"type"`
@@ -355,10 +387,23 @@ func (c *httpClient) streamAnthropic(
 			} `json:"delta"`
 		}
 		if err := json.Unmarshal([]byte(data), &ev); err != nil {
-			continue
+			return Response{}, &UpstreamError{
+				Transient: true,
+				Message:   SanitizeSecret(fmt.Sprintf("invalid anthropic stream chunk: %v", err), apiKey),
+			}
+		}
+
+		// R22: Anthropic error 事件立即判定失败。
+		if ev.Type == "error" || lastEventName == "error" || ev.Error != nil {
+			return Response{}, &UpstreamError{
+				Transient: true,
+				Message:   SanitizeSecret(fmt.Sprintf("upstream anthropic stream error: %s", data), apiKey),
+			}
 		}
 
 		switch ev.Type {
+		case "message_stop":
+			sawStop = true
 		case "content_block_start":
 			if ev.ContentBlock.Type == "tool_use" {
 				tc := &ToolCall{
@@ -403,6 +448,13 @@ func (c *httpClient) streamAnthropic(
 		return Response{}, &UpstreamError{
 			Transient: true,
 			Message:   SanitizeSecret(fmt.Sprintf("read anthropic stream: %v", err), apiKey),
+		}
+	}
+	// R22: 未收到 message_stop 的连接关闭视为流中途异常。
+	if !sawStop {
+		return Response{}, &UpstreamError{
+			Transient: true,
+			Message:   "upstream anthropic stream closed prematurely without message_stop",
 		}
 	}
 

@@ -712,4 +712,68 @@ func TestSpec006_B6_WorkspaceSpecListAndWrite(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(sessRepoDir, "docs", "specs", "002-session-spec.md")); err != nil {
 		t.Fatalf("expected session spec file on disk: %v", err)
 	}
+
+	// R25: Title-only update MUST preserve workspace_path and spec_dir!
+	titleOnly, _ := json.Marshal(map[string]any{"title": "仅改标题"})
+	st, _, raw = srv.DoJSON(t, http.MethodPut, fmt.Sprintf("/api/v1/assistants/%d/sessions/%d", unbound.Data.ID, sessCreated.Data.ID), token, titleOnly)
+	if st != http.StatusOK {
+		t.Fatalf("[R25] title-only update expected 200, got %d body=%s", st, string(raw))
+	}
+	var sessUpdated struct {
+		Data struct {
+			Title         string `json:"title"`
+			WorkspacePath string `json:"workspace_path"`
+			SpecDir       string `json:"spec_dir"`
+		} `json:"data"`
+	}
+	harness.MustDecodeJSON(t, raw, &sessUpdated)
+	if sessUpdated.Data.Title != "仅改标题" || sessUpdated.Data.WorkspacePath != sessRepoDir || sessUpdated.Data.SpecDir != "docs/specs" {
+		t.Fatalf("[R25] title-only update wiped workspace fields: %+v", sessUpdated.Data)
+	}
+
+	// R25: Session created without spec_dir MUST inherit assistant's custom spec_dir ("design/proposals")!
+	customRepo := t.TempDir()
+	customAsstBody, _ := json.Marshal(map[string]any{
+		"name":           "自定义目录小助手",
+		"provider":       "openai_compatible",
+		"model":          "gpt-4o-mini",
+		"workspace_path": customRepo,
+		"spec_dir":       "design/proposals",
+	})
+	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/assistants", token, customAsstBody)
+	if st != http.StatusCreated {
+		t.Fatalf("create custom spec_dir assistant: %d %s", st, string(raw))
+	}
+	var customAsst assistantSingleResp
+	harness.MustDecodeJSON(t, raw, &customAsst)
+
+	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/assistants/%d/sessions", customAsst.Data.ID), token, []byte(`{"title":"继承子目录"}`))
+	if st != http.StatusCreated {
+		t.Fatalf("create inheriting session: %d %s", st, string(raw))
+	}
+	var inheritSess struct {
+		Data struct {
+			ID int64 `json:"id"`
+		} `json:"data"`
+	}
+	harness.MustDecodeJSON(t, raw, &inheritSess)
+
+	inheritWrite, _ := json.Marshal(map[string]any{
+		"session_id": inheritSess.Data.ID,
+		"filename":   "proposal.md",
+		"content":    "# Proposal\n",
+	})
+	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/assistants/%d/specs", customAsst.Data.ID), token, inheritWrite)
+	if st != http.StatusOK {
+		t.Fatalf("[R25] write inherited spec_dir expected 200, got %d body=%s", st, string(raw))
+	}
+	if _, err := os.Stat(filepath.Join(customRepo, "design", "proposals", "proposal.md")); err != nil {
+		t.Fatalf("[R25] expected file written under inherited design/proposals, err=%v", err)
+	}
+
+	// R24: Assistant without api_key and api_key_env MUST return 503 instead of calling upstream anonymously
+	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/assistants/%d/sessions/%d/messages", customAsst.Data.ID, inheritSess.Data.ID), token, []byte(`{"content":"hello"}`))
+	if st != http.StatusServiceUnavailable {
+		t.Fatalf("[R24] missing credentials expected 503, got %d body=%s", st, string(raw))
+	}
 }

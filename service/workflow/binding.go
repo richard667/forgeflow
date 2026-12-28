@@ -11,6 +11,7 @@ import (
 	"github.com/richard667/forgeflow/consts/errcode"
 	"github.com/richard667/forgeflow/dal"
 	"github.com/richard667/forgeflow/pkg/discovery"
+	assistantsvc "github.com/richard667/forgeflow/service/assistant"
 	"github.com/richard667/forgeflow/service/ir"
 )
 
@@ -126,10 +127,36 @@ func ResolveBindingsFromDAL(ctx context.Context, workerID *int64, raw json.RawMe
 				}
 				return nil, aErr
 			}
+			skRows, sErr := dal.Get().ListAssistantSkills(ctx, asst.ID)
+			if sErr != nil {
+				return nil, fmt.Errorf("load skills for assistant %q: %w", key, sErr)
+			}
+			skills := make([]assistantsvc.SkillSummary, 0, len(skRows))
+			for _, sr := range skRows {
+				skills = append(skills, assistantsvc.SkillSummary{
+					ID:          sr.ID,
+					Key:         sr.Key,
+					Name:        sr.Name,
+					Description: sr.Description,
+					Content:     sr.Content,
+				})
+			}
+			var maxTok *int
+			if asst.MaxTokens != nil {
+				v := int(*asst.MaxTokens)
+				maxTok = &v
+			}
+			// R23: 冻结非敏感配置及完整 Skills 提示词到快照（绝不含明文 api_key）。
 			return &ir.ResolvedAssistantMeta{
 				Key:          asst.Key,
 				Name:         asst.Name,
-				SystemPrompt: asst.SystemPrompt,
+				Provider:     asst.Provider,
+				Model:        asst.Model,
+				BaseURL:      asst.BaseUrl,
+				APIKeyEnv:    asst.ApiKeyEnv,
+				Temperature:  asst.Temperature,
+				MaxTokens:    maxTok,
+				SystemPrompt: assistantsvc.ComposeSystemPrompt(asst.SystemPrompt, skills),
 			}, nil
 		},
 	)

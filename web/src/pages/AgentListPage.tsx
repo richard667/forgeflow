@@ -17,6 +17,54 @@ const PERM_LABELS: Record<AgentPermissionMode, string> = {
   full_auto: '全自动执行 (full_auto)',
 }
 
+// R35: 支持带引号的 shell 参数序列化与解析，防止单个含空格的参数在编辑后被拆分。
+function formatShellArgs(args: string[]): string {
+  return args
+    .map((arg) => (/[\s"']/.test(arg) ? JSON.stringify(arg) : arg))
+    .join(' ')
+}
+
+function parseShellArgs(raw: string): string[] {
+  const result: string[] = []
+  let cur = ''
+  let quote: '"' | "'" | null = null
+  let escaped = false
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]
+    if (escaped) {
+      cur += ch
+      escaped = false
+      continue
+    }
+    if (ch === '\\' && quote !== "'") {
+      escaped = true
+      continue
+    }
+    if (quote) {
+      if (ch === quote) {
+        quote = null
+      } else {
+        cur += ch
+      }
+      continue
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch
+      continue
+    }
+    if (/\s/.test(ch)) {
+      if (cur.length > 0) {
+        result.push(cur)
+        cur = ''
+      }
+      continue
+    }
+    cur += ch
+  }
+  if (cur.length > 0) result.push(cur)
+  return result
+}
+
 const EMPTY_FORM: AgentUpsertPayload = {
   name: '',
   description: '',
@@ -164,20 +212,13 @@ export function AgentListPage() {
   const openEdit = (a: AgentDTO) => {
     setEditingId(a.id)
     setEditingKey(a.key)
-    const fallbackWorker = pickPreferredWorker()
-    const targetWorkerId = a.worker_id ?? fallbackWorker?.id ?? null
-    const targetWorker = workers.find((w) => w.id === targetWorkerId)
-    const hasCurrentCLI = Boolean(targetWorker?.runtimes.some((r) => r.cli_type === a.cli_type && r.available))
-    const nextCLI = hasCurrentCLI
-      ? a.cli_type
-      : targetWorker?.runtimes.find((r) => r.available)?.cli_type || a.cli_type
-
+    // R35: 原样保留已绑定的 worker_id 与 cli_type，不在原 CLI 暂时不可用时静默切换节点或 CLI。
     setForm({
       name: a.name,
       description: a.description,
       binding_mode: 'pinned',
-      worker_id: targetWorkerId,
-      cli_type: nextCLI,
+      worker_id: a.worker_id ?? null,
+      cli_type: a.cli_type,
       node_labels: [],
       skill_keys: a.skill_keys || [],
       agents_md: a.agents_md || '',
@@ -185,7 +226,7 @@ export function AgentListPage() {
       permission_mode: a.permission_mode,
       extra_args: a.extra_args || [],
     })
-    setExtraArgsInput((a.extra_args || []).join(' '))
+    setExtraArgsInput(formatShellArgs(a.extra_args || []))
     setModalError('')
     setModalOpen(true)
   }
@@ -232,10 +273,7 @@ export function AgentListPage() {
     }
     setSaving(true)
     setModalError('')
-    const extraArgs = extraArgsInput
-      .split(/\s+/)
-      .map((s) => s.trim())
-      .filter(Boolean)
+    const extraArgs = parseShellArgs(extraArgsInput)
 
     const payload: AgentUpsertPayload = {
       name: form.name.trim(),
