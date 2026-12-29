@@ -23,7 +23,7 @@ INSERT INTO workflows (
 ) VALUES (
     $1, $2, $3, $4, $5, $6, $7, $8, $9
 )
-RETURNING id, key, name, description, status, definition, version, created_by, created_at, updated_at, worker_id, workspace_path, workspace_mode
+RETURNING id, key, name, description, status, definition, version, created_by, created_at, updated_at, worker_id, workspace_path, workspace_mode, default_project_id
 `
 
 type CreateWorkflowParams struct {
@@ -65,6 +65,7 @@ func (q *Queries) CreateWorkflow(ctx context.Context, arg CreateWorkflowParams) 
 		&i.WorkerID,
 		&i.WorkspacePath,
 		&i.WorkspaceMode,
+		&i.DefaultProjectID,
 	)
 	return i, err
 }
@@ -83,7 +84,7 @@ func (q *Queries) DeleteWorkflow(ctx context.Context, id int64) (int64, error) {
 }
 
 const getWorkflowByID = `-- name: GetWorkflowByID :one
-SELECT id, key, name, description, status, definition, version, created_by, created_at, updated_at, worker_id, workspace_path, workspace_mode
+SELECT id, key, name, description, status, definition, version, created_by, created_at, updated_at, worker_id, workspace_path, workspace_mode, default_project_id
 FROM workflows
 WHERE id = $1
 `
@@ -105,12 +106,13 @@ func (q *Queries) GetWorkflowByID(ctx context.Context, id int64) (Workflow, erro
 		&i.WorkerID,
 		&i.WorkspacePath,
 		&i.WorkspaceMode,
+		&i.DefaultProjectID,
 	)
 	return i, err
 }
 
 const getWorkflowByKey = `-- name: GetWorkflowByKey :one
-SELECT id, key, name, description, status, definition, version, created_by, created_at, updated_at, worker_id, workspace_path, workspace_mode
+SELECT id, key, name, description, status, definition, version, created_by, created_at, updated_at, worker_id, workspace_path, workspace_mode, default_project_id
 FROM workflows
 WHERE key = $1
 `
@@ -132,6 +134,7 @@ func (q *Queries) GetWorkflowByKey(ctx context.Context, key string) (Workflow, e
 		&i.WorkerID,
 		&i.WorkspacePath,
 		&i.WorkspaceMode,
+		&i.DefaultProjectID,
 	)
 	return i, err
 }
@@ -149,7 +152,7 @@ SET
     version = version + 1,
     updated_at = NOW()
 WHERE id = $1
-RETURNING id, key, name, description, status, definition, version, created_by, created_at, updated_at, worker_id, workspace_path, workspace_mode
+RETURNING id, key, name, description, status, definition, version, created_by, created_at, updated_at, worker_id, workspace_path, workspace_mode, default_project_id
 `
 
 type UpdateWorkflowParams struct {
@@ -189,6 +192,7 @@ func (q *Queries) UpdateWorkflow(ctx context.Context, arg UpdateWorkflowParams) 
 		&i.WorkerID,
 		&i.WorkspacePath,
 		&i.WorkspaceMode,
+		&i.DefaultProjectID,
 	)
 	return i, err
 }
@@ -207,7 +211,7 @@ SET
     updated_at = NOW()
 WHERE id = $1
   AND version = $9
-RETURNING id, key, name, description, status, definition, version, created_by, created_at, updated_at, worker_id, workspace_path, workspace_mode
+RETURNING id, key, name, description, status, definition, version, created_by, created_at, updated_at, worker_id, workspace_path, workspace_mode, default_project_id
 `
 
 type UpdateWorkflowIfVersionParams struct {
@@ -249,6 +253,7 @@ func (q *Queries) UpdateWorkflowIfVersion(ctx context.Context, arg UpdateWorkflo
 		&i.WorkerID,
 		&i.WorkspacePath,
 		&i.WorkspaceMode,
+		&i.DefaultProjectID,
 	)
 	return i, err
 }

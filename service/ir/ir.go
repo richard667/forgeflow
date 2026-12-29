@@ -112,10 +112,8 @@ type MaterializedSkill struct {
 type MaterializedAgentProfile struct {
 	Key            string              `json:"key"`
 	Name           string              `json:"name"`
-	BindingMode    string              `json:"binding_mode"`
-	WorkerID       *int64              `json:"worker_id,omitempty"`
+	PinnedWorkerID *int64              `json:"pinned_worker_id,omitempty"`
 	CLIType        string              `json:"cli_type"`
-	NodeLabels     []string            `json:"node_labels,omitempty"`
 	AgentsMD       string              `json:"agents_md,omitempty"`
 	SystemPrompt   string              `json:"system_prompt,omitempty"`
 	PermissionMode string              `json:"permission_mode"`
@@ -1189,21 +1187,8 @@ func validateAgentWorkerCompatibility(w *BoundWorkerMeta, prof *MaterializedAgen
 	if w == nil || w.ID <= 0 {
 		return fmt.Errorf("workflow must bind a worker_id to use CLI agent %q", prof.Key)
 	}
-	if prof.BindingMode == "pinned" {
-		if prof.WorkerID == nil || *prof.WorkerID != w.ID {
-			return fmt.Errorf("CLI agent %q is pinned to a different worker than workflow worker_id=%d", prof.Key, w.ID)
-		}
-	}
-	if prof.BindingMode == "dynamic" && len(prof.NodeLabels) > 0 {
-		labelSet := make(map[string]bool, len(w.Labels))
-		for _, l := range w.Labels {
-			labelSet[l] = true
-		}
-		for _, req := range prof.NodeLabels {
-			if !labelSet[req] {
-				return fmt.Errorf("workflow worker %q (id=%d) is missing required label %q for agent %q", w.Name, w.ID, req, prof.Key)
-			}
-		}
+	if prof.PinnedWorkerID != nil && *prof.PinnedWorkerID != w.ID {
+		return fmt.Errorf("CLI agent %q is pinned to worker_id=%d, incompatible with target worker_id=%d", prof.Key, *prof.PinnedWorkerID, w.ID)
 	}
 	hasRT := false
 	for _, rt := range w.Runtimes {

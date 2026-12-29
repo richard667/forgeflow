@@ -619,7 +619,7 @@ function EditorCanvas() {
                       </span>
                     </div>
                     <div className="mt-1 truncate text-[10px] text-slate-500">
-                      节点: {a.worker_name || `#${a.worker_id}`} · {a.skill_keys?.length || 0} Skills
+                      {a.pinned_worker_id ? `限定节点: ${a.pinned_worker_name || `#${a.pinned_worker_id}`}` : '跨节点复用'} · {a.skill_keys?.length || 0} Skills
                     </div>
                   </div>
                 ))}

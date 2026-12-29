@@ -1,4 +1,4 @@
-import { BookOpen, Bot, Cpu, Pencil, Plus, Search, Server, ShieldCheck, Terminal, Trash2, X } from 'lucide-react'
+import { BookOpen, Bot, Cpu, Globe, Pencil, Plus, Search, Server, ShieldCheck, Terminal, Trash2, X } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { api, ApiError } from '../api/client'
@@ -8,8 +8,16 @@ import type {
   AgentPermissionMode,
   AgentUpsertPayload,
   SkillDTO,
+  StandardCLIType,
   WorkerDTO,
 } from '../types/workflow'
+
+const STANDARD_CLIS: Array<{ type: StandardCLIType; label: string; desc: string }> = [
+  { type: 'claude', label: 'claude', desc: 'Claude Code CLI' },
+  { type: 'codex', label: 'codex', desc: 'OpenAI Codex CLI' },
+  { type: 'opencode', label: 'opencode', desc: 'OpenCode CLI' },
+  { type: 'gemini', label: 'gemini', desc: 'Gemini CLI' },
+]
 
 const PERM_LABELS: Record<AgentPermissionMode, string> = {
   readonly: '只读分析 (readonly)',
@@ -17,7 +25,6 @@ const PERM_LABELS: Record<AgentPermissionMode, string> = {
   full_auto: '全自动执行 (full_auto)',
 }
 
-// R35: 使用与 JSON 兼容的双引号转义序列化，确保含空格、反斜线（如 C:\work\repo）、引号或换行符的参数编辑前后完全互逆。
 function formatShellArgs(args: string[]): string {
   return args
     .map((arg) => (/[\s"'\\\n\r\t]/.test(arg) ? JSON.stringify(arg) : arg))
@@ -49,24 +56,9 @@ function parseShellArgs(raw: string): string[] {
           i++
           continue
         }
-        if (next === 'b') {
-          cur += '\b'
-          i++
-          continue
-        }
-        if (next === 'f') {
-          cur += '\f'
-          i++
-          continue
-        }
         if (next === '\\' || next === '"' || next === '/') {
           cur += next
           i++
-          continue
-        }
-        if (next === 'u' && i + 5 < raw.length && /^[0-9a-fA-F]{4}$/.test(raw.slice(i + 2, i + 6))) {
-          cur += String.fromCharCode(parseInt(raw.slice(i + 2, i + 6), 16))
-          i += 5
           continue
         }
         cur += next
@@ -111,10 +103,8 @@ function parseShellArgs(raw: string): string[] {
 const EMPTY_FORM: AgentUpsertPayload = {
   name: '',
   description: '',
-  binding_mode: 'pinned',
-  worker_id: null,
-  cli_type: '',
-  node_labels: [],
+  pinned_worker_id: null,
+  cli_type: 'claude',
   skill_keys: [],
   agents_md: '',
   system_prompt: '',
@@ -139,7 +129,7 @@ export function AgentListPage() {
   const [modalOpen, setModalOpen] = useState(false)
   const [editingId, setEditingId] = useState<number | null>(null)
   const [editingKey, setEditingKey] = useState('')
-  const [editingOriginalBinding, setEditingOriginalBinding] = useState<{ worker_id: number | null; cli_type: string } | null>(null)
+  const [editingOriginalBinding, setEditingOriginalBinding] = useState<{ pinned_worker_id: number | null; cli_type: StandardCLIType } | null>(null)
   const [form, setForm] = useState<AgentUpsertPayload>(EMPTY_FORM)
   const [extraArgsInput, setExtraArgsInput] = useState('')
   const [extraArgsDirty, setExtraArgsDirty] = useState(false)
@@ -169,21 +159,21 @@ export function AgentListPage() {
     void loadAll()
   }, [loadAll])
 
-  // 支持从「节点管理」点击「基于此 CLI 创建 Agent →」携带 worker_id & cli_type 预填弹窗
+  // 支持从「节点管理」点击「基于此 CLI 创建 Agent →」携带 pinned_worker_id & cli_type 预填弹窗
   useEffect(() => {
-    const qWorker = searchParams.get('worker_id')
-    const qCLI = searchParams.get('cli_type')
+    const qWorker = searchParams.get('pinned_worker_id') || searchParams.get('worker_id')
+    const qCLI = searchParams.get('cli_type') as StandardCLIType | null
     if (qWorker || qCLI) {
       const wid = qWorker ? Number(qWorker) : null
+      const cli = qCLI && STANDARD_CLIS.some((c) => c.type === qCLI) ? qCLI : 'claude'
       setEditingId(null)
       setEditingKey('')
       setEditingOriginalBinding(null)
       setForm({
         ...structuredClone(EMPTY_FORM),
-        binding_mode: 'pinned',
-        worker_id: wid,
-        cli_type: qCLI || '',
-        name: `${(qCLI || 'CLI').toUpperCase()} 研发 Agent`,
+        pinned_worker_id: wid,
+        cli_type: cli,
+        name: `${cli.toUpperCase()} 研发 Agent`,
       })
       setExtraArgsInput('')
       setExtraArgsDirty(false)
@@ -193,31 +183,19 @@ export function AgentListPage() {
     }
   }, [searchParams, setSearchParams])
 
-  const allDiscoveredCLIs = useMemo(() => {
-    const set = new Set<string>()
-    for (const w of workers) {
-      for (const rt of w.runtimes || []) {
-        if (rt.cli_type) set.add(rt.cli_type)
-      }
-    }
-    for (const a of agents) {
-      if (a.cli_type) set.add(a.cli_type)
-    }
-    return Array.from(set).sort()
-  }, [workers, agents])
-
   const filtered = useMemo(() => {
     const kw = keyword.trim().toLowerCase()
     return agents.filter((a) => {
       if (cliFilter && a.cli_type !== cliFilter) return false
-      if (workerFilter && String(a.worker_id ?? '') !== workerFilter) return false
+      if (workerFilter === 'reusable' && a.pinned_worker_id) return false
+      if (workerFilter && workerFilter !== 'reusable' && String(a.pinned_worker_id ?? '') !== workerFilter) return false
       if (!kw) return true
       return (
         a.key.toLowerCase().includes(kw) ||
         a.name.toLowerCase().includes(kw) ||
         a.description.toLowerCase().includes(kw) ||
         a.cli_type.toLowerCase().includes(kw) ||
-        (a.worker_name || '').toLowerCase().includes(kw)
+        (a.pinned_worker_name || '').toLowerCase().includes(kw)
       )
     })
   }, [agents, keyword, cliFilter, workerFilter])
@@ -231,27 +209,11 @@ export function AgentListPage() {
     setPageNumber(1)
   }, [keyword, cliFilter, workerFilter, pageSize])
 
-  const pickPreferredWorker = useCallback(() => {
-    return (
-      workers.find((w) => w.status === 'online' && w.runtimes.some((r) => r.available)) ||
-      workers.find((w) => w.runtimes.some((r) => r.available)) ||
-      workers[0] ||
-      null
-    )
-  }, [workers])
-
   const openCreate = () => {
     setEditingId(null)
     setEditingKey('')
     setEditingOriginalBinding(null)
-    const preferredWorker = pickPreferredWorker()
-    const firstCLI = preferredWorker?.runtimes.find((r) => r.available)?.cli_type || ''
-    setForm({
-      ...structuredClone(EMPTY_FORM),
-      binding_mode: 'pinned',
-      worker_id: preferredWorker ? preferredWorker.id : null,
-      cli_type: firstCLI,
-    })
+    setForm(structuredClone(EMPTY_FORM))
     setExtraArgsInput('')
     setExtraArgsDirty(false)
     setModalError('')
@@ -261,15 +223,12 @@ export function AgentListPage() {
   const openEdit = (a: AgentDTO) => {
     setEditingId(a.id)
     setEditingKey(a.key)
-    setEditingOriginalBinding({ worker_id: a.worker_id ?? null, cli_type: a.cli_type })
-    // R35: 原样保留已绑定的 worker_id、cli_type 与 extra_args，不在原 CLI 暂时不可用时静默切换或破坏原数组。
+    setEditingOriginalBinding({ pinned_worker_id: a.pinned_worker_id ?? null, cli_type: a.cli_type })
     setForm({
       name: a.name,
       description: a.description,
-      binding_mode: 'pinned',
-      worker_id: a.worker_id ?? null,
+      pinned_worker_id: a.pinned_worker_id ?? null,
       cli_type: a.cli_type,
-      node_labels: [],
       skill_keys: a.skill_keys || [],
       agents_md: a.agents_md || '',
       system_prompt: a.system_prompt || '',
@@ -292,20 +251,24 @@ export function AgentListPage() {
     })
   }
 
-  const selectedWorker = workers.find((w) => w.id === form.worker_id) || null
-  const availableRuntimes = useMemo(
-    () => (selectedWorker?.runtimes || []).filter((rt) => rt.available),
-    [selectedWorker],
+  const pinnedWorker = form.pinned_worker_id ? workers.find((w) => w.id === form.pinned_worker_id) || null : null
+  const pinnedAvailableCLIs = useMemo(
+    () => new Set((pinnedWorker?.runtimes || []).filter((rt) => rt.available).map((rt) => rt.cli_type)),
+    [pinnedWorker],
   )
 
-  const handleWorkerChange = (nextWid: number | null) => {
+  const handlePinnedWorkerChange = (nextWid: number | null) => {
+    if (!nextWid) {
+      setForm((p) => ({ ...p, pinned_worker_id: null }))
+      return
+    }
     const w = workers.find((x) => x.id === nextWid)
     const avail = (w?.runtimes || []).filter((r) => r.available)
     const keepCurrent = avail.some((r) => r.cli_type === form.cli_type)
     setForm((p) => ({
       ...p,
-      worker_id: nextWid,
-      cli_type: keepCurrent ? p.cli_type : avail[0]?.cli_type || '',
+      pinned_worker_id: nextWid,
+      cli_type: keepCurrent ? p.cli_type : (avail[0]?.cli_type || p.cli_type),
     }))
   }
 
@@ -314,31 +277,25 @@ export function AgentListPage() {
       setModalError('请填写 Agent 名称')
       return
     }
-    if (!form.worker_id) {
-      setModalError('请先选择目标 Worker 节点')
-      return
-    }
     const keepingOriginalBinding =
       editingId !== null &&
       editingOriginalBinding !== null &&
-      form.worker_id === editingOriginalBinding.worker_id &&
+      form.pinned_worker_id === editingOriginalBinding.pinned_worker_id &&
       form.cli_type === editingOriginalBinding.cli_type
-    if (!form.cli_type.trim() || (!keepingOriginalBinding && !availableRuntimes.some((r) => r.cli_type === form.cli_type))) {
-      setModalError('请选择该节点上已发现且可用的 CLI 工具')
+    if (form.pinned_worker_id && !keepingOriginalBinding && !pinnedAvailableCLIs.has(form.cli_type)) {
+      setModalError('所选限定节点上暂未发现该 CLI 工具，请改选其他 CLI 或取消节点限定以跨节点复用')
       return
     }
+
     setSaving(true)
     setModalError('')
-    // R35: 编辑时若未修改 extra_args 输入框，原样提交后端已有数组，避免任何不必要的解析改动。
     const extraArgs = editingId !== null && !extraArgsDirty ? form.extra_args : parseShellArgs(extraArgsInput)
 
     const payload: AgentUpsertPayload = {
       name: form.name.trim(),
       description: form.description,
-      binding_mode: 'pinned',
-      worker_id: form.worker_id,
+      pinned_worker_id: form.pinned_worker_id ?? null,
       cli_type: form.cli_type,
-      node_labels: [],
       skill_keys: form.skill_keys,
       agents_md: form.agents_md,
       system_prompt: form.system_prompt,
@@ -370,16 +327,19 @@ export function AgentListPage() {
     }
   }
 
+  const countOnlineWorkersWithCLI = (cliType: StandardCLIType) =>
+    workers.filter((w) => w.status === 'online' && w.runtimes.some((rt) => rt.cli_type === cliType && rt.available)).length
+
   return (
-    <div className="mx-auto max-w-7xl p-6 space-y-6">
+    <div className="mx-auto max-w-7xl space-y-6 p-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <h1 className="flex items-center gap-2 text-2xl font-bold text-slate-900">
             <Bot className="h-6 w-6 text-indigo-600" />
-            Agent 管理（独立 CLI Agent）
+            Agent 管理（跨节点 CLI Agent）
           </h1>
           <p className="mt-1 text-sm text-slate-500">
-            选择目标 Worker 节点及其已发现的 CLI 工具创建逻辑 Agent，绑定 Skills、AGENTS.md 与 System Prompt（直接复用宿主机 CLI 登录态，平台不托管 CLI 密钥）。
+            以标准 CLI 工具（claude / codex / opencode / gemini）为核心定义逻辑研发角色，默认跨任意装有该 CLI 的节点复用，也可按需限定特定 Worker 节点。
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -415,15 +375,16 @@ export function AgentListPage() {
           />
         </div>
         <select
-          aria-label="按节点筛选"
+          aria-label="按节点范围筛选"
           value={workerFilter}
           onChange={(e) => setWorkerFilter(e.target.value)}
           className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-700"
         >
-          <option value="">全部节点</option>
+          <option value="">全部范围</option>
+          <option value="reusable">仅跨节点复用</option>
           {workers.map((w) => (
             <option key={w.id} value={String(w.id)}>
-              {w.name} (#{w.id})
+              限定节点：{w.name} (#{w.id})
             </option>
           ))}
         </select>
@@ -434,9 +395,9 @@ export function AgentListPage() {
           className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-700"
         >
           <option value="">全部 CLI 工具</option>
-          {allDiscoveredCLIs.map((ct) => (
-            <option key={ct} value={ct}>
-              {ct}
+          {STANDARD_CLIS.map((c) => (
+            <option key={c.type} value={c.type}>
+              {c.type}
             </option>
           ))}
         </select>
@@ -450,7 +411,7 @@ export function AgentListPage() {
           <Bot className="mx-auto h-10 w-10 text-slate-300" />
           <div className="mt-2 text-sm font-medium text-slate-700">暂无独立 CLI Agent</div>
           <p className="mt-1 text-xs text-slate-500">
-            先在「节点管理」确认已发现本机/远程 CLI 工具，然后选择节点与 CLI 创建可复用的 Agent。
+            选择标准 CLI 工具并绑定 Skills、AGENTS.md 与 System Prompt，即可在任意已安装对应 CLI 的节点复用。
           </p>
         </div>
       ) : (
@@ -466,10 +427,17 @@ export function AgentListPage() {
                         <Terminal className="h-3 w-3" />
                         {a.cli_type}
                       </span>
-                      <span className="inline-flex items-center gap-1 rounded-full bg-indigo-50 px-2 py-0.5 text-[11px] font-medium text-indigo-700">
-                        <Server className="h-3 w-3" />
-                        节点: {a.worker_name || `#${a.worker_id}`}
-                      </span>
+                      {a.pinned_worker_id ? (
+                        <span className="inline-flex items-center gap-1 rounded-full bg-indigo-50 px-2 py-0.5 text-[11px] font-medium text-indigo-700">
+                          <Server className="h-3 w-3" />
+                          限定节点: {a.pinned_worker_name || `#${a.pinned_worker_id}`}
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-700">
+                          <Globe className="h-3 w-3" />
+                          跨节点复用
+                        </span>
+                      )}
                     </div>
                     <div className="mt-0.5 font-mono text-xs text-slate-500">{a.key}</div>
                   </div>
@@ -495,7 +463,6 @@ export function AgentListPage() {
 
                 {a.description && <p className="mt-2 text-xs text-slate-600">{a.description}</p>}
 
-                {/* 绑定的 Skills */}
                 <div className="mt-3 flex flex-wrap items-center gap-1.5">
                   <span className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-500">
                     <BookOpen className="h-3.5 w-3.5 text-indigo-400" />
@@ -581,7 +548,7 @@ export function AgentListPage() {
 
             <div className="flex-1 space-y-4 overflow-y-auto p-6 text-sm">
               <div className="rounded-lg border border-teal-200 bg-teal-50/70 px-3.5 py-2.5 text-xs text-teal-900">
-                独立 CLI Agent 直接驱动所选节点上已安装的命令行工具并复用宿主机登录态，无需在此配置外部 API Key。执行工作流时，其绑定的 Skills、AGENTS.md 与 System Prompt 将按次隔离注入工作区并在结束后无痕清理。
+                独立 CLI Agent 默认跨任意安装了对应标准 CLI 的节点复用，复用宿主机登录态，平台不托管 CLI 密钥；禁止在 extra_args 中传入权限绕过参数。
               </div>
 
               <div>
@@ -604,78 +571,58 @@ export function AgentListPage() {
                 />
               </div>
 
-              {/* 固定节点与 CLI 选择（先选节点，再选节点上的 CLI 工具） */}
-              <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-3">
+              {/* 标准 CLI 选择与可选限定 Worker */}
+              <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50/70 p-4">
                 <div>
-                  <label className="mb-1 block text-xs font-semibold text-slate-700">1. 选择目标 Worker 节点 *</label>
-                  <select
-                    aria-label="目标 Worker 节点"
-                    value={form.worker_id ?? ''}
-                    onChange={(e) => handleWorkerChange(e.target.value ? Number(e.target.value) : null)}
-                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs"
-                  >
-                    <option value="">请选择节点...</option>
-                    {workers.map((w) => (
-                      <option key={w.id} value={w.id}>
-                        {w.name} (#{w.id} · {w.status} · {w.runtimes.filter((r) => r.available).length} 个可用 CLI)
-                      </option>
-                    ))}
-                  </select>
+                  <label className="mb-1.5 block text-xs font-semibold text-slate-700">1. 选择标准 CLI 工具类型 *</label>
+                  <div className="grid gap-2 sm:grid-cols-4">
+                    {STANDARD_CLIS.map((item) => {
+                      const active = form.cli_type === item.type
+                      const disabled = Boolean(pinnedWorker && !pinnedAvailableCLIs.has(item.type))
+                      const onlineCount = countOnlineWorkersWithCLI(item.type)
+                      return (
+                        <button
+                          key={item.type}
+                          type="button"
+                          disabled={disabled}
+                          onClick={() => setForm((p) => ({ ...p, cli_type: item.type }))}
+                          className={`rounded-lg border p-2.5 text-left transition ${
+                            disabled
+                              ? 'cursor-not-allowed border-slate-200 bg-slate-100 opacity-50'
+                              : active
+                                ? 'border-teal-500 bg-teal-50 ring-1 ring-teal-300'
+                                : 'border-slate-200 bg-white hover:border-teal-300 hover:bg-slate-50'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-1">
+                            <span className="inline-flex items-center gap-1 font-mono text-xs font-bold text-slate-900">
+                              <Terminal className="h-3.5 w-3.5 text-teal-600" />
+                              {item.label}
+                            </span>
+                          </div>
+                          <div className="mt-1 text-[10px] text-slate-500">{item.desc}</div>
+                          <div className="mt-0.5 text-[10px] text-emerald-700">{onlineCount} 个在线节点可用</div>
+                        </button>
+                      )
+                    })}
+                  </div>
                 </div>
 
                 <div>
-                  <label className="mb-1.5 block text-xs font-semibold text-slate-700">
-                    2. 选择该节点上的 CLI 工具 *
-                    {selectedWorker ? `（已发现 ${availableRuntimes.length} 个可用）` : ''}
-                  </label>
-                  {selectedWorker && selectedWorker.runtimes.length > 0 ? (
-                    <div className="grid gap-2 sm:grid-cols-3">
-                      {selectedWorker.runtimes.map((rt, idx) => {
-                        const active = form.cli_type === rt.cli_type
-                        return (
-                          <button
-                            key={`${rt.cli_type}-${idx}`}
-                            type="button"
-                            disabled={!rt.available}
-                            onClick={() => setForm((p) => ({ ...p, cli_type: rt.cli_type }))}
-                            className={`rounded-lg border p-2.5 text-left transition ${
-                              !rt.available
-                                ? 'cursor-not-allowed border-slate-200 bg-slate-100 opacity-60'
-                                : active
-                                  ? 'border-teal-500 bg-teal-50 ring-1 ring-teal-300'
-                                  : 'border-slate-200 bg-white hover:border-teal-300 hover:bg-slate-50'
-                            }`}
-                          >
-                            <div className="flex items-center justify-between gap-1">
-                              <span className="inline-flex items-center gap-1 font-mono text-xs font-bold text-slate-900">
-                                <Terminal className="h-3.5 w-3.5 text-teal-600" />
-                                {rt.cli_type}
-                              </span>
-                              <span
-                                className={`rounded-full px-1.5 py-0.5 text-[10px] font-medium ${
-                                  rt.available ? 'bg-emerald-100 text-emerald-700' : 'bg-slate-200 text-slate-600'
-                                }`}
-                              >
-                                {rt.available ? '可用' : '不可用'}
-                              </span>
-                            </div>
-                            <div className="mt-1 truncate text-[10px] text-slate-500" title={rt.version}>
-                              {rt.version || '-'}
-                            </div>
-                            <div className="truncate font-mono text-[10px] text-slate-400" title={rt.binary_path}>
-                              {rt.binary_path || '-'}
-                            </div>
-                          </button>
-                        )
-                      })}
-                    </div>
-                  ) : (
-                    <div className="rounded-lg border border-dashed border-slate-300 bg-white px-3 py-2.5 text-xs text-slate-500">
-                      {selectedWorker
-                        ? '该节点暂未发现可用 CLI 工具，请先在目标节点安装 CLI 工具并确保节点在线上报。'
-                        : '请先选择目标 Worker 节点。'}
-                    </div>
-                  )}
+                  <label className="mb-1 block text-xs font-semibold text-slate-700">2. 限定执行节点（可选，留空表示跨节点复用）</label>
+                  <select
+                    aria-label="限定 Worker 节点（可选）"
+                    value={form.pinned_worker_id ?? ''}
+                    onChange={(e) => handlePinnedWorkerChange(e.target.value ? Number(e.target.value) : null)}
+                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs"
+                  >
+                    <option value="">不限定节点（跨任意装有该 CLI 的节点复用）</option>
+                    {workers.map((w) => (
+                      <option key={w.id} value={w.id}>
+                        限定在 {w.name} (#{w.id} · {w.status} · {w.runtimes.filter((r) => r.available).length} 个可用 CLI)
+                      </option>
+                    ))}
+                  </select>
                 </div>
               </div>
 
@@ -716,7 +663,6 @@ export function AgentListPage() {
                 )}
               </div>
 
-              {/* AGENTS.md & System Prompt */}
               <div>
                 <label className="mb-1 block text-xs font-medium text-slate-700">AGENTS.md 仓库规则（执行时临时注入工作区）</label>
                 <textarea

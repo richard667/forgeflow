@@ -11,8 +11,6 @@ import (
 	"sync"
 	"testing"
 	"time"
-
-	"github.com/richard667/forgeflow/pkg/discovery"
 )
 
 func TestInjectAgentOverlayAndCleanup(t *testing.T) {
@@ -363,17 +361,18 @@ func TestF07_CLITimeoutIsFailedAndSessionResumeWorks(t *testing.T) {
 	binDir := t.TempDir()
 
 	// 1. Slow CLI script spawning child sleep holding stdout -> timeout MUST kill group promptly and report failed (NOT cancelled)
-	slowBin := filepath.Join(binDir, "slow-cli.sh")
-	slowScript := "#!/bin/sh\nsleep 5 & wait\n"
+	slowDir := filepath.Join(binDir, "slow")
+	if err := os.MkdirAll(slowDir, 0o755); err != nil {
+		t.Fatalf("mkdir slowDir: %v", err)
+	}
+	slowBin := filepath.Join(slowDir, "claude")
+	slowScript := "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'slow-claude 1.0'; exit 0; fi\nsleep 5 & wait\n"
 	if err := os.WriteFile(slowBin, []byte(slowScript), 0o755); err != nil {
 		t.Fatalf("write slow script: %v", err)
 	}
-	rSlow := &Runner{
-		WorkRoot: t.TempDir(),
-		CustomSpecs: []discovery.CustomSpec{
-			{CLIType: "claude", BinaryPath: slowBin},
-		},
-	}
+	origPath := os.Getenv("PATH")
+	t.Setenv("PATH", slowDir+":"+origPath)
+	rSlow := &Runner{WorkRoot: t.TempDir()}
 	tCtx, tCancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
 	defer tCancel()
 	start := time.Now()
@@ -391,9 +390,14 @@ func TestF07_CLITimeoutIsFailedAndSessionResumeWorks(t *testing.T) {
 	}
 
 	// 2. Fake claude binary testing session_id capture, --resume propagation, and single history fallback
-	fakeBin := filepath.Join(binDir, "fake-claude.sh")
+	fakeDir := filepath.Join(binDir, "fake")
+	if err := os.MkdirAll(fakeDir, 0o755); err != nil {
+		t.Fatalf("mkdir fakeDir: %v", err)
+	}
+	fakeBin := filepath.Join(fakeDir, "claude")
 	argsLog := filepath.Join(binDir, "args.log")
 	fakeScript := `#!/bin/sh
+if [ "$1" = "--version" ]; then echo 'fake-claude 1.0'; exit 0; fi
 echo "CALL: $*" >> "` + argsLog + `"
 case "$*" in
   *"--resume sess-expired"*)
@@ -417,12 +421,8 @@ esac
 	if err := os.WriteFile(fakeBin, []byte(fakeScript), 0o755); err != nil {
 		t.Fatalf("write fake claude: %v", err)
 	}
-	r := &Runner{
-		WorkRoot: t.TempDir(),
-		CustomSpecs: []discovery.CustomSpec{
-			{CLIType: "claude", BinaryPath: fakeBin},
-		},
-	}
+	t.Setenv("PATH", fakeDir+":"+origPath)
+	r := &Runner{WorkRoot: t.TempDir()}
 
 	// Turn 1: captures session_id and unwraps result
 	c1 := r.runCLIAgentTask(context.Background(), workDir, &TaskPayload{
@@ -486,12 +486,13 @@ func TestF08_WorkerReadonlyOutputFileWritePathsAndCleanCopy(t *testing.T) {
 
 	// 3. readonly agent with OutputFile must NOT write to workDir but still uploads artifact in memory
 	workDir := t.TempDir()
-	r := &Runner{
-		WorkRoot: t.TempDir(),
-		CustomSpecs: []discovery.CustomSpec{
-			{CLIType: "claude", CustomCommand: "printf 'readonly-report'"},
-		},
+	roBinDir := t.TempDir()
+	roBin := filepath.Join(roBinDir, "claude")
+	if err := os.WriteFile(roBin, []byte("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'ro-claude 1.0'; exit 0; fi\nprintf 'readonly-report'\n"), 0o755); err != nil {
+		t.Fatalf("write ro claude: %v", err)
 	}
+	t.Setenv("PATH", roBinDir+":"+os.Getenv("PATH"))
+	r := &Runner{WorkRoot: t.TempDir()}
 	comp := r.runCLIAgentTask(context.Background(), workDir, &TaskPayload{
 		Type:         "agent",
 		Prompt:       "review",

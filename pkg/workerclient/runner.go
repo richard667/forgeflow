@@ -63,6 +63,7 @@ type TaskPayload struct {
 	RunID            int64             `json:"run_id"`
 	StepKey          string            `json:"step_key"`
 	Type             string            `json:"type"`
+	LeaseID          string            `json:"lease_id"`
 	WorkspacePath    string            `json:"workspace_path"`
 	WorkspaceMode    string            `json:"workspace_mode"`
 	Cmd              string            `json:"cmd,omitempty"`
@@ -91,6 +92,7 @@ type ArtifactUpload struct {
 // TaskCompletion 表示上报给 Server 的任务终态载荷。
 type TaskCompletion struct {
 	Status       string           `json:"status"`
+	LeaseID      string           `json:"lease_id,omitempty"`
 	ExitCode     *int32           `json:"exit_code,omitempty"`
 	Stdout       string           `json:"stdout,omitempty"`
 	Stderr       string           `json:"stderr,omitempty"`
@@ -108,23 +110,24 @@ type runDirEntry struct {
 	lastUsed time.Time
 }
 
-// Runner 驱动本地或远程 Worker 的长轮询任务领取与隔离工作区执行循环。
+// Runner 驱动本地或远程 Worker 的双通道长轮询任务领取与隔离工作区执行循环（RFC 001 / Spec 002 B14）。
 type Runner struct {
-	ServerURL   string
-	WorkerID    int64
-	WorkerToken string
-	WorkRoot    string
-	CustomSpecs []discovery.CustomSpec
-	HTTPClient  *http.Client
+	ServerURL      string
+	WorkerID       int64
+	WorkerToken    string
+	WorkRoot       string
+	AllowedRoots   []string
+	MaxConcurrency int
+	HTTPClient     *http.Client
 
 	runDirsMu sync.Mutex
 	runDirs   map[int64]runDirEntry
 }
 
-// RunPollLoop 持续长轮询领取并执行任务，直至 ctx 取消（退出时自动回收所有隔离副本与 git worktree，F08）。
+// RunPollLoop 启动步骤通道与独立控制通道并发长轮询循环，直至 ctx 取消（退出时回收隔离工作区，F08 / RFC 001）。
 func (r *Runner) RunPollLoop(ctx context.Context) {
 	if r.HTTPClient == nil {
-		r.HTTPClient = &http.Client{Timeout: 30 * time.Second}
+		r.HTTPClient = &http.Client{Timeout: 35 * time.Second}
 	}
 	r.runDirsMu.Lock()
 	if r.runDirs == nil {
@@ -137,11 +140,38 @@ func (r *Runner) RunPollLoop(ctx context.Context) {
 	_ = os.MkdirAll(r.WorkRoot, 0o755)
 	defer r.CleanupAllWorkspaces()
 
+	stepSlots := r.MaxConcurrency
+	if stepSlots < 1 || stepSlots > 64 {
+		stepSlots = 4
+	}
+	const controlSlots = 4
+
+	var wg sync.WaitGroup
+	for i := 0; i < stepSlots; i++ {
+		wg.Add(1)
+		go func(slot int) {
+			defer wg.Done()
+			r.runStepPollWorker(ctx, slot == 0)
+		}(i)
+	}
+	for i := 0; i < controlSlots; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			r.runControlPollWorker(ctx)
+		}()
+	}
+	wg.Wait()
+}
+
+func (r *Runner) runStepPollWorker(ctx context.Context, doEvict bool) {
 	for {
 		if ctx.Err() != nil {
 			return
 		}
-		r.evictStaleWorkspaces(30*time.Minute, 32)
+		if doEvict {
+			r.evictStaleWorkspaces(30*time.Minute, 32)
+		}
 		task, err := r.pollOnce(ctx)
 		if err != nil {
 			select {
@@ -231,7 +261,7 @@ func cleanupRunDirEntry(e runDirEntry) {
 
 func (r *Runner) pollOnce(ctx context.Context) (*TaskPayload, error) {
 	url := fmt.Sprintf("%s/api/v1/workers/%d/poll", strings.TrimRight(r.ServerURL, "/"), r.WorkerID)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader([]byte(`{"timeout_sec":10}`)))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader([]byte(`{"channel":"step","timeout_sec":10}`)))
 	if err != nil {
 		return nil, err
 	}
@@ -282,7 +312,7 @@ func (r *Runner) executeAndReport(parentCtx context.Context, task *TaskPayload) 
 			case <-execCtx.Done():
 				return
 			case <-ticker.C:
-				if st, err := r.getTaskStatus(execCtx, task.ID); err == nil && st == "cancelled" {
+				if st, err := r.getTaskStatus(execCtx, task.ID, task.LeaseID); err == nil && st == "cancelled" {
 					cancel()
 					return
 				}
@@ -315,6 +345,7 @@ func (r *Runner) executeAndReport(parentCtx context.Context, task *TaskPayload) 
 	}
 
 	comp := r.ExecuteTask(execCtxWithLog, task)
+	comp.LeaseID = task.LeaseID
 	cancel()
 	cancelPollWG.Wait()
 	// F07: 即使 Worker 收到 SIGTERM 取消了 parentCtx，也使用独立的短超时上下文完成剩余日志与终态上报。
@@ -1119,10 +1150,10 @@ func (r *Runner) runCLIAgentTask(ctx context.Context, workDir string, task *Task
 }
 
 func (r *Runner) resolveCLIBinary(ctx context.Context, cliType string) (string, string) {
-	runtimes := discovery.Discover(ctx, r.CustomSpecs)
+	runtimes := discovery.Discover(ctx)
 	for _, rt := range runtimes {
 		if rt.CLIType == cliType && rt.Available {
-			return rt.BinaryPath, rt.CustomCommand
+			return rt.BinaryPath, ""
 		}
 	}
 	if p, err := exec.LookPath(cliType); err == nil {
@@ -1312,8 +1343,11 @@ func (r *Runner) uploadLogs(ctx context.Context, taskID int64, stdout, stderr st
 	return nil
 }
 
-func (r *Runner) getTaskStatus(ctx context.Context, taskID int64) (string, error) {
+func (r *Runner) getTaskStatus(ctx context.Context, taskID int64, leaseID string) (string, error) {
 	url := fmt.Sprintf("%s/api/v1/workers/%d/tasks/%d/status", strings.TrimRight(r.ServerURL, "/"), r.WorkerID, taskID)
+	if strings.TrimSpace(leaseID) != "" {
+		url += "?lease_id=" + strings.TrimSpace(leaseID)
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return "", err

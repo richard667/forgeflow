@@ -18,13 +18,13 @@ test.describe('Module 1: Authentication & Navigation Layout (TC-AUTH)', () => {
     await expect(page).toHaveURL(/\/login$/)
   })
 
-  test('TC-AUTH-03: logs in as admin, keeps all 7 nav items on one row at 1440px and 1280px, manages team member, and logs out cleanly', async ({
+  test('TC-AUTH-03: logs in as admin, keeps all 8 nav items on one row at 1440px and 1280px, manages team member, and logs out cleanly', async ({
     page,
   }) => {
     await loginAsAdmin(page)
     await assertNoHorizontalOverflow(page)
 
-    const navLabels = ['工作流编排', '节点管理', 'Skill 管理', 'Agent 管理', 'AI 小助手', '运行历史', '团队成员']
+    const navLabels = ['项目仓库', '工作流编排', '节点管理', 'Skill 管理', 'Agent 管理', 'AI 小助手', '运行历史', '团队成员']
     for (const label of navLabels) {
       await expect(page.locator('header nav').getByRole('link', { name: label })).toBeVisible()
     }
@@ -40,7 +40,7 @@ test.describe('Module 1: Authentication & Navigation Layout (TC-AUTH)', () => {
           topSpread: Math.max(...rects.map((r) => r.top)) - Math.min(...rects.map((r) => r.top)),
         }
       })
-      expect(navMetrics.count).toBe(7)
+      expect(navMetrics.count).toBe(8)
       expect(navMetrics.maxHeight).toBeLessThanOrEqual(42)
       expect(navMetrics.topSpread).toBeLessThanOrEqual(4)
       await assertNoHorizontalOverflow(page)

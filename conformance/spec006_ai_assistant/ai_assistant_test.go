@@ -808,7 +808,7 @@ func TestSpec006_B6_WorkspaceSpecListAndWrite(t *testing.T) {
 		} `json:"data"`
 	}
 	harness.MustDecodeJSON(t, raw, &et)
-	regBody, _ := json.Marshal(map[string]any{"enroll_token": et.Data.Token, "name": "r26-remote-worker", "runtimes": []map[string]any{}})
+	regBody, _ := json.Marshal(map[string]any{"enroll_token": et.Data.Token, "name": "r26-remote-worker", "work_root": "/tmp/ff-r26-work", "runtimes": []map[string]any{}})
 	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workers/enroll", "", regBody)
 	if st != http.StatusCreated {
 		t.Fatalf("enroll remote worker: %d %s", st, string(raw))

@@ -230,8 +230,9 @@ type RunService interface {
 	// Spec 002 B14 Worker 长轮询任务协议方法。
 	PollWorkerTask(ctx context.Context, workerID int64, timeoutSec int) (*WorkerTaskDTO, error)
 	AppendWorkerTaskLogs(ctx context.Context, workerID, taskID int64, stdout, stderr string) error
-	GetWorkerTaskStatus(ctx context.Context, workerID, taskID int64) (string, error)
+	GetWorkerTaskStatus(ctx context.Context, workerID, taskID int64, leaseID string) (string, error)
 	CompleteWorkerTask(ctx context.Context, workerID, taskID int64, comp WorkerTaskCompletion) error
+	ReapExpiredStepTaskLeases(ctx context.Context) (int, error)
 
 	// 生命周期管理（服务启动恢复、就绪校验与优雅关闭）。
 	RecoverOnStartup(ctx context.Context) error
@@ -307,6 +308,9 @@ func (s *runService) RecoverOnStartup(ctx context.Context) error {
 	err := dal.WithTx(ctx, func(q gen.Querier) error {
 		if err := q.CancelOrphanWorkerTasks(ctx); err != nil {
 			return fmt.Errorf("cancel orphan worker tasks: %w", err)
+		}
+		if err := q.CancelOrphanWorkerControlTasks(ctx); err != nil {
+			return fmt.Errorf("cancel orphan worker control tasks: %w", err)
 		}
 		if err := q.MarkOrphanStepRunsFailed(ctx, &msg); err != nil {
 			return fmt.Errorf("mark orphan step runs failed: %w", err)

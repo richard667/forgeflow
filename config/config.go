@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -44,20 +45,49 @@ type StorageConfig struct {
 	ArtifactsDir string `yaml:"artifacts_dir"`
 }
 
-// WorkerConfig 定义内置本地 Worker 与远程 Worker 心跳/接入参数。
+// WorkerConfig 定义内置本地 Worker 与远程 Worker 心跳、目录安全边界与租约参数（RFC 001 / Spec 004）。
 type WorkerConfig struct {
-	BuiltinLocal        *bool             `yaml:"builtin_local"`
-	HeartbeatTimeoutSec int               `yaml:"heartbeat_timeout_sec"`
-	PublicURL           string            `yaml:"public_url"`
-	WorkRoot            string            `yaml:"work_root"`
-	CustomCLIs          []CustomCLIConfig `yaml:"custom_clis"`
+	BuiltinLocal        *bool    `yaml:"builtin_local"`
+	HeartbeatTimeoutSec int      `yaml:"heartbeat_timeout_sec"`
+	PublicURL           string   `yaml:"public_url"`
+	WorkRoot            string   `yaml:"work_root"`
+	AllowedRoots        []string `yaml:"allowed_roots"`
+	MaxConcurrency      int      `yaml:"max_concurrency"`
+	LeaseTTLSec         int      `yaml:"lease_ttl_sec"`
+	ControlTimeoutSec   int      `yaml:"control_timeout_sec"`
+	LeaseReapIntervalMS int      `yaml:"lease_reap_interval_ms"`
 }
 
-// CustomCLIConfig 定义 Worker 上声明的自定义 CLI 适配器。
-type CustomCLIConfig struct {
-	CLIType       string `yaml:"cli_type"`
-	BinaryPath    string `yaml:"binary_path"`
-	CustomCommand string `yaml:"custom_command"`
+// EffectiveMaxConcurrency 返回内置 Worker 并发槽位（默认 4，范围 1..64）。
+func (w WorkerConfig) EffectiveMaxConcurrency() int {
+	if w.MaxConcurrency < 1 || w.MaxConcurrency > 64 {
+		return 4
+	}
+	return w.MaxConcurrency
+}
+
+// LeaseTTL 返回任务租约时长（默认 90 秒）。
+func (w WorkerConfig) LeaseTTL() time.Duration {
+	if w.LeaseTTLSec <= 0 {
+		return 90 * time.Second
+	}
+	return time.Duration(w.LeaseTTLSec) * time.Second
+}
+
+// ControlTimeout 返回短控制任务（fs_* / git_info）的默认超时时长（默认 15 秒）。
+func (w WorkerConfig) ControlTimeout() time.Duration {
+	if w.ControlTimeoutSec <= 0 {
+		return 15 * time.Second
+	}
+	return time.Duration(w.ControlTimeoutSec) * time.Second
+}
+
+// LeaseReapInterval 返回服务端后台过期租约扫描周期（默认 15 秒）。
+func (w WorkerConfig) LeaseReapInterval() time.Duration {
+	if w.LeaseReapIntervalMS <= 0 {
+		return 15 * time.Second
+	}
+	return time.Duration(w.LeaseReapIntervalMS) * time.Millisecond
 }
 
 // CryptoConfig 定义平台敏感数据（如 AI 小助手 API Key）加密主密钥配置。
@@ -235,6 +265,36 @@ func applyEnvOverrides(c *Config) {
 		enabled := v == "true" || v == "1"
 		c.Worker.BuiltinLocal = &enabled
 	}
+	if v := os.Getenv("FORGEFLOW_ALLOWED_ROOTS"); v != "" {
+		parts := strings.Split(v, ",")
+		list := make([]string, 0, len(parts))
+		for _, p := range parts {
+			if trimmed := strings.TrimSpace(p); trimmed != "" {
+				list = append(list, trimmed)
+			}
+		}
+		c.Worker.AllowedRoots = list
+	}
+	if v := strings.TrimSpace(os.Getenv("FORGEFLOW_WORKER_MAX_CONCURRENCY")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 1 && n <= 64 {
+			c.Worker.MaxConcurrency = n
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("FORGEFLOW_WORKER_LEASE_TTL_SEC")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			c.Worker.LeaseTTLSec = n
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("FORGEFLOW_CONTROL_TIMEOUT_SEC")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			c.Worker.ControlTimeoutSec = n
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("FORGEFLOW_WORKER_LEASE_REAP_INTERVAL_MS")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			c.Worker.LeaseReapIntervalMS = n
+		}
+	}
 	if v := os.Getenv("FORGEFLOW_ALLOWED_API_KEY_ENVS"); v != "" {
 		parts := strings.Split(v, ",")
 		list := make([]string, 0, len(parts))
@@ -294,6 +354,12 @@ func applyDefaults(c *Config) {
 	}
 	if c.Worker.WorkRoot == "" {
 		c.Worker.WorkRoot = "/tmp/forgeflow-workspaces"
+	}
+	if c.Worker.AllowedRoots == nil {
+		c.Worker.AllowedRoots = []string{}
+	}
+	if c.Worker.MaxConcurrency <= 0 {
+		c.Worker.MaxConcurrency = 4
 	}
 	if c.Storage.ArtifactsDir == "" {
 		c.Storage.ArtifactsDir = "./data/artifacts"

@@ -23,10 +23,7 @@ import (
 
 const pgUniqueViolCode = "23505"
 
-var (
-	agentKeyPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{1,63}$`)
-	cliTypePattern  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
-)
+var agentKeyPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{1,63}$`)
 
 // SkillRef 表示 Agent 绑定的精简 Skill 摘要。
 type SkillRef struct {
@@ -38,37 +35,33 @@ type SkillRef struct {
 	FilesJSON   []byte
 }
 
-// Agent 表示基于本地/远程 Worker CLI Runtime 的独立 CLI Agent 领域模型（Spec 004）。
+// Agent 表示跨节点可复用（可选限定 pinned_worker_id）的逻辑 CLI Agent 角色档案模型（Spec 004 / RFC 001）。
 type Agent struct {
-	ID             int64
-	Key            string
-	Name           string
-	Description    string
-	BindingMode    string // pinned | dynamic
-	WorkerID       *int64
-	WorkerName     string
-	CLIType        string // claude | codex | opencode | gemini | custom
-	NodeLabels     []string
-	SkillKeys      []string
-	Skills         []SkillRef
-	AgentsMD       string
-	SystemPrompt   string
-	PermissionMode string // readonly | write_paths | full_auto
-	ExtraArgs      []string
-	CreatedBy      string
-	CreatedAt      time.Time
-	UpdatedAt      time.Time
+	ID               int64
+	Key              string
+	Name             string
+	Description      string
+	PinnedWorkerID   *int64
+	PinnedWorkerName string
+	CLIType          string // claude | codex | opencode | gemini
+	SkillKeys        []string
+	Skills           []SkillRef
+	AgentsMD         string
+	SystemPrompt     string
+	PermissionMode   string // readonly | write_paths | full_auto
+	ExtraArgs        []string
+	CreatedBy        string
+	CreatedAt        time.Time
+	UpdatedAt        time.Time
 }
 
-// CreateInput 定义创建独立 CLI Agent 的输入参数。
+// CreateInput 定义创建跨节点可复用 CLI Agent 的输入参数。
 type CreateInput struct {
 	Key            string
 	Name           string
 	Description    string
-	BindingMode    string
-	WorkerID       *int64
+	PinnedWorkerID *int64
 	CLIType        string
-	NodeLabels     []string
 	SkillKeys      []string
 	AgentsMD       string
 	SystemPrompt   string
@@ -77,15 +70,13 @@ type CreateInput struct {
 	CreatedBy      string
 }
 
-// UpdateInput 定义更新独立 CLI Agent 的输入参数。
+// UpdateInput 定义更新 CLI Agent 的输入参数。
 type UpdateInput struct {
 	ID             int64
 	Name           string
 	Description    string
-	BindingMode    string
-	WorkerID       *int64
+	PinnedWorkerID *int64
 	CLIType        string
-	NodeLabels     []string
 	SkillKeys      []string
 	AgentsMD       string
 	SystemPrompt   string
@@ -95,10 +86,9 @@ type UpdateInput struct {
 
 // ListFilter 定义全量查询 CLI Agent 的过滤条件。
 type ListFilter struct {
-	Keyword     string
-	CLIType     string
-	BindingMode string
-	WorkerID    *int64
+	Keyword        string
+	CLIType        string
+	PinnedWorkerID *int64
 }
 
 // ListResult 定义全量返回 CLI Agent 列表的结果。
@@ -107,7 +97,7 @@ type ListResult struct {
 	Total int
 }
 
-// AgentService 定义独立 CLI Agent 管理领域服务接口。
+// AgentService 定义跨节点 CLI Agent 管理领域服务接口。
 type AgentService interface {
 	Create(ctx context.Context, in CreateInput) (Agent, error)
 	GetByID(ctx context.Context, id int64) (Agent, error)
@@ -124,7 +114,7 @@ func NewAgentService() AgentService {
 	return &agentService{}
 }
 
-// Create 创建独立 CLI Agent（Spec 004 B5）。key 留空时由服务端自动生成全局唯一随机 key。
+// Create 创建逻辑 CLI Agent（Spec 004 B5）。pinned_worker_id 默认 nil 表示跨节点复用。
 func (s *agentService) Create(ctx context.Context, in CreateInput) (Agent, error) {
 	key := strings.TrimSpace(in.Key)
 	if key == "" {
@@ -134,15 +124,17 @@ func (s *agentService) Create(ctx context.Context, in CreateInput) (Agent, error
 		return Agent{}, errcode.InvalidParam("key must be 2-64 chars of letters, digits, '-' or '_'")
 	}
 	v, err := validateFields(
-		in.Name, in.BindingMode, in.WorkerID, in.CLIType,
+		in.Name, in.PinnedWorkerID, in.CLIType,
 		in.SkillKeys, in.PermissionMode, in.ExtraArgs,
 	)
 	if err != nil {
 		return Agent{}, errcode.InvalidParam(err.Error())
 	}
 
-	if err := ensureWorkerHasCLI(ctx, *v.workerID, v.cliType, true); err != nil {
-		return Agent{}, err
+	if v.pinnedWorkerID != nil {
+		if err := ensureWorkerHasCLI(ctx, *v.pinnedWorkerID, v.cliType, true); err != nil {
+			return Agent{}, err
+		}
 	}
 
 	skillRows, err := resolveSkillKeys(ctx, v.skillKeys)
@@ -156,15 +148,13 @@ func (s *agentService) Create(ctx context.Context, in CreateInput) (Agent, error
 			Key:            key,
 			Name:           v.name,
 			Description:    strings.TrimSpace(in.Description),
-			BindingMode:    v.bindingMode,
-			WorkerID:       v.workerID,
 			CliType:        v.cliType,
-			NodeLabels:     v.nodeLabelsJSON,
 			AgentsMd:       in.AgentsMD,
 			SystemPrompt:   in.SystemPrompt,
 			PermissionMode: v.permissionMode,
 			ExtraArgs:      v.extraArgsJSON,
 			CreatedBy:      in.CreatedBy,
+			PinnedWorkerID: v.pinnedWorkerID,
 		})
 		if cErr != nil {
 			return cErr
@@ -230,22 +220,16 @@ func (s *agentService) List(ctx context.Context, filter ListFilter) (ListResult,
 
 	psql := sq.StatementBuilder.PlaceholderFormat(sq.Dollar)
 	qb := psql.Select(
-		"id", "key", "name", "description", "binding_mode", "worker_id", "cli_type",
-		"node_labels", "agents_md", "system_prompt", "permission_mode", "extra_args",
-		"created_by", "created_at", "updated_at",
+		"id", "key", "name", "description", "cli_type",
+		"agents_md", "system_prompt", "permission_mode", "extra_args",
+		"created_by", "created_at", "updated_at", "pinned_worker_id",
 	).From("agents")
 
-	if bm := strings.TrimSpace(filter.BindingMode); bm != "" {
-		if bm != "pinned" {
-			return ListResult{}, errcode.InvalidParam(fmt.Sprintf("invalid binding_mode: %q (only 'pinned' is supported)", bm))
-		}
-		qb = qb.Where(sq.Eq{"binding_mode": bm})
-	}
 	if ct := strings.TrimSpace(filter.CLIType); ct != "" {
 		qb = qb.Where(sq.Eq{"cli_type": ct})
 	}
-	if filter.WorkerID != nil {
-		qb = qb.Where(sq.Eq{"worker_id": *filter.WorkerID})
+	if filter.PinnedWorkerID != nil {
+		qb = qb.Where(sq.Eq{"pinned_worker_id": *filter.PinnedWorkerID})
 	}
 	if kw := strings.TrimSpace(filter.Keyword); kw != "" {
 		pattern := "%" + kw + "%"
@@ -272,9 +256,9 @@ func (s *agentService) List(ctx context.Context, filter ListFilter) (ListResult,
 	for rows.Next() {
 		var r gen.Agent
 		if err := rows.Scan(
-			&r.ID, &r.Key, &r.Name, &r.Description, &r.BindingMode, &r.WorkerID, &r.CliType,
-			&r.NodeLabels, &r.AgentsMd, &r.SystemPrompt, &r.PermissionMode, &r.ExtraArgs,
-			&r.CreatedBy, &r.CreatedAt, &r.UpdatedAt,
+			&r.ID, &r.Key, &r.Name, &r.Description, &r.CliType,
+			&r.AgentsMd, &r.SystemPrompt, &r.PermissionMode, &r.ExtraArgs,
+			&r.CreatedBy, &r.CreatedAt, &r.UpdatedAt, &r.PinnedWorkerID,
 		); err != nil {
 			return ListResult{}, fmt.Errorf("scan agent row: %w", err)
 		}
@@ -288,13 +272,12 @@ func (s *agentService) List(ctx context.Context, filter ListFilter) (ListResult,
 		return ListResult{Items: []Agent{}, Total: 0}, nil
 	}
 
-	// F15: 批量拉取所有 Agent 关联的 Skills 与 Worker 名称，消除 2N+1 查询。
 	agentIDs := make([]int64, 0, len(rawRows))
 	workerIDSet := make(map[int64]struct{})
 	for _, r := range rawRows {
 		agentIDs = append(agentIDs, r.ID)
-		if r.WorkerID != nil {
-			workerIDSet[*r.WorkerID] = struct{}{}
+		if r.PinnedWorkerID != nil {
+			workerIDSet[*r.PinnedWorkerID] = struct{}{}
 		}
 	}
 
@@ -331,10 +314,6 @@ func (s *agentService) List(ctx context.Context, filter ListFilter) (ListResult,
 
 	items := make([]Agent, 0, len(rawRows))
 	for _, r := range rawRows {
-		nodeLabels := make([]string, 0)
-		if len(r.NodeLabels) > 0 {
-			_ = json.Unmarshal(r.NodeLabels, &nodeLabels)
-		}
 		extraArgs := make([]string, 0)
 		if len(r.ExtraArgs) > 0 {
 			_ = json.Unmarshal(r.ExtraArgs, &extraArgs)
@@ -348,28 +327,26 @@ func (s *agentService) List(ctx context.Context, filter ListFilter) (ListResult,
 			skList = make([]SkillRef, 0)
 		}
 		workerName := ""
-		if r.WorkerID != nil {
-			workerName = workerNames[*r.WorkerID]
+		if r.PinnedWorkerID != nil {
+			workerName = workerNames[*r.PinnedWorkerID]
 		}
 		items = append(items, Agent{
-			ID:             r.ID,
-			Key:            r.Key,
-			Name:           r.Name,
-			Description:    r.Description,
-			BindingMode:    r.BindingMode,
-			WorkerID:       r.WorkerID,
-			WorkerName:     workerName,
-			CLIType:        r.CliType,
-			NodeLabels:     nodeLabels,
-			SkillKeys:      skKeys,
-			Skills:         skList,
-			AgentsMD:       r.AgentsMd,
-			SystemPrompt:   r.SystemPrompt,
-			PermissionMode: r.PermissionMode,
-			ExtraArgs:      extraArgs,
-			CreatedBy:      r.CreatedBy,
-			CreatedAt:      r.CreatedAt,
-			UpdatedAt:      r.UpdatedAt,
+			ID:               r.ID,
+			Key:              r.Key,
+			Name:             r.Name,
+			Description:      r.Description,
+			PinnedWorkerID:   r.PinnedWorkerID,
+			PinnedWorkerName: workerName,
+			CLIType:          r.CliType,
+			SkillKeys:        skKeys,
+			Skills:           skList,
+			AgentsMD:         r.AgentsMd,
+			SystemPrompt:     r.SystemPrompt,
+			PermissionMode:   r.PermissionMode,
+			ExtraArgs:        extraArgs,
+			CreatedBy:        r.CreatedBy,
+			CreatedAt:        r.CreatedAt,
+			UpdatedAt:        r.UpdatedAt,
 		})
 	}
 	return ListResult{Items: items, Total: len(items)}, nil
@@ -381,7 +358,7 @@ func (s *agentService) Update(ctx context.Context, in UpdateInput) (Agent, error
 		return Agent{}, errcode.InvalidParam("invalid agent id")
 	}
 	v, err := validateFields(
-		in.Name, in.BindingMode, in.WorkerID, in.CLIType,
+		in.Name, in.PinnedWorkerID, in.CLIType,
 		in.SkillKeys, in.PermissionMode, in.ExtraArgs,
 	)
 	if err != nil {
@@ -396,10 +373,12 @@ func (s *agentService) Update(ctx context.Context, in UpdateInput) (Agent, error
 		return Agent{}, fmt.Errorf("get existing agent %d: %w", in.ID, err)
 	}
 
-	// F11: 若 worker_id 与 cli_type 与原记录完全一致，仅校验节点未吊销，不因心跳短暂抖动阻塞改名或改提示词。
-	sameBinding := existing.WorkerID != nil && *existing.WorkerID == *v.workerID && existing.CliType == v.cliType
-	if err := ensureWorkerHasCLI(ctx, *v.workerID, v.cliType, !sameBinding); err != nil {
-		return Agent{}, err
+	if v.pinnedWorkerID != nil {
+		// B7: 保持原有非空 (pinned_worker_id, cli_type) 不变时，允许心跳抖动期间仍可修改名称/提示词/Skill。
+		sameBinding := existing.PinnedWorkerID != nil && *existing.PinnedWorkerID == *v.pinnedWorkerID && existing.CliType == v.cliType
+		if err := ensureWorkerHasCLI(ctx, *v.pinnedWorkerID, v.cliType, !sameBinding); err != nil {
+			return Agent{}, err
+		}
 	}
 
 	skillRows, err := resolveSkillKeys(ctx, v.skillKeys)
@@ -413,14 +392,12 @@ func (s *agentService) Update(ctx context.Context, in UpdateInput) (Agent, error
 			ID:             in.ID,
 			Name:           v.name,
 			Description:    strings.TrimSpace(in.Description),
-			BindingMode:    v.bindingMode,
-			WorkerID:       v.workerID,
 			CliType:        v.cliType,
-			NodeLabels:     v.nodeLabelsJSON,
 			AgentsMd:       in.AgentsMD,
 			SystemPrompt:   in.SystemPrompt,
 			PermissionMode: v.permissionMode,
 			ExtraArgs:      v.extraArgsJSON,
+			PinnedWorkerID: v.pinnedWorkerID,
 		})
 		if uErr != nil {
 			return uErr
@@ -465,10 +442,6 @@ func (s *agentService) Delete(ctx context.Context, id int64) error {
 }
 
 func (s *agentService) hydrateAgent(ctx context.Context, r gen.Agent) (Agent, error) {
-	nodeLabels := make([]string, 0)
-	if len(r.NodeLabels) > 0 {
-		_ = json.Unmarshal(r.NodeLabels, &nodeLabels)
-	}
 	extraArgs := make([]string, 0)
 	if len(r.ExtraArgs) > 0 {
 		_ = json.Unmarshal(r.ExtraArgs, &extraArgs)
@@ -493,48 +466,44 @@ func (s *agentService) hydrateAgent(ctx context.Context, r gen.Agent) (Agent, er
 	}
 
 	workerName := ""
-	if r.WorkerID != nil {
-		if w, wErr := dal.Get().GetWorkerByID(ctx, *r.WorkerID); wErr == nil {
+	if r.PinnedWorkerID != nil {
+		if w, wErr := dal.Get().GetWorkerByID(ctx, *r.PinnedWorkerID); wErr == nil {
 			workerName = w.Name
 		}
 	}
 
 	return Agent{
-		ID:             r.ID,
-		Key:            r.Key,
-		Name:           r.Name,
-		Description:    r.Description,
-		BindingMode:    r.BindingMode,
-		WorkerID:       r.WorkerID,
-		WorkerName:     workerName,
-		CLIType:        r.CliType,
-		NodeLabels:     nodeLabels,
-		SkillKeys:      skillKeys,
-		Skills:         skills,
-		AgentsMD:       r.AgentsMd,
-		SystemPrompt:   r.SystemPrompt,
-		PermissionMode: r.PermissionMode,
-		ExtraArgs:      extraArgs,
-		CreatedBy:      r.CreatedBy,
-		CreatedAt:      r.CreatedAt,
-		UpdatedAt:      r.UpdatedAt,
+		ID:               r.ID,
+		Key:              r.Key,
+		Name:             r.Name,
+		Description:      r.Description,
+		PinnedWorkerID:   r.PinnedWorkerID,
+		PinnedWorkerName: workerName,
+		CLIType:          r.CliType,
+		SkillKeys:        skillKeys,
+		Skills:           skills,
+		AgentsMD:         r.AgentsMd,
+		SystemPrompt:     r.SystemPrompt,
+		PermissionMode:   r.PermissionMode,
+		ExtraArgs:        extraArgs,
+		CreatedBy:        r.CreatedBy,
+		CreatedAt:        r.CreatedAt,
+		UpdatedAt:        r.UpdatedAt,
 	}, nil
 }
 
 type validatedFields struct {
 	name           string
-	bindingMode    string
-	workerID       *int64
+	pinnedWorkerID *int64
 	cliType        string
-	nodeLabelsJSON []byte
 	skillKeys      []string
 	permissionMode string
 	extraArgsJSON  []byte
 }
 
 func validateFields(
-	name, bindingMode string,
-	workerID *int64,
+	name string,
+	pinnedWorkerID *int64,
 	cliType string,
 	skillKeys []string,
 	permissionMode string,
@@ -545,20 +514,13 @@ func validateFields(
 		return validatedFields{}, errors.New("name is required and must be <= 128 chars")
 	}
 
-	bm := strings.TrimSpace(bindingMode)
-	if bm == "" {
-		bm = "pinned"
-	}
-	if bm != "pinned" {
-		return validatedFields{}, fmt.Errorf("only 'pinned' binding_mode is supported, got %q", bm)
-	}
-	if workerID == nil || *workerID <= 0 {
-		return validatedFields{}, errors.New("worker_id is required")
+	if pinnedWorkerID != nil && *pinnedWorkerID <= 0 {
+		return validatedFields{}, errors.New("pinned_worker_id must be a positive integer when provided")
 	}
 
 	ct := strings.TrimSpace(cliType)
-	if !cliTypePattern.MatchString(ct) {
-		return validatedFields{}, fmt.Errorf("invalid cli_type: %q", ct)
+	if !utils.IsSupportedCLIType(ct) {
+		return validatedFields{}, fmt.Errorf("unsupported cli_type %q (supported: claude, codex, opencode, gemini)", ct)
 	}
 
 	pm := strings.TrimSpace(permissionMode)
@@ -571,21 +533,16 @@ func validateFields(
 		return validatedFields{}, fmt.Errorf("permission_mode must be 'readonly', 'write_paths', or 'full_auto', got %q", pm)
 	}
 
-	labelsJSON := []byte("[]")
-	cleanArgs := make([]string, 0, len(extraArgs))
-	for _, a := range extraArgs {
-		if trimmed := strings.TrimSpace(a); trimmed != "" {
-			cleanArgs = append(cleanArgs, trimmed)
-		}
+	cleanArgs, err := utils.ValidateExtraArgs(extraArgs)
+	if err != nil {
+		return validatedFields{}, err
 	}
 	argsJSON, _ := json.Marshal(cleanArgs)
 
 	return validatedFields{
 		name:           n,
-		bindingMode:    bm,
-		workerID:       workerID,
+		pinnedWorkerID: pinnedWorkerID,
 		cliType:        ct,
-		nodeLabelsJSON: labelsJSON,
 		skillKeys:      normalizeUniqueStrings(skillKeys),
 		permissionMode: pm,
 		extraArgsJSON:  argsJSON,
@@ -596,7 +553,7 @@ func ensureWorkerHasCLI(ctx context.Context, workerID int64, cliType string, req
 	w, err := dal.Get().GetWorkerByID(ctx, workerID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return errcode.InvalidParam(fmt.Sprintf("worker_id %d not found", workerID))
+			return errcode.InvalidParam(fmt.Sprintf("pinned_worker_id %d not found", workerID))
 		}
 		return fmt.Errorf("lookup worker %d: %w", workerID, err)
 	}

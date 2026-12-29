@@ -12,15 +12,15 @@ INSERT INTO workflows (
 ) VALUES (
     $1, $2, $3, $4, $5, $6, $7, $8, $9
 )
-RETURNING id, key, name, description, status, definition, version, created_by, created_at, updated_at, worker_id, workspace_path, workspace_mode;
+RETURNING id, key, name, description, status, definition, version, created_by, created_at, updated_at, worker_id, workspace_path, workspace_mode, default_project_id;
 
 -- name: GetWorkflowByID :one
-SELECT id, key, name, description, status, definition, version, created_by, created_at, updated_at, worker_id, workspace_path, workspace_mode
+SELECT id, key, name, description, status, definition, version, created_by, created_at, updated_at, worker_id, workspace_path, workspace_mode, default_project_id
 FROM workflows
 WHERE id = $1;
 
 -- name: GetWorkflowByKey :one
-SELECT id, key, name, description, status, definition, version, created_by, created_at, updated_at, worker_id, workspace_path, workspace_mode
+SELECT id, key, name, description, status, definition, version, created_by, created_at, updated_at, worker_id, workspace_path, workspace_mode, default_project_id
 FROM workflows
 WHERE key = $1;
 
@@ -37,7 +37,7 @@ SET
     version = version + 1,
     updated_at = NOW()
 WHERE id = $1
-RETURNING id, key, name, description, status, definition, version, created_by, created_at, updated_at, worker_id, workspace_path, workspace_mode;
+RETURNING id, key, name, description, status, definition, version, created_by, created_at, updated_at, worker_id, workspace_path, workspace_mode, default_project_id;
 
 -- name: UpdateWorkflowIfVersion :one
 UPDATE workflows
@@ -53,7 +53,7 @@ SET
     updated_at = NOW()
 WHERE id = $1
   AND version = $9
-RETURNING id, key, name, description, status, definition, version, created_by, created_at, updated_at, worker_id, workspace_path, workspace_mode;
+RETURNING id, key, name, description, status, definition, version, created_by, created_at, updated_at, worker_id, workspace_path, workspace_mode, default_project_id;
 
 -- name: DeleteWorkflow :execrows
 DELETE FROM workflows

@@ -232,7 +232,7 @@ export function StepInspector({
                   <option value="">不引用 CLI Agent</option>
                   {agents.map((a) => (
                     <option key={a.key} value={a.key}>
-                      {a.name} · {a.cli_type} ({a.worker_name || `#${a.worker_id}`})
+                      {a.name} · {a.cli_type} ({a.pinned_worker_id ? a.pinned_worker_name || `#${a.pinned_worker_id}` : '跨节点复用'})
                     </option>
                   ))}
                 </select>

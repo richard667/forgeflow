@@ -13,10 +13,7 @@ type Agent struct {
 	Key            string
 	Name           string
 	Description    string
-	BindingMode    string
-	WorkerID       *int64
 	CliType        string
-	NodeLabels     []byte
 	AgentsMd       string
 	SystemPrompt   string
 	PermissionMode string
@@ -24,6 +21,7 @@ type Agent struct {
 	CreatedBy      string
 	CreatedAt      time.Time
 	UpdatedAt      time.Time
+	PinnedWorkerID *int64
 }
 
 type AgentSkill struct {
@@ -73,6 +71,8 @@ type AssistantSession struct {
 	WorkerID      *int64
 	WorkspacePath string
 	SpecDir       string
+	ProjectID     *int64
+	CliSessionID  string
 }
 
 type AssistantSkill struct {
@@ -98,6 +98,22 @@ type LegacyLlmAgent struct {
 	CreatedBy           string
 	CreatedAt           time.Time
 	UpdatedAt           time.Time
+}
+
+type Project struct {
+	ID                 int64
+	Key                string
+	Name               string
+	Description        string
+	WorkerID           int64
+	RepoPath           string
+	NormalizedRepoPath string
+	DefaultBranch      string
+	SpecDir            string
+	WorkspaceMode      string
+	CreatedBy          string
+	CreatedAt          time.Time
+	UpdatedAt          time.Time
 }
 
 type Skill struct {
@@ -138,6 +154,24 @@ type Worker struct {
 	CreatedBy       string
 	CreatedAt       time.Time
 	UpdatedAt       time.Time
+	AllowedRoots    []byte
+	MaxConcurrency  int32
+}
+
+type WorkerControlTask struct {
+	ID             int64
+	WorkerID       int64
+	ProjectID      *int64
+	Kind           string
+	Payload        []byte
+	Status         string
+	LeaseID        string
+	LeasedAt       *time.Time
+	LeaseExpiresAt *time.Time
+	Result         []byte
+	ErrorMessage   string
+	CreatedAt      time.Time
+	UpdatedAt      time.Time
 }
 
 type WorkerEnrollToken struct {
@@ -153,37 +187,41 @@ type WorkerEnrollToken struct {
 }
 
 type WorkerTask struct {
-	ID        int64
-	WorkerID  int64
-	RunID     int64
-	StepRunID int64
-	StepKey   string
-	TaskType  string
-	Status    string
-	Payload   []byte
-	Stdout    string
-	Stderr    string
-	Result    []byte
-	CreatedAt time.Time
-	UpdatedAt time.Time
-	Revision  int32
-	Attempt   int32
+	ID             int64
+	WorkerID       int64
+	RunID          int64
+	StepRunID      int64
+	StepKey        string
+	TaskType       string
+	Status         string
+	Payload        []byte
+	Stdout         string
+	Stderr         string
+	Result         []byte
+	CreatedAt      time.Time
+	UpdatedAt      time.Time
+	Revision       int32
+	Attempt        int32
+	LeaseID        string
+	LeasedAt       *time.Time
+	LeaseExpiresAt *time.Time
 }
 
 type Workflow struct {
-	ID            int64
-	Key           string
-	Name          string
-	Description   string
-	Status        int16
-	Definition    []byte
-	Version       int32
-	CreatedBy     string
-	CreatedAt     time.Time
-	UpdatedAt     time.Time
-	WorkerID      *int64
-	WorkspacePath string
-	WorkspaceMode string
+	ID               int64
+	Key              string
+	Name             string
+	Description      string
+	Status           int16
+	Definition       []byte
+	Version          int32
+	CreatedBy        string
+	CreatedAt        time.Time
+	UpdatedAt        time.Time
+	WorkerID         *int64
+	WorkspacePath    string
+	WorkspaceMode    string
+	DefaultProjectID *int64
 }
 
 type WorkflowChatMessage struct {
@@ -217,6 +255,7 @@ type WorkflowRun struct {
 	WorkerID           *int64
 	WorkspaceMode      string
 	TriggeredByUserID  *int64
+	ProjectID          *int64
 }
 
 type WorkflowStepAttempt struct {

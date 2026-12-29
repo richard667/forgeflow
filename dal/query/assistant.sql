@@ -88,21 +88,21 @@ INSERT INTO assistant_sessions (
 ) VALUES (
     $1, $2, $3, $4, $5, $6
 )
-RETURNING id, assistant_id, title, created_by, created_at, updated_at, worker_id, workspace_path, spec_dir;
+RETURNING id, assistant_id, title, created_by, created_at, updated_at, worker_id, workspace_path, spec_dir, project_id, cli_session_id;
 
 -- name: GetAssistantSessionByID :one
-SELECT id, assistant_id, title, created_by, created_at, updated_at, worker_id, workspace_path, spec_dir
+SELECT id, assistant_id, title, created_by, created_at, updated_at, worker_id, workspace_path, spec_dir, project_id, cli_session_id
 FROM assistant_sessions
 WHERE id = $1 AND assistant_id = $2;
 
 -- name: GetAssistantSessionByIDForUpdate :one
-SELECT id, assistant_id, title, created_by, created_at, updated_at, worker_id, workspace_path, spec_dir
+SELECT id, assistant_id, title, created_by, created_at, updated_at, worker_id, workspace_path, spec_dir, project_id, cli_session_id
 FROM assistant_sessions
 WHERE id = $1 AND assistant_id = $2
 FOR UPDATE;
 
 -- name: ListAssistantSessions :many
-SELECT id, assistant_id, title, created_by, created_at, updated_at, worker_id, workspace_path, spec_dir
+SELECT id, assistant_id, title, created_by, created_at, updated_at, worker_id, workspace_path, spec_dir, project_id, cli_session_id
 FROM assistant_sessions
 WHERE assistant_id = $1
 ORDER BY updated_at DESC, id DESC;
@@ -116,7 +116,7 @@ SET
     spec_dir = $6,
     updated_at = NOW()
 WHERE id = $1 AND assistant_id = $2
-RETURNING id, assistant_id, title, created_by, created_at, updated_at, worker_id, workspace_path, spec_dir;
+RETURNING id, assistant_id, title, created_by, created_at, updated_at, worker_id, workspace_path, spec_dir, project_id, cli_session_id;
 
 -- name: TouchAssistantSession :one
 UPDATE assistant_sessions
@@ -124,7 +124,7 @@ SET
     title = COALESCE(NULLIF($2, ''), title),
     updated_at = NOW()
 WHERE id = $1
-RETURNING id, assistant_id, title, created_by, created_at, updated_at, worker_id, workspace_path, spec_dir;
+RETURNING id, assistant_id, title, created_by, created_at, updated_at, worker_id, workspace_path, spec_dir, project_id, cli_session_id;
 
 -- name: DeleteAssistantSession :execrows
 DELETE FROM assistant_sessions

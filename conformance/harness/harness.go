@@ -24,13 +24,20 @@ import (
 
 // ServerOptions 定义启动独立 forgeflow 黑盒测试进程的可选配置。
 type ServerOptions struct {
-	DBDSN               string
-	Env                 []string
-	WorkDir             string
-	RequestTimeoutSec   int
-	WriteTimeoutSec     int
-	LoginRateLimitRPS   float64
-	LoginRateLimitBurst int
+	DBDSN                     string
+	Env                       []string
+	WorkDir                   string
+	RequestTimeoutSec         int
+	WriteTimeoutSec           int
+	LoginRateLimitRPS         float64
+	LoginRateLimitBurst       int
+	DisableBuiltinWorker      bool
+	WorkerAllowedRoots        []string
+	WorkerWorkRoot            string
+	WorkerHeartbeatTimeoutSec int
+	WorkerLeaseTTLSec         int
+	WorkerControlTimeoutSec   int
+	WorkerLeaseReapIntervalMS int
 }
 
 // ServerInstance 表示一次黑盒契约测试拉起的独立 forgeflow 进程。
@@ -140,6 +147,7 @@ func ResetDB(t *testing.T, dbDSN string) {
 		"workflow_step_attempts",
 		"workflow_step_runs",
 		"worker_tasks",
+		"worker_control_tasks",
 		"workflow_runs",
 		"workflows",
 		"assistant_messages",
@@ -148,6 +156,7 @@ func ResetDB(t *testing.T, dbDSN string) {
 		"assistants",
 		"agent_skills",
 		"agents",
+		"projects",
 		"worker_enroll_tokens",
 		"workers",
 		"skills",
@@ -218,6 +227,24 @@ func StartServerWithOptions(t *testing.T, opts ServerOptions) *ServerInstance {
 	addr := pickFreeAddr(t)
 	jwtSecret := "conformance-test-secret"
 	artifactsDir := filepath.Join(workDir, "artifacts")
+	workerWorkRoot := opts.WorkerWorkRoot
+	if workerWorkRoot == "" {
+		workerWorkRoot = filepath.Join(workDir, "worker-workspaces")
+	}
+	var allowedRootsYAML strings.Builder
+	if len(opts.WorkerAllowedRoots) == 0 {
+		allowedRootsYAML.WriteString("[]")
+	} else {
+		allowedRootsYAML.WriteString("\n")
+		for _, r := range opts.WorkerAllowedRoots {
+			fmt.Fprintf(&allowedRootsYAML, "    - %q\n", r)
+		}
+	}
+	builtinLocal := !opts.DisableBuiltinWorker
+	hbTimeout := opts.WorkerHeartbeatTimeoutSec
+	if hbTimeout <= 0 {
+		hbTimeout = 45
+	}
 	cfgPath := filepath.Join(workDir, fmt.Sprintf("config-%d.yaml", time.Now().UnixNano()))
 	cfgContent := fmt.Sprintf(`env: dev
 server:
@@ -237,9 +264,14 @@ auth:
   jwt_ttl_hours: 1
   login_rate_limit_rps: %v
   login_rate_limit_burst: %d
+worker:
+  builtin_local: %t
+  heartbeat_timeout_sec: %d
+  work_root: %q
+  allowed_roots: %s
 storage:
   artifacts_dir: %q
-`, addr, writeTimeout, reqTimeout, dbDSN, jwtSecret, loginRPS, loginBurst, artifactsDir)
+`, addr, writeTimeout, reqTimeout, dbDSN, jwtSecret, loginRPS, loginBurst, builtinLocal, hbTimeout, workerWorkRoot, strings.TrimRight(allowedRootsYAML.String(), "\n"), artifactsDir)
 	if err := os.WriteFile(cfgPath, []byte(cfgContent), 0o600); err != nil {
 		t.Fatalf("write temp config: %v", err)
 	}
@@ -255,6 +287,15 @@ storage:
 			continue
 		}
 		baseEnv = append(baseEnv, kv)
+	}
+	if opts.WorkerLeaseTTLSec > 0 {
+		baseEnv = append(baseEnv, fmt.Sprintf("FORGEFLOW_WORKER_LEASE_TTL_SEC=%d", opts.WorkerLeaseTTLSec))
+	}
+	if opts.WorkerControlTimeoutSec > 0 {
+		baseEnv = append(baseEnv, fmt.Sprintf("FORGEFLOW_CONTROL_TIMEOUT_SEC=%d", opts.WorkerControlTimeoutSec))
+	}
+	if opts.WorkerLeaseReapIntervalMS > 0 {
+		baseEnv = append(baseEnv, fmt.Sprintf("FORGEFLOW_WORKER_LEASE_REAP_INTERVAL_MS=%d", opts.WorkerLeaseReapIntervalMS))
 	}
 	cmd.Env = append(baseEnv, opts.Env...)
 	var logs bytes.Buffer

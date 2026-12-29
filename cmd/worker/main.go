@@ -19,6 +19,7 @@ import (
 
 	"github.com/richard667/forgeflow/pkg/discovery"
 	"github.com/richard667/forgeflow/pkg/workerclient"
+	"github.com/richard667/forgeflow/utils"
 )
 
 type storedCredentials struct {
@@ -33,9 +34,10 @@ func main() {
 	enrollToken := flag.String("enroll-token", "", "one-time enrollment token generated from Forgeflow UI")
 	name := flag.String("name", "", "worker display name (defaults to hostname)")
 	labelsRaw := flag.String("labels", "", "comma-separated worker labels (e.g. mac,arm64,gpu)")
-	workRoot := flag.String("work-root", filepath.Join(os.TempDir(), "forgeflow-worker"), "root directory for isolated run workspaces")
+	workRoot := flag.String("work-root", filepath.Join(os.TempDir(), "forgeflow-worker"), "root directory for isolated run workspaces (must not overlap allowed-roots)")
+	allowedRootsRaw := flag.String("allowed-roots", "", "comma-separated POSIX absolute directories allowed for Project repositories")
+	maxConcurrency := flag.Int("max-concurrency", 4, "maximum concurrent step tasks on this worker (1..64)")
 	credFile := flag.String("cred-file", defaultCredPath(), "path to store persistent worker credentials")
-	customCLIsRaw := flag.String("custom-cli", "", "comma-separated custom CLI mappings: type=/path/to/bin,type2=/path/to/bin2")
 	heartbeatSec := flag.Int("heartbeat-sec", 15, "heartbeat interval in seconds")
 	flag.Parse()
 
@@ -52,13 +54,39 @@ func main() {
 		workerName = host
 	}
 	labels := parseCSV(*labelsRaw)
-	customSpecs := parseCustomCLIs(*customCLIsRaw)
-	hostInfo := discovery.HostInfo()
-	runtimes := discovery.Discover(ctx, customSpecs)
+	allowedRoots := parseCSV(*allowedRootsRaw)
 
-	if err := os.MkdirAll(*workRoot, 0o755); err != nil {
-		log.Fatalf("create work-root %s: %v", *workRoot, err)
+	cleanWorkRoot, err := utils.ValidateCanonicalNonRootPOSIXDir(*workRoot)
+	if err != nil {
+		log.Fatalf("invalid --work-root: %v", err)
 	}
+	if err := os.MkdirAll(cleanWorkRoot, 0o755); err != nil {
+		log.Fatalf("create work-root %s: %v", cleanWorkRoot, err)
+	}
+	resolvedRoots := make([]string, 0, len(allowedRoots))
+	for _, r := range allowedRoots {
+		cleaned, vErr := utils.ValidateCanonicalNonRootPOSIXDir(r)
+		if vErr != nil {
+			log.Fatalf("invalid --allowed-roots entry %q: %v", r, vErr)
+		}
+		info, sErr := os.Stat(cleaned)
+		if sErr != nil || !info.IsDir() {
+			log.Fatalf("--allowed-roots entry %q does not exist or is not a directory", cleaned)
+		}
+		if realPath, evalErr := filepath.EvalSymlinks(cleaned); evalErr == nil {
+			cleaned = realPath
+		}
+		resolvedRoots = append(resolvedRoots, cleaned)
+	}
+	if _, err := utils.ValidateAllowedRoots(resolvedRoots, cleanWorkRoot); err != nil {
+		log.Fatalf("invalid allowed-roots / work-root configuration: %v", err)
+	}
+	if *maxConcurrency < 1 || *maxConcurrency > 64 {
+		log.Fatalf("--max-concurrency must be between 1 and 64")
+	}
+
+	hostInfo := discovery.HostInfo()
+	runtimes := discovery.Discover(ctx)
 
 	client := &http.Client{Timeout: 35 * time.Second}
 	creds, err := loadCredentials(*credFile)
@@ -66,14 +94,14 @@ func main() {
 		if strings.TrimSpace(*enrollToken) == "" {
 			log.Fatalf("no valid credentials at %s and --enroll-token is empty", *credFile)
 		}
-		creds, err = enrollWorker(ctx, client, baseURL, strings.TrimSpace(*enrollToken), workerName, labels, hostInfo, *workRoot, runtimes)
+		creds, err = enrollWorker(ctx, client, baseURL, strings.TrimSpace(*enrollToken), workerName, labels, hostInfo, cleanWorkRoot, resolvedRoots, *maxConcurrency, runtimes)
 		if err != nil {
 			log.Fatalf("enroll failed: %v", err)
 		}
 		if err := saveCredentials(*credFile, creds); err != nil {
 			log.Printf("warning: failed to persist credentials to %s: %v", *credFile, err)
 		}
-		log.Printf("enrolled worker id=%d name=%s runtimes=%d", creds.WorkerID, creds.Name, len(runtimes))
+		log.Printf("enrolled worker id=%d name=%s runtimes=%d allowed_roots=%v", creds.WorkerID, creds.Name, len(runtimes), resolvedRoots)
 	} else {
 		baseURL = strings.TrimRight(creds.ServerURL, "/")
 		log.Printf("loaded existing credentials for worker id=%d server=%s", creds.WorkerID, baseURL)
@@ -83,18 +111,21 @@ func main() {
 	if interval < 5*time.Second {
 		interval = 5 * time.Second
 	}
-	// Send immediate heartbeat on boot
-	if err := sendHeartbeat(ctx, client, baseURL, creds, labels, hostInfo, *workRoot, runtimes); err != nil {
+	var hbAllowedRoots *[]string
+	if strings.TrimSpace(*allowedRootsRaw) != "" {
+		hbAllowedRoots = &resolvedRoots
+	}
+	if err := sendHeartbeat(ctx, client, baseURL, creds, labels, hostInfo, cleanWorkRoot, hbAllowedRoots, *maxConcurrency, runtimes); err != nil {
 		log.Printf("initial heartbeat error: %v", err)
 	}
 
-	// Start task poll & execution loop in background (Spec 002 B14 / Spec 003 B12)
 	runner := &workerclient.Runner{
-		ServerURL:   baseURL,
-		WorkerID:    creds.WorkerID,
-		WorkerToken: creds.WorkerToken,
-		WorkRoot:    *workRoot,
-		CustomSpecs: customSpecs,
+		ServerURL:      baseURL,
+		WorkerID:       creds.WorkerID,
+		WorkerToken:    creds.WorkerToken,
+		WorkRoot:       cleanWorkRoot,
+		AllowedRoots:   resolvedRoots,
+		MaxConcurrency: *maxConcurrency,
 	}
 	var pollWG sync.WaitGroup
 	pollWG.Add(1)
@@ -106,7 +137,7 @@ func main() {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
-	log.Printf("forgeflow-worker running (id=%d, discovered %d CLIs); press Ctrl+C to stop", creds.WorkerID, len(runtimes))
+	log.Printf("forgeflow-worker running (id=%d, discovered %d CLIs, max_concurrency=%d); press Ctrl+C to stop", creds.WorkerID, len(runtimes), *maxConcurrency)
 	for {
 		select {
 		case <-ctx.Done():
@@ -114,8 +145,8 @@ func main() {
 			pollWG.Wait()
 			return
 		case <-ticker.C:
-			latest := discovery.Discover(ctx, customSpecs)
-			if err := sendHeartbeat(ctx, client, baseURL, creds, labels, hostInfo, *workRoot, latest); err != nil {
+			latest := discovery.Discover(ctx)
+			if err := sendHeartbeat(ctx, client, baseURL, creds, labels, hostInfo, cleanWorkRoot, hbAllowedRoots, *maxConcurrency, latest); err != nil {
 				log.Printf("heartbeat error: %v", err)
 			}
 		}
@@ -160,15 +191,19 @@ func enrollWorker(
 	labels []string,
 	hostInfo map[string]any,
 	workRoot string,
+	allowedRoots []string,
+	maxConcurrency int,
 	runtimes []discovery.RuntimeInfo,
 ) (storedCredentials, error) {
 	payload, _ := json.Marshal(map[string]any{
-		"enroll_token": enrollToken,
-		"name":         name,
-		"labels":       labels,
-		"host_info":    hostInfo,
-		"work_root":    workRoot,
-		"runtimes":     runtimes,
+		"enroll_token":    enrollToken,
+		"name":            name,
+		"labels":          labels,
+		"host_info":       hostInfo,
+		"work_root":       workRoot,
+		"allowed_roots":   allowedRoots,
+		"max_concurrency": maxConcurrency,
+		"runtimes":        runtimes,
 	})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/api/v1/workers/enroll", bytes.NewReader(payload))
 	if err != nil {
@@ -209,14 +244,21 @@ func sendHeartbeat(
 	labels []string,
 	hostInfo map[string]any,
 	workRoot string,
+	allowedRoots *[]string,
+	maxConcurrency int,
 	runtimes []discovery.RuntimeInfo,
 ) error {
-	payload, _ := json.Marshal(map[string]any{
-		"labels":    labels,
-		"host_info": hostInfo,
-		"work_root": workRoot,
-		"runtimes":  runtimes,
-	})
+	body := map[string]any{
+		"labels":          labels,
+		"host_info":       hostInfo,
+		"work_root":       workRoot,
+		"max_concurrency": maxConcurrency,
+		"runtimes":        runtimes,
+	}
+	if allowedRoots != nil {
+		body["allowed_roots"] = *allowedRoots
+	}
+	payload, _ := json.Marshal(body)
 	url := fmt.Sprintf("%s/api/v1/workers/%d/heartbeat", baseURL, creds.WorkerID)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload))
 	if err != nil {
@@ -230,8 +272,8 @@ func sendHeartbeat(
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("heartbeat HTTP %d: %s", resp.StatusCode, string(body))
+		raw, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("heartbeat HTTP %d: %s", resp.StatusCode, string(raw))
 	}
 	return nil
 }
@@ -242,25 +284,6 @@ func parseCSV(raw string) []string {
 		if v := strings.TrimSpace(part); v != "" {
 			out = append(out, v)
 		}
-	}
-	return out
-}
-
-func parseCustomCLIs(raw string) []discovery.CustomSpec {
-	out := make([]discovery.CustomSpec, 0)
-	for _, entry := range strings.Split(raw, ",") {
-		entry = strings.TrimSpace(entry)
-		if entry == "" {
-			continue
-		}
-		parts := strings.SplitN(entry, "=", 2)
-		if len(parts) != 2 {
-			continue
-		}
-		out = append(out, discovery.CustomSpec{
-			CLIType:    strings.TrimSpace(parts[0]),
-			BinaryPath: strings.TrimSpace(parts[1]),
-		})
 	}
 	return out
 }

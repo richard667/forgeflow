@@ -1,7 +1,7 @@
 # Spec: Project 代码仓库管理与 Worker 代理 Spec/Git 访问契约
 
 ## Status
-Not implemented
+Implemented
 
 ## Scope
 本 spec 定义 forgeflow 的一等资源 **Project（代码仓库资产）** HTTP API（`/api/v1/projects*`），以及通过目标 Project 所属 Worker 的独立 `control` 控制任务通道代理执行的**本地/远程一致的规范路径解析、Spec 文件列表/读取/原子写入与 Git 状态查询**可观察行为契约。
@@ -84,7 +84,7 @@ Not implemented
 ```
 
 ## Conformance
-- none yet
+- [project_management_test.go](../../conformance/spec007_project_management/project_management_test.go)
 
 ## Related Docs
 - RFCs:

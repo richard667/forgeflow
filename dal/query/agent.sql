@@ -3,27 +3,25 @@ INSERT INTO agents (
     key,
     name,
     description,
-    binding_mode,
-    worker_id,
     cli_type,
-    node_labels,
     agents_md,
     system_prompt,
     permission_mode,
     extra_args,
-    created_by
+    created_by,
+    pinned_worker_id
 ) VALUES (
-    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12
+    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10
 )
-RETURNING id, key, name, description, binding_mode, worker_id, cli_type, node_labels, agents_md, system_prompt, permission_mode, extra_args, created_by, created_at, updated_at;
+RETURNING id, key, name, description, cli_type, agents_md, system_prompt, permission_mode, extra_args, created_by, created_at, updated_at, pinned_worker_id;
 
 -- name: GetAgentByID :one
-SELECT id, key, name, description, binding_mode, worker_id, cli_type, node_labels, agents_md, system_prompt, permission_mode, extra_args, created_by, created_at, updated_at
+SELECT id, key, name, description, cli_type, agents_md, system_prompt, permission_mode, extra_args, created_by, created_at, updated_at, pinned_worker_id
 FROM agents
 WHERE id = $1;
 
 -- name: GetAgentByKey :one
-SELECT id, key, name, description, binding_mode, worker_id, cli_type, node_labels, agents_md, system_prompt, permission_mode, extra_args, created_by, created_at, updated_at
+SELECT id, key, name, description, cli_type, agents_md, system_prompt, permission_mode, extra_args, created_by, created_at, updated_at, pinned_worker_id
 FROM agents
 WHERE key = $1;
 
@@ -32,17 +30,15 @@ UPDATE agents
 SET
     name = $2,
     description = $3,
-    binding_mode = $4,
-    worker_id = $5,
-    cli_type = $6,
-    node_labels = $7,
-    agents_md = $8,
-    system_prompt = $9,
-    permission_mode = $10,
-    extra_args = $11,
+    cli_type = $4,
+    agents_md = $5,
+    system_prompt = $6,
+    permission_mode = $7,
+    extra_args = $8,
+    pinned_worker_id = $9,
     updated_at = NOW()
 WHERE id = $1
-RETURNING id, key, name, description, binding_mode, worker_id, cli_type, node_labels, agents_md, system_prompt, permission_mode, extra_args, created_by, created_at, updated_at;
+RETURNING id, key, name, description, cli_type, agents_md, system_prompt, permission_mode, extra_args, created_by, created_at, updated_at, pinned_worker_id;
 
 -- name: DeleteAgent :execrows
 DELETE FROM agents

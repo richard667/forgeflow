@@ -1,8 +1,6 @@
 {
   "key": "bad-plaintext-agent",
   "name": "包含明文密钥的非法 Agent",
-  "binding_mode": "pinned",
-  "worker_id": 1,
   "cli_type": "claude",
   "api_key": "sk-plaintext-not-allowed"
 }

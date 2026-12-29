@@ -10,20 +10,12 @@ import (
 	"time"
 )
 
-// RuntimeInfo 描述在 Worker 节点本机发现的 Coding Agent CLI 运行时信息。
+// RuntimeInfo 描述在 Worker 节点本机发现的标准 Coding Agent CLI 运行时信息（Spec 004 B2）。
 type RuntimeInfo struct {
-	CLIType       string `json:"cli_type"`
-	BinaryPath    string `json:"binary_path"`
-	Version       string `json:"version"`
-	Available     bool   `json:"available"`
-	CustomCommand string `json:"custom_command,omitempty"`
-}
-
-// CustomSpec 定义用户通过 Worker 配置声明的自定义 CLI 适配器。
-type CustomSpec struct {
-	CLIType       string
-	BinaryPath    string
-	CustomCommand string
+	CLIType    string `json:"cli_type"`
+	BinaryPath string `json:"binary_path"`
+	Version    string `json:"version"`
+	Available  bool   `json:"available"`
 }
 
 type builtinProbe struct {
@@ -48,15 +40,14 @@ func HostInfo() map[string]any {
 	}
 }
 
-// Discover 扫描本机内置支持的 CLI 工具（claude / codex / opencode / gemini）与自定义 CLI 配置。
-func Discover(ctx context.Context, custom []CustomSpec) []RuntimeInfo {
-	return discoverWithProbes(ctx, defaultProbes, custom)
+// Discover 扫描本机支持的 4 种标准 CLI 工具（claude / codex / opencode / gemini）。
+func Discover(ctx context.Context) []RuntimeInfo {
+	return discoverWithProbes(ctx, defaultProbes)
 }
 
-func discoverWithProbes(ctx context.Context, probes []builtinProbe, custom []CustomSpec) []RuntimeInfo {
+func discoverWithProbes(ctx context.Context, probes []builtinProbe) []RuntimeInfo {
 	extraDirs := commonExtraDirs()
-	results := make([]RuntimeInfo, 0, len(probes)+len(custom))
-	seen := make(map[string]bool)
+	results := make([]RuntimeInfo, 0, len(probes))
 
 	for _, probe := range probes {
 		binPath := locateBinary(probe.candidates, extraDirs)
@@ -70,56 +61,7 @@ func discoverWithProbes(ctx context.Context, probes []builtinProbe, custom []Cus
 			Version:    ver,
 			Available:  true,
 		})
-		seen[probe.cliType] = true
 	}
-
-	for _, c := range custom {
-		ct := strings.TrimSpace(c.CLIType)
-		if ct == "" {
-			continue
-		}
-		binPath := strings.TrimSpace(c.BinaryPath)
-		available := false
-		version := ""
-		if binPath != "" {
-			if resolved, err := exec.LookPath(binPath); err == nil {
-				binPath = resolved
-				available = true
-				version = probeVersion(ctx, binPath)
-			} else if st, err := os.Stat(binPath); err == nil && !st.IsDir() {
-				available = true
-				version = probeVersion(ctx, binPath)
-			}
-		} else if strings.TrimSpace(c.CustomCommand) != "" {
-			available = true
-			version = "custom"
-		}
-		if seen[ct] {
-			// 自定义配置覆盖同名内置探测
-			for i := range results {
-				if results[i].CLIType == ct {
-					results[i] = RuntimeInfo{
-						CLIType:       ct,
-						BinaryPath:    binPath,
-						Version:       version,
-						Available:     available,
-						CustomCommand: strings.TrimSpace(c.CustomCommand),
-					}
-					break
-				}
-			}
-			continue
-		}
-		results = append(results, RuntimeInfo{
-			CLIType:       ct,
-			BinaryPath:    binPath,
-			Version:       version,
-			Available:     available,
-			CustomCommand: strings.TrimSpace(c.CustomCommand),
-		})
-		seen[ct] = true
-	}
-
 	return results
 }
 

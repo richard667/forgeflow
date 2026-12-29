@@ -14,34 +14,30 @@ INSERT INTO agents (
     key,
     name,
     description,
-    binding_mode,
-    worker_id,
     cli_type,
-    node_labels,
     agents_md,
     system_prompt,
     permission_mode,
     extra_args,
-    created_by
+    created_by,
+    pinned_worker_id
 ) VALUES (
-    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12
+    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10
 )
-RETURNING id, key, name, description, binding_mode, worker_id, cli_type, node_labels, agents_md, system_prompt, permission_mode, extra_args, created_by, created_at, updated_at
+RETURNING id, key, name, description, cli_type, agents_md, system_prompt, permission_mode, extra_args, created_by, created_at, updated_at, pinned_worker_id
 `
 
 type CreateAgentParams struct {
 	Key            string
 	Name           string
 	Description    string
-	BindingMode    string
-	WorkerID       *int64
 	CliType        string
-	NodeLabels     []byte
 	AgentsMd       string
 	SystemPrompt   string
 	PermissionMode string
 	ExtraArgs      []byte
 	CreatedBy      string
+	PinnedWorkerID *int64
 }
 
 func (q *Queries) CreateAgent(ctx context.Context, arg CreateAgentParams) (Agent, error) {
@@ -49,15 +45,13 @@ func (q *Queries) CreateAgent(ctx context.Context, arg CreateAgentParams) (Agent
 		arg.Key,
 		arg.Name,
 		arg.Description,
-		arg.BindingMode,
-		arg.WorkerID,
 		arg.CliType,
-		arg.NodeLabels,
 		arg.AgentsMd,
 		arg.SystemPrompt,
 		arg.PermissionMode,
 		arg.ExtraArgs,
 		arg.CreatedBy,
+		arg.PinnedWorkerID,
 	)
 	var i Agent
 	err := row.Scan(
@@ -65,10 +59,7 @@ func (q *Queries) CreateAgent(ctx context.Context, arg CreateAgentParams) (Agent
 		&i.Key,
 		&i.Name,
 		&i.Description,
-		&i.BindingMode,
-		&i.WorkerID,
 		&i.CliType,
-		&i.NodeLabels,
 		&i.AgentsMd,
 		&i.SystemPrompt,
 		&i.PermissionMode,
@@ -76,6 +67,7 @@ func (q *Queries) CreateAgent(ctx context.Context, arg CreateAgentParams) (Agent
 		&i.CreatedBy,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.PinnedWorkerID,
 	)
 	return i, err
 }
@@ -104,7 +96,7 @@ func (q *Queries) DeleteAgentSkills(ctx context.Context, agentID int64) error {
 }
 
 const getAgentByID = `-- name: GetAgentByID :one
-SELECT id, key, name, description, binding_mode, worker_id, cli_type, node_labels, agents_md, system_prompt, permission_mode, extra_args, created_by, created_at, updated_at
+SELECT id, key, name, description, cli_type, agents_md, system_prompt, permission_mode, extra_args, created_by, created_at, updated_at, pinned_worker_id
 FROM agents
 WHERE id = $1
 `
@@ -117,10 +109,7 @@ func (q *Queries) GetAgentByID(ctx context.Context, id int64) (Agent, error) {
 		&i.Key,
 		&i.Name,
 		&i.Description,
-		&i.BindingMode,
-		&i.WorkerID,
 		&i.CliType,
-		&i.NodeLabels,
 		&i.AgentsMd,
 		&i.SystemPrompt,
 		&i.PermissionMode,
@@ -128,12 +117,13 @@ func (q *Queries) GetAgentByID(ctx context.Context, id int64) (Agent, error) {
 		&i.CreatedBy,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.PinnedWorkerID,
 	)
 	return i, err
 }
 
 const getAgentByKey = `-- name: GetAgentByKey :one
-SELECT id, key, name, description, binding_mode, worker_id, cli_type, node_labels, agents_md, system_prompt, permission_mode, extra_args, created_by, created_at, updated_at
+SELECT id, key, name, description, cli_type, agents_md, system_prompt, permission_mode, extra_args, created_by, created_at, updated_at, pinned_worker_id
 FROM agents
 WHERE key = $1
 `
@@ -146,10 +136,7 @@ func (q *Queries) GetAgentByKey(ctx context.Context, key string) (Agent, error) 
 		&i.Key,
 		&i.Name,
 		&i.Description,
-		&i.BindingMode,
-		&i.WorkerID,
 		&i.CliType,
-		&i.NodeLabels,
 		&i.AgentsMd,
 		&i.SystemPrompt,
 		&i.PermissionMode,
@@ -157,6 +144,7 @@ func (q *Queries) GetAgentByKey(ctx context.Context, key string) (Agent, error) 
 		&i.CreatedBy,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.PinnedWorkerID,
 	)
 	return i, err
 }
@@ -267,31 +255,27 @@ UPDATE agents
 SET
     name = $2,
     description = $3,
-    binding_mode = $4,
-    worker_id = $5,
-    cli_type = $6,
-    node_labels = $7,
-    agents_md = $8,
-    system_prompt = $9,
-    permission_mode = $10,
-    extra_args = $11,
+    cli_type = $4,
+    agents_md = $5,
+    system_prompt = $6,
+    permission_mode = $7,
+    extra_args = $8,
+    pinned_worker_id = $9,
     updated_at = NOW()
 WHERE id = $1
-RETURNING id, key, name, description, binding_mode, worker_id, cli_type, node_labels, agents_md, system_prompt, permission_mode, extra_args, created_by, created_at, updated_at
+RETURNING id, key, name, description, cli_type, agents_md, system_prompt, permission_mode, extra_args, created_by, created_at, updated_at, pinned_worker_id
 `
 
 type UpdateAgentParams struct {
 	ID             int64
 	Name           string
 	Description    string
-	BindingMode    string
-	WorkerID       *int64
 	CliType        string
-	NodeLabels     []byte
 	AgentsMd       string
 	SystemPrompt   string
 	PermissionMode string
 	ExtraArgs      []byte
+	PinnedWorkerID *int64
 }
 
 func (q *Queries) UpdateAgent(ctx context.Context, arg UpdateAgentParams) (Agent, error) {
@@ -299,14 +283,12 @@ func (q *Queries) UpdateAgent(ctx context.Context, arg UpdateAgentParams) (Agent
 		arg.ID,
 		arg.Name,
 		arg.Description,
-		arg.BindingMode,
-		arg.WorkerID,
 		arg.CliType,
-		arg.NodeLabels,
 		arg.AgentsMd,
 		arg.SystemPrompt,
 		arg.PermissionMode,
 		arg.ExtraArgs,
+		arg.PinnedWorkerID,
 	)
 	var i Agent
 	err := row.Scan(
@@ -314,10 +296,7 @@ func (q *Queries) UpdateAgent(ctx context.Context, arg UpdateAgentParams) (Agent
 		&i.Key,
 		&i.Name,
 		&i.Description,
-		&i.BindingMode,
-		&i.WorkerID,
 		&i.CliType,
-		&i.NodeLabels,
 		&i.AgentsMd,
 		&i.SystemPrompt,
 		&i.PermissionMode,
@@ -325,6 +304,7 @@ func (q *Queries) UpdateAgent(ctx context.Context, arg UpdateAgentParams) (Agent
 		&i.CreatedBy,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.PinnedWorkerID,
 	)
 	return i, err
 }

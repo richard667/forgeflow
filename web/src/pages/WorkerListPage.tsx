@@ -232,8 +232,23 @@ export function WorkerListPage() {
                     <div className="flex flex-wrap items-center gap-3 text-xs text-slate-500">
                       <span>系统：{osName} / {arch}</span>
                       <span>主机：{hostname}</span>
+                      <span>并发槽位：{w.active_tasks ?? 0} / {w.max_concurrency ?? 4}</span>
                       <span className="font-mono">工作根目录：{w.work_root || '-'}</span>
                       <span>最近心跳：{new Date(w.last_heartbeat_at).toLocaleString()}</span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5 pt-1 text-xs">
+                      <span className="text-slate-500">允许仓库根目录 (allowed_roots)：</span>
+                      {w.allowed_roots?.length ? (
+                        w.allowed_roots.map((root) => (
+                          <span key={root} className="rounded-md bg-emerald-50 px-2 py-0.5 font-mono text-[11px] text-emerald-700">
+                            {root}
+                          </span>
+                        ))
+                      ) : (
+                        <span className="rounded-md bg-amber-50 px-2 py-0.5 text-[11px] text-amber-700">
+                          未配置（需配置 allowed_roots 后方可登记 Project）
+                        </span>
+                      )}
                     </div>
                     {w.labels.length > 0 && (
                       <div className="flex flex-wrap gap-1.5 pt-1">
@@ -280,7 +295,7 @@ export function WorkerListPage() {
                   </div>
                   {w.runtimes.length === 0 ? (
                     <div className="rounded-lg bg-slate-50 px-3 py-2 text-xs text-slate-500">
-                      未在该节点 PATH 中探测到 claude / codex / opencode / gemini CLI（可通过 Worker 的 --custom-cli 参数声明自定义工具路径）。
+                      未在该节点 PATH 中探测到 claude / codex / opencode / gemini 标准 CLI。
                     </div>
                   ) : (
                     <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
@@ -304,14 +319,14 @@ export function WorkerListPage() {
                               </span>
                             </div>
                             <div className="mt-1 truncate font-mono text-[11px] text-slate-500" title={rt.binary_path}>
-                              {rt.binary_path || rt.custom_command || '-'}
+                              {rt.binary_path || '-'}
                             </div>
                             <div className="mt-0.5 truncate text-[11px] text-slate-500">版本：{rt.version || '-'}</div>
                           </div>
                           {rt.available && !w.revoked && (
                             <button
                               type="button"
-                              onClick={() => navigate(`/agents?worker_id=${w.id}&cli_type=${encodeURIComponent(rt.cli_type)}`)}
+                              onClick={() => navigate(`/agents?pinned_worker_id=${w.id}&cli_type=${encodeURIComponent(rt.cli_type)}`)}
                               className="mt-2.5 w-full rounded-md border border-indigo-200 bg-white px-2.5 py-1 text-xs font-medium text-indigo-700 hover:bg-indigo-50"
                             >
                               基于此 CLI 创建 Agent →

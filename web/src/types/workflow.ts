@@ -2,8 +2,8 @@ export type WorkflowStatus = 'draft' | 'active' | 'archived'
 export type StepType = 'chat' | 'agent' | 'harness' | 'command' | 'approval'
 export type ModelProvider = 'openai_compatible' | 'anthropic' | 'huggingface'
 export type HarnessProvider = 'claude' | 'codex' | 'opencode' | 'gemini'
+export type StandardCLIType = 'claude' | 'codex' | 'opencode' | 'gemini'
 export type WorkspaceMode = 'in_place' | 'isolated_copy' | 'git_worktree'
-export type AgentBindingMode = 'pinned'
 export type AgentPermissionMode = 'readonly' | 'write_paths' | 'full_auto'
 export type UserRole = 'admin' | 'member'
 
@@ -72,13 +72,12 @@ export interface SkillUpsertPayload {
   files: SkillFileDTO[]
 }
 
-// === Worker 节点与 CLI 发现（Spec 004） ===
+// === Worker 节点与 CLI 发现（Spec 004 / RFC 001） ===
 export interface WorkerRuntimeDTO {
-  cli_type: string
+  cli_type: StandardCLIType
   binary_path: string
   version: string
   available: boolean
-  custom_command?: string
 }
 
 export interface WorkerDTO {
@@ -90,6 +89,9 @@ export interface WorkerDTO {
   labels: string[]
   host_info: Record<string, unknown>
   work_root: string
+  allowed_roots: string[]
+  max_concurrency: number
+  active_tasks: number
   runtimes: WorkerRuntimeDTO[]
   last_heartbeat_at: string
   created_by: string
@@ -106,17 +108,71 @@ export interface EnrollTokenDTO {
   install_command: string
 }
 
-// === 独立 CLI Agent（Spec 004） ===
+// === Project 代码仓库资产（Spec 007 / RFC 001） ===
+export interface ProjectDTO {
+  id: number
+  key: string
+  name: string
+  description: string
+  worker_id: number
+  worker_name: string
+  worker_status: string
+  repo_path: string
+  normalized_repo_path: string
+  default_branch: string
+  spec_dir: string
+  workspace_mode: WorkspaceMode
+  in_bounds: boolean
+  created_by: string
+  created_at: string
+  updated_at: string
+}
+
+export interface ProjectUpsertPayload {
+  key?: string
+  name: string
+  description?: string
+  worker_id: number
+  repo_path: string
+  default_branch?: string
+  spec_dir?: string
+  workspace_mode?: WorkspaceMode
+}
+
+export interface ProjectSpecItemDTO {
+  path: string
+  size_bytes: number
+  updated_at: string
+}
+
+export interface ProjectSpecListDTO {
+  spec_dir: string
+  items: ProjectSpecItemDTO[]
+}
+
+export interface ProjectWriteSpecResultDTO {
+  relative_path: string
+  bytes_written: number
+}
+
+export interface ProjectGitInfoDTO {
+  is_git_repo: boolean
+  detached: boolean
+  current_branch: string
+  branches: string[]
+  is_clean: boolean
+  head_commit: string
+}
+
+// === 跨节点可复用 CLI Agent（Spec 004 / RFC 001） ===
 export interface AgentDTO {
   id: number
   key: string
   name: string
   description: string
-  binding_mode: AgentBindingMode
-  worker_id?: number | null
-  worker_name?: string
-  cli_type: string
-  node_labels: string[]
+  pinned_worker_id?: number | null
+  pinned_worker_name?: string
+  cli_type: StandardCLIType
   skill_keys: string[]
   agents_md: string
   system_prompt: string
@@ -131,10 +187,8 @@ export interface AgentUpsertPayload {
   key?: string
   name: string
   description: string
-  binding_mode: AgentBindingMode
-  worker_id?: number | null
-  cli_type: string
-  node_labels: string[]
+  pinned_worker_id?: number | null
+  cli_type: StandardCLIType
   skill_keys: string[]
   agents_md: string
   system_prompt: string

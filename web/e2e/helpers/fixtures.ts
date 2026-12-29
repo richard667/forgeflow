@@ -82,6 +82,7 @@ export async function apiEnsureWorkerWithCLI(page: Page): Promise<{ workerId: nu
       enroll_token: etJson.data.token,
       name: `e2e-cli-worker-${Date.now()}`,
       labels: ['e2e'],
+      work_root: `/tmp/forgeflow-e2e-worker-${Date.now()}`,
       runtimes: [{ cli_type: 'claude', binary_path: '/usr/local/bin/claude', version: 'e2e-1.0', available: true }],
     },
   })
@@ -93,14 +94,14 @@ export async function apiEnsureWorkerWithCLI(page: Page): Promise<{ workerId: nu
 export async function apiEnsureCLIAgent(
   page: Page,
   name: string,
-): Promise<{ id: number; key: string; name: string; worker_id: number; cli_type: string }> {
+): Promise<{ id: number; key: string; name: string; pinned_worker_id?: number | null; cli_type: string }> {
   const token = await getAuthToken(page)
   const listResp = await page.request.get('/api/v1/agents', {
     headers: { Authorization: `Bearer ${token}` },
   })
   expect(listResp.ok(), `GET /api/v1/agents failed: ${listResp.status()}`).toBeTruthy()
   const listJson = (await listResp.json()) as {
-    data: { items: Array<{ id: number; key: string; name: string; worker_id: number; cli_type: string }> }
+    data: { items: Array<{ id: number; key: string; name: string; pinned_worker_id?: number | null; cli_type: string }> }
   }
   const existing = (listJson.data.items || []).find((a) => a.name === name)
   if (existing) return existing
@@ -110,15 +111,14 @@ export async function apiEnsureCLIAgent(
     headers: { Authorization: `Bearer ${token}` },
     data: {
       name,
-      binding_mode: 'pinned',
-      worker_id: workerId,
+      pinned_worker_id: workerId,
       cli_type: cliType,
       permission_mode: 'write_paths',
     },
   })
   expect(createResp.ok(), `POST /api/v1/agents failed: ${createResp.status()} ${await createResp.text()}`).toBeTruthy()
   const created = (await createResp.json()) as {
-    data: { id: number; key: string; name: string; worker_id: number; cli_type: string }
+    data: { id: number; key: string; name: string; pinned_worker_id?: number | null; cli_type: string }
   }
   return created.data
 }

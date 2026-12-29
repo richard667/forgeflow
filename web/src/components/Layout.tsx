@@ -1,9 +1,10 @@
-import { BookOpen, Bot, GitBranch, History, KeyRound, LogOut, Server, Sparkles, User, Users, Workflow, X } from 'lucide-react'
+import { BookOpen, Bot, FolderGit2, GitBranch, History, KeyRound, LogOut, Server, Sparkles, User, Users, Workflow, X } from 'lucide-react'
 import { useState } from 'react'
 import { Link, NavLink, Outlet, useNavigate } from 'react-router-dom'
 import { api, ApiError, clearAuth, getStoredUser, getStoredUsername } from '../api/client'
 
 const BASE_NAV_ITEMS = [
+  { to: '/projects', label: '项目仓库', icon: FolderGit2 },
   { to: '/workflows', label: '工作流编排', icon: Workflow },
   { to: '/workers', label: '节点管理', icon: Server },
   { to: '/skills', label: 'Skill 管理', icon: BookOpen },
@@ -60,8 +61,8 @@ export function Layout() {
 
   return (
     <div className="flex h-screen flex-col bg-slate-50">
-      <header className="flex h-14 shrink-0 items-center justify-between gap-4 border-b border-slate-200 bg-white px-5 shadow-2xs">
-        <div className="flex min-w-0 items-center gap-4">
+      <header className="flex h-14 shrink-0 items-center justify-between gap-3 border-b border-slate-200 bg-white px-4 shadow-2xs">
+        <div className="flex min-w-0 items-center gap-3">
           <Link to="/workflows" className="flex shrink-0 items-center gap-2 text-slate-900">
             <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-indigo-600 text-white">
               <GitBranch className="h-4 w-4" />
@@ -69,18 +70,18 @@ export function Layout() {
             <span className="text-base font-bold tracking-tight">forgeflow</span>
           </Link>
 
-          <nav className="flex min-w-0 items-center gap-1 overflow-x-auto">
+          <nav className="flex min-w-0 items-center gap-0.5 overflow-x-auto">
             {navItems.map(({ to, label, icon: Icon }) => (
               <NavLink
                 key={to}
                 to={to}
                 className={({ isActive }) =>
-                  `inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 py-1.5 text-sm font-medium transition ${
+                  `inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1.5 text-[13px] font-medium transition ${
                     isActive ? 'bg-indigo-50 text-indigo-700' : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
                   }`
                 }
               >
-                <Icon className="h-4 w-4 shrink-0" />
+                <Icon className="h-3.5 w-3.5 shrink-0" />
                 {label}
               </NavLink>
             ))}

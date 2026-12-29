@@ -6,6 +6,7 @@ import (
 	"github.com/richard667/forgeflow/service/agent"
 	"github.com/richard667/forgeflow/service/assistant"
 	"github.com/richard667/forgeflow/service/health"
+	"github.com/richard667/forgeflow/service/project"
 	"github.com/richard667/forgeflow/service/run"
 	"github.com/richard667/forgeflow/service/skill"
 	"github.com/richard667/forgeflow/service/user"
@@ -17,6 +18,7 @@ import (
 type Registry struct {
 	Health    health.HealthService
 	User      user.UserService
+	Project   project.ProjectService
 	Workflow  workflow.WorkflowService
 	Run       run.RunService
 	Skill     skill.SkillService
@@ -34,14 +36,16 @@ var (
 func Init() {
 	once.Do(func() {
 		userSvc := user.NewUserService()
+		workerSvc := worker.NewWorkerService()
 		runSvc := run.NewRunService()
 		s = &Registry{
 			Health:    health.NewHealthService(runSvc.EnsureRecovered, userSvc.EnsureSeedAdmin),
 			User:      userSvc,
+			Project:   project.NewProjectService(workerSvc),
 			Workflow:  workflow.NewWorkflowService(),
 			Run:       runSvc,
 			Skill:     skill.NewSkillService(),
-			Worker:    worker.NewWorkerService(),
+			Worker:    workerSvc,
 			Agent:     agent.NewAgentService(),
 			Assistant: assistant.NewAssistantService(),
 		}

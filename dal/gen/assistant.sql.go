@@ -145,7 +145,7 @@ INSERT INTO assistant_sessions (
 ) VALUES (
     $1, $2, $3, $4, $5, $6
 )
-RETURNING id, assistant_id, title, created_by, created_at, updated_at, worker_id, workspace_path, spec_dir
+RETURNING id, assistant_id, title, created_by, created_at, updated_at, worker_id, workspace_path, spec_dir, project_id, cli_session_id
 `
 
 type CreateAssistantSessionParams struct {
@@ -177,6 +177,8 @@ func (q *Queries) CreateAssistantSession(ctx context.Context, arg CreateAssistan
 		&i.WorkerID,
 		&i.WorkspacePath,
 		&i.SpecDir,
+		&i.ProjectID,
+		&i.CliSessionID,
 	)
 	return i, err
 }
@@ -287,7 +289,7 @@ func (q *Queries) GetAssistantByKey(ctx context.Context, key string) (Assistant,
 }
 
 const getAssistantSessionByID = `-- name: GetAssistantSessionByID :one
-SELECT id, assistant_id, title, created_by, created_at, updated_at, worker_id, workspace_path, spec_dir
+SELECT id, assistant_id, title, created_by, created_at, updated_at, worker_id, workspace_path, spec_dir, project_id, cli_session_id
 FROM assistant_sessions
 WHERE id = $1 AND assistant_id = $2
 `
@@ -310,12 +312,14 @@ func (q *Queries) GetAssistantSessionByID(ctx context.Context, arg GetAssistantS
 		&i.WorkerID,
 		&i.WorkspacePath,
 		&i.SpecDir,
+		&i.ProjectID,
+		&i.CliSessionID,
 	)
 	return i, err
 }
 
 const getAssistantSessionByIDForUpdate = `-- name: GetAssistantSessionByIDForUpdate :one
-SELECT id, assistant_id, title, created_by, created_at, updated_at, worker_id, workspace_path, spec_dir
+SELECT id, assistant_id, title, created_by, created_at, updated_at, worker_id, workspace_path, spec_dir, project_id, cli_session_id
 FROM assistant_sessions
 WHERE id = $1 AND assistant_id = $2
 FOR UPDATE
@@ -339,6 +343,8 @@ func (q *Queries) GetAssistantSessionByIDForUpdate(ctx context.Context, arg GetA
 		&i.WorkerID,
 		&i.WorkspacePath,
 		&i.SpecDir,
+		&i.ProjectID,
+		&i.CliSessionID,
 	)
 	return i, err
 }
@@ -396,7 +402,7 @@ func (q *Queries) ListAssistantMessages(ctx context.Context, sessionID int64) ([
 }
 
 const listAssistantSessions = `-- name: ListAssistantSessions :many
-SELECT id, assistant_id, title, created_by, created_at, updated_at, worker_id, workspace_path, spec_dir
+SELECT id, assistant_id, title, created_by, created_at, updated_at, worker_id, workspace_path, spec_dir, project_id, cli_session_id
 FROM assistant_sessions
 WHERE assistant_id = $1
 ORDER BY updated_at DESC, id DESC
@@ -421,6 +427,8 @@ func (q *Queries) ListAssistantSessions(ctx context.Context, assistantID int64) 
 			&i.WorkerID,
 			&i.WorkspacePath,
 			&i.SpecDir,
+			&i.ProjectID,
+			&i.CliSessionID,
 		); err != nil {
 			return nil, err
 		}
@@ -520,7 +528,7 @@ SET
     title = COALESCE(NULLIF($2, ''), title),
     updated_at = NOW()
 WHERE id = $1
-RETURNING id, assistant_id, title, created_by, created_at, updated_at, worker_id, workspace_path, spec_dir
+RETURNING id, assistant_id, title, created_by, created_at, updated_at, worker_id, workspace_path, spec_dir, project_id, cli_session_id
 `
 
 type TouchAssistantSessionParams struct {
@@ -541,6 +549,8 @@ func (q *Queries) TouchAssistantSession(ctx context.Context, arg TouchAssistantS
 		&i.WorkerID,
 		&i.WorkspacePath,
 		&i.SpecDir,
+		&i.ProjectID,
+		&i.CliSessionID,
 	)
 	return i, err
 }
@@ -633,7 +643,7 @@ SET
     spec_dir = $6,
     updated_at = NOW()
 WHERE id = $1 AND assistant_id = $2
-RETURNING id, assistant_id, title, created_by, created_at, updated_at, worker_id, workspace_path, spec_dir
+RETURNING id, assistant_id, title, created_by, created_at, updated_at, worker_id, workspace_path, spec_dir, project_id, cli_session_id
 `
 
 type UpdateAssistantSessionParams struct {
@@ -665,6 +675,8 @@ func (q *Queries) UpdateAssistantSession(ctx context.Context, arg UpdateAssistan
 		&i.WorkerID,
 		&i.WorkspacePath,
 		&i.SpecDir,
+		&i.ProjectID,
+		&i.CliSessionID,
 	)
 	return i, err
 }

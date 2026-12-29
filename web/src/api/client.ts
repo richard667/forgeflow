@@ -12,6 +12,11 @@ import type {
   ChatReplyDetail,
   EnrollTokenDTO,
   PaginatedResult,
+  ProjectDTO,
+  ProjectGitInfoDTO,
+  ProjectSpecListDTO,
+  ProjectUpsertPayload,
+  ProjectWriteSpecResultDTO,
   RunDetail,
   RunSummary,
   SkillDTO,
@@ -400,18 +405,103 @@ export const api = {
     return request<{ deleted: boolean }>(`/api/v1/skills/${id}`, { method: 'DELETE' })
   },
 
-  // === Independent CLI Agents（Spec 004） ===
+  // === Projects 代码仓库资产与代理 Spec/Git 访问（Spec 007） ===
+  async listProjects(filters?: {
+    worker_id?: number
+    keyword?: string
+  }): Promise<{ items: ProjectDTO[]; total: number }> {
+    const qs = new URLSearchParams()
+    if (filters?.worker_id) qs.set('worker_id', String(filters.worker_id))
+    if (filters?.keyword) qs.set('keyword', filters.keyword)
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    return request<{ items: ProjectDTO[]; total: number }>(`/api/v1/projects${suffix}`)
+  },
+
+  async getProject(id: number): Promise<ProjectDTO> {
+    return request<ProjectDTO>(`/api/v1/projects/${id}`)
+  },
+
+  async createProject(body: ProjectUpsertPayload): Promise<ProjectDTO> {
+    return request<ProjectDTO>('/api/v1/projects', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    })
+  },
+
+  async updateProject(id: number, body: ProjectUpsertPayload): Promise<ProjectDTO> {
+    return request<ProjectDTO>(`/api/v1/projects/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    })
+  },
+
+  async deleteProject(id: number): Promise<{ deleted: boolean; id: number }> {
+    return request<{ deleted: boolean; id: number }>(`/api/v1/projects/${id}`, { method: 'DELETE' })
+  },
+
+  async listProjectSpecs(projectId: number, specDir?: string): Promise<ProjectSpecListDTO> {
+    const qs = new URLSearchParams()
+    if (specDir) qs.set('spec_dir', specDir)
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    return request<ProjectSpecListDTO>(`/api/v1/projects/${projectId}/specs${suffix}`)
+  },
+
+  async readProjectSpec(projectId: number, relPath: string, specDir?: string): Promise<string> {
+    const token = getToken()
+    const clean = relPath.replace(/^\/+/, '')
+    const qs = new URLSearchParams()
+    if (specDir) qs.set('spec_dir', specDir)
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    const resp = await fetch(`/api/v1/projects/${projectId}/specs/${clean}${suffix}`, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    })
+    if (resp.status === 401) {
+      clearAuth()
+      if (window.location.pathname !== '/login') {
+        window.location.href = '/login'
+      }
+      throw new ApiError(401, 100401, '登录已过期，请重新登录')
+    }
+    const text = await resp.text()
+    if (!resp.ok) {
+      let msg = text || resp.statusText
+      let code = resp.status
+      try {
+        const parsed = JSON.parse(text) as { code?: number; message?: string }
+        if (parsed?.message) msg = parsed.message
+        if (typeof parsed?.code === 'number') code = parsed.code
+      } catch {
+        // non-json error
+      }
+      throw new ApiError(resp.status, code, msg)
+    }
+    return text
+  },
+
+  async writeProjectSpec(
+    projectId: number,
+    body: { path: string; content: string; spec_dir?: string },
+  ): Promise<ProjectWriteSpecResultDTO> {
+    return request<ProjectWriteSpecResultDTO>(`/api/v1/projects/${projectId}/specs`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    })
+  },
+
+  async getProjectGitInfo(projectId: number): Promise<ProjectGitInfoDTO> {
+    return request<ProjectGitInfoDTO>(`/api/v1/projects/${projectId}/git-info`)
+  },
+
+  // === Independent CLI Agents（Spec 004 / RFC 001） ===
   async listAllAgents(filters?: {
     keyword?: string
     cli_type?: string
-    binding_mode?: string
-    worker_id?: number
+    pinned_worker_id?: number
   }): Promise<{ items: AgentDTO[]; total: number }> {
     const qs = new URLSearchParams()
     if (filters?.keyword) qs.set('keyword', filters.keyword)
     if (filters?.cli_type) qs.set('cli_type', filters.cli_type)
-    if (filters?.binding_mode) qs.set('binding_mode', filters.binding_mode)
-    if (filters?.worker_id) qs.set('worker_id', String(filters.worker_id))
+    if (filters?.pinned_worker_id) qs.set('pinned_worker_id', String(filters.pinned_worker_id))
     const suffix = qs.toString() ? `?${qs.toString()}` : ''
     return request<{ items: AgentDTO[]; total: number }>(`/api/v1/agents${suffix}`)
   },

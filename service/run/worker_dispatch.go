@@ -2,6 +2,8 @@ package run
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -69,6 +71,8 @@ type WorkerTaskDTO struct {
 	StepKey          string                       `json:"step_key"`
 	Type             string                       `json:"type"`
 	Status           string                       `json:"status"`
+	LeaseID          string                       `json:"lease_id"`
+	LeaseExpiresAt   *time.Time                   `json:"lease_expires_at,omitempty"`
 	WorkspacePath    string                       `json:"workspace_path"`
 	WorkspaceMode    string                       `json:"workspace_mode"`
 	Cmd              string                       `json:"cmd,omitempty"`
@@ -91,6 +95,7 @@ type WorkerTaskDTO struct {
 // WorkerTaskCompletion 表示 Worker 上报的任务终态结果。
 type WorkerTaskCompletion struct {
 	Status       string                 `json:"status"` // succeeded | failed | cancelled
+	LeaseID      string                 `json:"lease_id,omitempty"`
 	ExitCode     *int32                 `json:"exit_code,omitempty"`
 	Stdout       string                 `json:"stdout,omitempty"`
 	Stderr       string                 `json:"stderr,omitempty"`
@@ -321,14 +326,56 @@ func (s *runService) PollWorkerTask(ctx context.Context, workerID int64, timeout
 	}
 
 	tryClaim := func() (*WorkerTaskDTO, error) {
-		row, err := dal.Get().ClaimNextWorkerTask(ctx, workerID)
+		var claimed *WorkerTaskDTO
+		err := dal.WithTx(ctx, func(q gen.Querier) error {
+			w, wErr := q.GetWorkerByIDForUpdate(ctx, workerID)
+			if wErr != nil {
+				if errors.Is(wErr, pgx.ErrNoRows) {
+					return errcode.Unauthorized("worker not found")
+				}
+				return wErr
+			}
+			if w.Revoked {
+				return errcode.Unauthorized("worker credentials have been revoked")
+			}
+			maxConc := int64(w.MaxConcurrency)
+			if maxConc <= 0 {
+				maxConc = 4
+			}
+			active, aErr := q.CountActiveWorkerStepLeases(ctx, workerID)
+			if aErr != nil {
+				return aErr
+			}
+			if active >= maxConc {
+				return nil
+			}
+			lid, lErr := generateLeaseID("ffls_")
+			if lErr != nil {
+				return lErr
+			}
+			exp := time.Now().Add(stepLeaseTTL())
+			row, cErr := q.ClaimNextWorkerTask(ctx, gen.ClaimNextWorkerTaskParams{
+				WorkerID:       workerID,
+				LeaseID:        lid,
+				LeaseExpiresAt: &exp,
+			})
+			if cErr != nil {
+				if errors.Is(cErr, pgx.ErrNoRows) {
+					return nil
+				}
+				return cErr
+			}
+			claimed = toWorkerTaskDTO(row)
+			return nil
+		})
 		if err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
-				return nil, nil
+			var bizErr *errcode.Error
+			if errors.As(err, &bizErr) {
+				return nil, err
 			}
 			return nil, fmt.Errorf("claim worker task: %w", err)
 		}
-		return toWorkerTaskDTO(row), nil
+		return claimed, nil
 	}
 
 	if dto, err := tryClaim(); err != nil || dto != nil {
@@ -417,8 +464,8 @@ func (s *runService) AppendWorkerTaskLogs(ctx context.Context, workerID, taskID 
 	return nil
 }
 
-// GetWorkerTaskStatus 供 Worker 查询任务当前状态及取消信号（Spec 002 B14）。
-func (s *runService) GetWorkerTaskStatus(ctx context.Context, workerID, taskID int64) (string, error) {
+// GetWorkerTaskStatus 供 Worker 查询任务当前状态、取消信号并在 running 时续租（Spec 002 B14）。
+func (s *runService) GetWorkerTaskStatus(ctx context.Context, workerID, taskID int64, leaseID string) (string, error) {
 	row, err := dal.Get().GetWorkerTaskByID(ctx, gen.GetWorkerTaskByIDParams{
 		ID:       taskID,
 		WorkerID: workerID,
@@ -429,7 +476,51 @@ func (s *runService) GetWorkerTaskStatus(ctx context.Context, workerID, taskID i
 		}
 		return "", fmt.Errorf("get worker task status: %w", err)
 	}
+	if row.Status == "running" {
+		exp := time.Now().Add(stepLeaseTTL())
+		if _, rErr := dal.Get().RenewWorkerTaskLease(ctx, gen.RenewWorkerTaskLeaseParams{
+			ID:             taskID,
+			WorkerID:       workerID,
+			LeaseExpiresAt: &exp,
+			Column4:        strings.TrimSpace(leaseID),
+		}); rErr != nil {
+			return "", fmt.Errorf("renew worker task lease: %w", rErr)
+		}
+	}
 	return row.Status, nil
+}
+
+// ReapExpiredStepTaskLeases 扫描并回收租约过期的步骤任务，唤醒 Run 引擎推进失败并释放并发槽位（RFC 001 / Spec 002 B14）。
+func (s *runService) ReapExpiredStepTaskLeases(ctx context.Context) (int, error) {
+	failComp := WorkerTaskCompletion{
+		Status:       "failed",
+		ErrorMessage: "worker lease expired",
+	}
+	resBytes, _ := json.Marshal(failComp)
+	rows, err := dal.Get().ReapExpiredWorkerTaskLeases(ctx, resBytes)
+	if err != nil {
+		return 0, fmt.Errorf("reap expired worker task leases: %w", err)
+	}
+	for _, row := range rows {
+		s.notifyTaskWaiter(row.ID, failComp)
+		s.signalWorker(row.WorkerID)
+	}
+	return len(rows), nil
+}
+
+func stepLeaseTTL() time.Duration {
+	if cfg := config.Get(); cfg != nil {
+		return cfg.Worker.LeaseTTL()
+	}
+	return 90 * time.Second
+}
+
+func generateLeaseID(prefix string) (string, error) {
+	buf := make([]byte, 16)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return prefix + hex.EncodeToString(buf), nil
 }
 
 // CompleteWorkerTask 接收 Worker 上报的任务终态结果：先校验路径冲突并在独立暂存目录落盘、合并流式日志，再原子提交 DB 终态（F04 / R10 / R48 / R52 / R53）。
@@ -437,7 +528,7 @@ func (s *runService) CompleteWorkerTask(ctx context.Context, workerID, taskID in
 	if err := s.ensureRecovered(ctx); err != nil {
 		return errcode.ServiceUnavailable("startup orphan recovery not completed", err)
 	}
-	// R10: 强制要求显式 status（不再将空 status 默认为 succeeded）。
+	// R10 + Spec 002 B14: 强制要求显式 status 与 lease_id。
 	st := strings.TrimSpace(comp.Status)
 	switch st {
 	case "succeeded", "failed", "cancelled":
@@ -445,6 +536,11 @@ func (s *runService) CompleteWorkerTask(ctx context.Context, workerID, taskID in
 		return errcode.InvalidParam(fmt.Sprintf("invalid completion status: %q (must be succeeded, failed, or cancelled)", st))
 	}
 	comp.Status = st
+	leaseID := strings.TrimSpace(comp.LeaseID)
+	if leaseID == "" {
+		return errcode.InvalidParam("lease_id is required")
+	}
+	comp.LeaseID = leaseID
 
 	existing, err := dal.Get().GetWorkerTaskByID(ctx, gen.GetWorkerTaskByIDParams{
 		ID:       taskID,
@@ -457,9 +553,9 @@ func (s *runService) CompleteWorkerTask(ctx context.Context, workerID, taskID in
 		return fmt.Errorf("load worker task: %w", err)
 	}
 
-	// F04/R52: 任务已终态时，仅当状态与核心载荷一致时视为幂等重报（200），状态或内容冲突返回 409。
+	// F04/R52/B14: 任务已终态时，仅当状态、lease_id 与核心载荷一致时视为幂等重报（200），冲突返回 409。
 	if existing.Status == "succeeded" || existing.Status == "failed" || existing.Status == "cancelled" {
-		if existing.Status == st {
+		if existing.Status == st && existing.LeaseID == leaseID {
 			stored := decodeStoredWorkerCompletion(existing)
 			if completionsEquivalent(stored, mergeWorkerTaskLogs(comp, existing.Stdout, existing.Stderr)) {
 				s.notifyTaskWaiter(existing.ID, stored)
@@ -468,6 +564,12 @@ func (s *runService) CompleteWorkerTask(ctx context.Context, workerID, taskID in
 			return errcode.Conflict("worker task already completed with different payload")
 		}
 		return errcode.Conflict(fmt.Sprintf("worker task already terminal with status %q", existing.Status))
+	}
+	if existing.LeaseID != leaseID {
+		return errcode.Conflict("lease_id mismatch for worker task")
+	}
+	if existing.LeaseExpiresAt != nil && time.Now().After(*existing.LeaseExpiresAt) {
+		return errcode.Conflict("worker task lease has expired")
 	}
 
 	runRow, rErr := dal.Get().GetRunByID(ctx, existing.RunID)
@@ -566,7 +668,7 @@ func (s *runService) CompleteWorkerTask(ctx context.Context, workerID, taskID in
 			return fmt.Errorf("lock worker task in tx: %w", lErr)
 		}
 		if fresh.Status == "succeeded" || fresh.Status == "failed" || fresh.Status == "cancelled" {
-			if fresh.Status == st {
+			if fresh.Status == st && fresh.LeaseID == leaseID {
 				stored := decodeStoredWorkerCompletion(fresh)
 				if completionsEquivalent(stored, mergeWorkerTaskLogs(comp, fresh.Stdout, fresh.Stderr)) {
 					finalComp = stored
@@ -575,6 +677,12 @@ func (s *runService) CompleteWorkerTask(ctx context.Context, workerID, taskID in
 				return errcode.Conflict("worker task already completed with different payload")
 			}
 			return errcode.Conflict(fmt.Sprintf("worker task already terminal with status %q", fresh.Status))
+		}
+		if fresh.LeaseID != leaseID {
+			return errcode.Conflict("lease_id mismatch for worker task")
+		}
+		if fresh.LeaseExpiresAt != nil && time.Now().After(*fresh.LeaseExpiresAt) {
+			return errcode.Conflict("worker task lease has expired")
 		}
 
 		// F04: 先合并流式累计日志，再序列化存入 worker_tasks.result，确保 DB 兜底路径不丢日志。
@@ -588,9 +696,10 @@ func (s *runService) CompleteWorkerTask(ctx context.Context, workerID, taskID in
 			WorkerID: workerID,
 			Status:   st,
 			Result:   resBytes,
+			LeaseID:  leaseID,
 		}); cErr != nil {
 			if errors.Is(cErr, pgx.ErrNoRows) {
-				return errcode.Conflict("worker task cannot be completed (run terminal or already updated)")
+				return errcode.Conflict("worker task cannot be completed (lease expired, run terminal, or already updated)")
 			}
 			return fmt.Errorf("complete worker task: %w", cErr)
 		}
@@ -623,6 +732,7 @@ func (s *runService) CompleteWorkerTask(ctx context.Context, workerID, taskID in
 	}
 
 	s.notifyTaskWaiter(taskID, finalComp)
+	s.signalWorker(workerID)
 	return nil
 }
 
@@ -769,6 +879,8 @@ func toWorkerTaskDTO(r gen.WorkerTask) *WorkerTaskDTO {
 		StepKey:          r.StepKey,
 		Type:             r.TaskType,
 		Status:           r.Status,
+		LeaseID:          r.LeaseID,
+		LeaseExpiresAt:   r.LeaseExpiresAt,
 		WorkspacePath:    p.WorkspacePath,
 		WorkspaceMode:    p.WorkspaceMode,
 		Cmd:              p.Cmd,

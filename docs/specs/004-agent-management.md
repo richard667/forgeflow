@@ -1,7 +1,7 @@
 # Spec: Worker 节点发现、目录安全围栏与跨节点 CLI Agent 管理契约
 
 ## Status
-Partially implemented (待按 RFC 001/004 落地)
+Implemented
 
 ## Scope
 本 spec 定义 forgeflow 的 **Worker 节点接入、CLI 自动发现、宿主机仓库白名单围栏（`allowed_roots`）与并发能力上报**（`/api/v1/workers`），以及与单台机器解耦的 **逻辑 CLI Agent 角色档案管理**（`/api/v1/agents`）可观察行为契约。

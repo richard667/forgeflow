@@ -33,10 +33,8 @@ type createAgentReq struct {
 	Key            string   `json:"key"`
 	Name           string   `json:"name"`
 	Description    string   `json:"description"`
-	BindingMode    string   `json:"binding_mode"`
-	WorkerID       *int64   `json:"worker_id"`
+	PinnedWorkerID *int64   `json:"pinned_worker_id"`
 	CLIType        string   `json:"cli_type"`
-	NodeLabels     []string `json:"node_labels"`
 	SkillKeys      []string `json:"skill_keys"`
 	AgentsMD       string   `json:"agents_md"`
 	SystemPrompt   string   `json:"system_prompt"`
@@ -47,10 +45,8 @@ type createAgentReq struct {
 type updateAgentReq struct {
 	Name           string   `json:"name"`
 	Description    string   `json:"description"`
-	BindingMode    string   `json:"binding_mode"`
-	WorkerID       *int64   `json:"worker_id"`
+	PinnedWorkerID *int64   `json:"pinned_worker_id"`
 	CLIType        string   `json:"cli_type"`
-	NodeLabels     []string `json:"node_labels"`
 	SkillKeys      []string `json:"skill_keys"`
 	AgentsMD       string   `json:"agents_md"`
 	SystemPrompt   string   `json:"system_prompt"`
@@ -59,23 +55,21 @@ type updateAgentReq struct {
 }
 
 type agentResp struct {
-	ID             int64     `json:"id"`
-	Key            string    `json:"key"`
-	Name           string    `json:"name"`
-	Description    string    `json:"description"`
-	BindingMode    string    `json:"binding_mode"`
-	WorkerID       *int64    `json:"worker_id"`
-	WorkerName     string    `json:"worker_name,omitempty"`
-	CLIType        string    `json:"cli_type"`
-	NodeLabels     []string  `json:"node_labels"`
-	SkillKeys      []string  `json:"skill_keys"`
-	AgentsMD       string    `json:"agents_md"`
-	SystemPrompt   string    `json:"system_prompt"`
-	PermissionMode string    `json:"permission_mode"`
-	ExtraArgs      []string  `json:"extra_args"`
-	CreatedBy      string    `json:"created_by"`
-	CreatedAt      time.Time `json:"created_at"`
-	UpdatedAt      time.Time `json:"updated_at"`
+	ID               int64     `json:"id"`
+	Key              string    `json:"key"`
+	Name             string    `json:"name"`
+	Description      string    `json:"description"`
+	PinnedWorkerID   *int64    `json:"pinned_worker_id"`
+	PinnedWorkerName string    `json:"pinned_worker_name,omitempty"`
+	CLIType          string    `json:"cli_type"`
+	SkillKeys        []string  `json:"skill_keys"`
+	AgentsMD         string    `json:"agents_md"`
+	SystemPrompt     string    `json:"system_prompt"`
+	PermissionMode   string    `json:"permission_mode"`
+	ExtraArgs        []string  `json:"extra_args"`
+	CreatedBy        string    `json:"created_by"`
+	CreatedAt        time.Time `json:"created_at"`
+	UpdatedAt        time.Time `json:"updated_at"`
 }
 
 type listAgentsResp struct {
@@ -88,10 +82,10 @@ type deleteAgentResp struct {
 	ID      int64 `json:"id"`
 }
 
-// maxAgentBodyBytes 限制 CLI Agent 创建/更新请求体上限（2 MiB，F17）。
+// maxAgentBodyBytes 限制 CLI Agent 创建/更新请求体上限（2 MiB，Spec 004 B5 / E3 -> HTTP 413）。
 const maxAgentBodyBytes = 2 << 20
 
-// Create 创建独立 CLI Agent（Spec 004 B5）。
+// Create 创建跨节点可复用 CLI Agent（Spec 004 B5）。
 func Create(c *gin.Context) {
 	ctx := c.Request.Context()
 	reqID := logger.RequestIDFromContext(ctx)
@@ -101,8 +95,8 @@ func Create(c *gin.Context) {
 		writeError(c, err)
 		return
 	}
-	if hasPlaintextAPIKey(raw) {
-		writeError(c, errcode.InvalidParam("plaintext api_key is not allowed for CLI agents; CLI agents inherit host credentials"))
+	if err := validateAgentPayloadSafety(raw); err != nil {
+		writeError(c, err)
 		return
 	}
 	var req createAgentReq
@@ -114,10 +108,8 @@ func Create(c *gin.Context) {
 		Key:            req.Key,
 		Name:           req.Name,
 		Description:    req.Description,
-		BindingMode:    req.BindingMode,
-		WorkerID:       req.WorkerID,
+		PinnedWorkerID: req.PinnedWorkerID,
 		CLIType:        req.CLIType,
-		NodeLabels:     req.NodeLabels,
 		SkillKeys:      req.SkillKeys,
 		AgentsMD:       req.AgentsMD,
 		SystemPrompt:   req.SystemPrompt,
@@ -137,20 +129,24 @@ func List(c *gin.Context) {
 	ctx := c.Request.Context()
 	reqID := logger.RequestIDFromContext(ctx)
 
-	var workerID *int64
-	if rawWID := c.Query("worker_id"); rawWID != "" {
+	if strings.TrimSpace(c.Query("binding_mode")) != "" || strings.TrimSpace(c.Query("worker_id")) != "" {
+		writeError(c, errcode.InvalidParam("legacy query filters binding_mode/worker_id are removed; use pinned_worker_id"))
+		return
+	}
+
+	var pinnedWorkerID *int64
+	if rawWID := strings.TrimSpace(c.Query("pinned_worker_id")); rawWID != "" {
 		parsed, err := strconv.ParseInt(rawWID, 10, 64)
 		if err != nil || parsed <= 0 {
-			writeError(c, errcode.InvalidParam("invalid worker_id filter"))
+			writeError(c, errcode.InvalidParam("invalid pinned_worker_id filter"))
 			return
 		}
-		workerID = &parsed
+		pinnedWorkerID = &parsed
 	}
 	res, err := service.Get().Agent.List(ctx, agentsvc.ListFilter{
-		Keyword:     c.Query("keyword"),
-		CLIType:     c.Query("cli_type"),
-		BindingMode: c.Query("binding_mode"),
-		WorkerID:    workerID,
+		Keyword:        c.Query("keyword"),
+		CLIType:        c.Query("cli_type"),
+		PinnedWorkerID: pinnedWorkerID,
 	})
 	if err != nil {
 		writeError(c, err)
@@ -196,8 +192,8 @@ func Update(c *gin.Context) {
 		writeError(c, err)
 		return
 	}
-	if hasPlaintextAPIKey(raw) {
-		writeError(c, errcode.InvalidParam("plaintext api_key is not allowed for CLI agents"))
+	if err := validateAgentPayloadSafety(raw); err != nil {
+		writeError(c, err)
 		return
 	}
 	var req updateAgentReq
@@ -209,10 +205,8 @@ func Update(c *gin.Context) {
 		ID:             id,
 		Name:           req.Name,
 		Description:    req.Description,
-		BindingMode:    req.BindingMode,
-		WorkerID:       req.WorkerID,
+		PinnedWorkerID: req.PinnedWorkerID,
 		CLIType:        req.CLIType,
-		NodeLabels:     req.NodeLabels,
 		SkillKeys:      req.SkillKeys,
 		AgentsMD:       req.AgentsMD,
 		SystemPrompt:   req.SystemPrompt,
@@ -253,18 +247,32 @@ func readBoundedBody(r io.Reader) ([]byte, error) {
 		return nil, errcode.InvalidParam("failed to read request body")
 	}
 	if len(raw) > maxAgentBodyBytes {
-		return nil, errcode.InvalidParam("request body exceeds 2MB limit")
+		return nil, errcode.PayloadTooLarge("request body exceeds 2 MiB limit")
 	}
 	return raw, nil
 }
 
-// hasPlaintextAPIKey 递归且忽略大小写检查 JSON 载荷中是否夹带明文 api_key/apikey 字段（F17）。
-func hasPlaintextAPIKey(raw []byte) bool {
+// validateAgentPayloadSafety 递归拦截明文 api_key/apikey 并拒绝已移除的旧字段 binding_mode/worker_id（Spec 004 I1/E2）。
+func validateAgentPayloadSafety(raw []byte) error {
 	var v any
 	if err := json.Unmarshal(raw, &v); err != nil {
-		return false
+		return errcode.InvalidParam(err.Error())
 	}
-	return containsAPIKeyField(v)
+	if containsAPIKeyField(v) {
+		return errcode.InvalidParam("plaintext api_key is not allowed for CLI agents; CLI agents inherit host credentials")
+	}
+	if obj, ok := v.(map[string]any); ok {
+		if _, has := obj["binding_mode"]; has {
+			return errcode.InvalidParam("legacy field 'binding_mode' is no longer supported; agents are cross-worker reusable by default with optional 'pinned_worker_id'")
+		}
+		if _, has := obj["worker_id"]; has {
+			return errcode.InvalidParam("legacy field 'worker_id' is no longer supported; use optional 'pinned_worker_id'")
+		}
+		if _, has := obj["node_labels"]; has {
+			return errcode.InvalidParam("legacy field 'node_labels' is no longer supported")
+		}
+	}
+	return nil
 }
 
 func containsAPIKeyField(v any) bool {
@@ -290,10 +298,6 @@ func containsAPIKeyField(v any) bool {
 }
 
 func toResp(a agentsvc.Agent) agentResp {
-	nodeLabels := a.NodeLabels
-	if nodeLabels == nil {
-		nodeLabels = make([]string, 0)
-	}
 	skillKeys := a.SkillKeys
 	if skillKeys == nil {
 		skillKeys = make([]string, 0)
@@ -303,23 +307,21 @@ func toResp(a agentsvc.Agent) agentResp {
 		extraArgs = make([]string, 0)
 	}
 	return agentResp{
-		ID:             a.ID,
-		Key:            a.Key,
-		Name:           a.Name,
-		Description:    a.Description,
-		BindingMode:    a.BindingMode,
-		WorkerID:       a.WorkerID,
-		WorkerName:     a.WorkerName,
-		CLIType:        a.CLIType,
-		NodeLabels:     nodeLabels,
-		SkillKeys:      skillKeys,
-		AgentsMD:       a.AgentsMD,
-		SystemPrompt:   a.SystemPrompt,
-		PermissionMode: a.PermissionMode,
-		ExtraArgs:      extraArgs,
-		CreatedBy:      a.CreatedBy,
-		CreatedAt:      a.CreatedAt,
-		UpdatedAt:      a.UpdatedAt,
+		ID:               a.ID,
+		Key:              a.Key,
+		Name:             a.Name,
+		Description:      a.Description,
+		PinnedWorkerID:   a.PinnedWorkerID,
+		PinnedWorkerName: a.PinnedWorkerName,
+		CLIType:          a.CLIType,
+		SkillKeys:        skillKeys,
+		AgentsMD:         a.AgentsMD,
+		SystemPrompt:     a.SystemPrompt,
+		PermissionMode:   a.PermissionMode,
+		ExtraArgs:        extraArgs,
+		CreatedBy:        a.CreatedBy,
+		CreatedAt:        a.CreatedAt,
+		UpdatedAt:        a.UpdatedAt,
 	}
 }
 

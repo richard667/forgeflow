@@ -661,6 +661,7 @@ func TestSpec003_B11_B12_DualModeAssistantAndCLIAgent(t *testing.T) {
 		"enroll_token": et.Data.Token,
 		"name":         "cli-agent-worker",
 		"labels":       []string{"mac"},
+		"work_root":    "/tmp/ff-b11-work",
 		"runtimes":     []map[string]any{{"cli_type": "claude", "binary_path": "/usr/bin/claude", "version": "1.2.0", "available": true}},
 	})
 	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workers/enroll", "", enrollBody)
@@ -677,15 +678,14 @@ func TestSpec003_B11_B12_DualModeAssistantAndCLIAgent(t *testing.T) {
 
 	// 3. Create an Independent CLI Agent (Spec 004) & an AI Assistant (Spec 006)
 	cliAgentBody, _ := json.Marshal(map[string]any{
-		"key":             "worker-claude-coder",
-		"name":            "Worker Claude Coder",
-		"binding_mode":    "pinned",
-		"worker_id":       enrolled.Data.WorkerID,
-		"cli_type":        "claude",
-		"skill_keys":      []string{"dual-skill"},
-		"agents_md":       "# AGENTS.md\nAlways verify skills.",
-		"system_prompt":   "Implement cleanly.",
-		"permission_mode": "write_paths",
+		"key":              "worker-claude-coder",
+		"name":             "Worker Claude Coder",
+		"pinned_worker_id": enrolled.Data.WorkerID,
+		"cli_type":         "claude",
+		"skill_keys":       []string{"dual-skill"},
+		"agents_md":        "# AGENTS.md\nAlways verify skills.",
+		"system_prompt":    "Implement cleanly.",
+		"permission_mode":  "write_paths",
 	})
 	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/agents", token, cliAgentBody)
 	if st != http.StatusCreated {
@@ -822,6 +822,7 @@ func TestSpec003_B11_B12_DualModeAssistantAndCLIAgent(t *testing.T) {
 			Data struct {
 				Task *struct {
 					ID           int64  `json:"id"`
+					LeaseID      string `json:"lease_id"`
 					StepKey      string `json:"step_key"`
 					AgentProfile *struct {
 						Key      string `json:"key"`
@@ -845,7 +846,7 @@ func TestSpec003_B11_B12_DualModeAssistantAndCLIAgent(t *testing.T) {
 			t.Fatalf("[B12] expected materialized agent profile with skills and agents_md, got %s", string(raw))
 		}
 		compPath := fmt.Sprintf("/api/v1/workers/%d/tasks/%d/complete", enrolled.Data.WorkerID, pr.Data.Task.ID)
-		st, _, raw = srv.DoJSON(t, http.MethodPost, compPath, enrolled.Data.WorkerToken, []byte(`{"status":"succeeded","exit_code":0,"output_text":"ok"}`))
+		st, _, raw = srv.DoJSON(t, http.MethodPost, compPath, enrolled.Data.WorkerToken, []byte(fmt.Sprintf(`{"status":"succeeded","lease_id":%q,"exit_code":0,"output_text":"ok"}`, pr.Data.Task.LeaseID)))
 		if st != http.StatusOK {
 			t.Fatalf("[B12] complete %s expected 200, got %d body=%s", expectedStep, st, string(raw))
 		}
@@ -1311,7 +1312,7 @@ func TestSpec003_B8_E5_R50_R51_InvalidReviewBlockedAndIndependentBranchUntouched
 		} `json:"data"`
 	}
 	harness.MustDecodeJSON(t, raw, &et)
-	regBody, _ := json.Marshal(map[string]any{"enroll_token": et.Data.Token, "name": "r50-worker", "runtimes": []map[string]any{}})
+	regBody, _ := json.Marshal(map[string]any{"enroll_token": et.Data.Token, "name": "r50-worker", "work_root": "/tmp/ff-r50-work", "runtimes": []map[string]any{}})
 	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workers/enroll", "", regBody)
 	if st != http.StatusCreated {
 		t.Fatalf("enroll worker: %d %s", st, string(raw))
@@ -1444,6 +1445,7 @@ func TestSpec003_B8_E5_R50_R51_InvalidReviewBlockedAndIndependentBranchUntouched
 		Data struct {
 			Task *struct {
 				ID      int64  `json:"id"`
+				LeaseID string `json:"lease_id"`
 				StepKey string `json:"step_key"`
 			} `json:"task"`
 		} `json:"data"`
@@ -1498,7 +1500,7 @@ func TestSpec003_B8_E5_R50_R51_InvalidReviewBlockedAndIndependentBranchUntouched
 	}
 
 	// Complete independent_cmd and confirm rev 2 -> entire run succeeds!
-	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/workers/%d/tasks/%d/complete", enrolled.Data.WorkerID, indPoll.Data.Task.ID), enrolled.Data.WorkerToken, []byte(`{"status":"succeeded","exit_code":0,"stdout":"ind-ok"}`))
+	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/workers/%d/tasks/%d/complete", enrolled.Data.WorkerID, indPoll.Data.Task.ID), enrolled.Data.WorkerToken, []byte(fmt.Sprintf(`{"status":"succeeded","lease_id":%q,"exit_code":0,"stdout":"ind-ok"}`, indPoll.Data.Task.LeaseID)))
 	if st != http.StatusOK {
 		t.Fatalf("complete independent_cmd: %d %s", st, string(raw))
 	}

@@ -21,7 +21,7 @@ import (
 	"go.uber.org/zap"
 )
 
-// RegisterRoutes 注册 Worker 节点接入、心跳与管理路由（Spec 004 B1-B4）。
+// RegisterRoutes 注册 Worker 节点接入、心跳、双通道轮询与控制任务回报路由（Spec 004 / Spec 002 B14）。
 func RegisterRoutes(r gin.IRouter) {
 	// 公开接入端点（一次性 enroll_token）与 Worker 凭证鉴权端点
 	r.POST("/api/v1/workers/enroll", Enroll)
@@ -30,6 +30,11 @@ func RegisterRoutes(r gin.IRouter) {
 	r.POST("/api/v1/workers/:id/tasks/:task_id/logs", AppendTaskLogs)
 	r.GET("/api/v1/workers/:id/tasks/:task_id/status", GetTaskStatus)
 	r.POST("/api/v1/workers/:id/tasks/:task_id/complete", CompleteTask)
+
+	// 独立控制通道任务回报端点（RFC 001 / Spec 002 B14）
+	r.GET("/api/v1/workers/:id/control-tasks/:task_id/status", GetControlTaskStatus)
+	r.POST("/api/v1/workers/:id/control-tasks/:task_id/events", AppendControlTaskEvents)
+	r.POST("/api/v1/workers/:id/control-tasks/:task_id/complete", CompleteControlTask)
 
 	// 管理端端点（读接口任意成员可访问，运维写接口仅 admin 可访问 — Spec 004 B1/B4/E4）
 	authed := r.Group("/api/v1/workers", middleware.Authn())
@@ -56,19 +61,23 @@ type enrollTokenResp struct {
 }
 
 type enrollReq struct {
-	EnrollToken string                  `json:"enroll_token" binding:"required"`
-	Name        string                  `json:"name" binding:"required"`
-	Labels      []string                `json:"labels"`
-	HostInfo    map[string]any          `json:"host_info"`
-	WorkRoot    string                  `json:"work_root"`
-	Runtimes    []discovery.RuntimeInfo `json:"runtimes"`
+	EnrollToken    string                  `json:"enroll_token" binding:"required"`
+	Name           string                  `json:"name" binding:"required"`
+	Labels         []string                `json:"labels"`
+	HostInfo       map[string]any          `json:"host_info"`
+	WorkRoot       string                  `json:"work_root"`
+	AllowedRoots   []string                `json:"allowed_roots"`
+	MaxConcurrency int                     `json:"max_concurrency"`
+	Runtimes       []discovery.RuntimeInfo `json:"runtimes"`
 }
 
 type heartbeatReq struct {
-	Labels   []string                `json:"labels"`
-	HostInfo map[string]any          `json:"host_info"`
-	WorkRoot string                  `json:"work_root"`
-	Runtimes []discovery.RuntimeInfo `json:"runtimes"`
+	Labels         *[]string               `json:"labels"`
+	HostInfo       map[string]any          `json:"host_info"`
+	WorkRoot       string                  `json:"work_root"`
+	AllowedRoots   *[]string               `json:"allowed_roots"`
+	MaxConcurrency *int                    `json:"max_concurrency"`
+	Runtimes       []discovery.RuntimeInfo `json:"runtimes"`
 }
 
 type workerResp struct {
@@ -80,6 +89,9 @@ type workerResp struct {
 	Labels          []string                `json:"labels"`
 	HostInfo        map[string]any          `json:"host_info"`
 	WorkRoot        string                  `json:"work_root"`
+	AllowedRoots    []string                `json:"allowed_roots"`
+	MaxConcurrency  int                     `json:"max_concurrency"`
+	ActiveTasks     int                     `json:"active_tasks"`
 	Runtimes        []discovery.RuntimeInfo `json:"runtimes"`
 	LastHeartbeatAt time.Time               `json:"last_heartbeat_at"`
 	CreatedBy       string                  `json:"created_by"`
@@ -111,7 +123,6 @@ func CreateEnrollToken(c *gin.Context) {
 		}
 	}
 
-	// 优先使用服务端显式配置的 worker.public_url（FORGEFLOW_PUBLIC_URL），避免客户端可控 Host 头污染安装命令。
 	serverURL := ""
 	cfg := config.Get()
 	if cfg != nil && strings.TrimSpace(cfg.Worker.PublicURL) != "" {
@@ -146,7 +157,7 @@ func CreateEnrollToken(c *gin.Context) {
 	}))
 }
 
-// Enroll 远程 Worker 凭一次性 Token 注册并上报本机 CLI（Spec 004 B2）。
+// Enroll 远程 Worker 凭一次性 Token 注册并上报目录边界、并发能力与标准 CLI（Spec 004 B2）。
 func Enroll(c *gin.Context) {
 	ctx := c.Request.Context()
 	reqID := logger.RequestIDFromContext(ctx)
@@ -157,12 +168,14 @@ func Enroll(c *gin.Context) {
 		return
 	}
 	res, err := service.Get().Worker.Enroll(ctx, workersvc.EnrollInput{
-		EnrollToken: req.EnrollToken,
-		Name:        req.Name,
-		Labels:      req.Labels,
-		HostInfo:    req.HostInfo,
-		WorkRoot:    req.WorkRoot,
-		Runtimes:    req.Runtimes,
+		EnrollToken:    req.EnrollToken,
+		Name:           req.Name,
+		Labels:         req.Labels,
+		HostInfo:       req.HostInfo,
+		WorkRoot:       req.WorkRoot,
+		AllowedRoots:   req.AllowedRoots,
+		MaxConcurrency: req.MaxConcurrency,
+		Runtimes:       req.Runtimes,
 	})
 	if err != nil {
 		writeError(c, err)
@@ -175,7 +188,7 @@ func Enroll(c *gin.Context) {
 	}))
 }
 
-// Heartbeat 接收 Worker 心跳与最新 CLI 发现结果（Spec 004 B3）。
+// Heartbeat 接收 Worker 心跳与最新目录边界及 CLI 发现结果（Spec 004 B3）。
 func Heartbeat(c *gin.Context) {
 	ctx := c.Request.Context()
 	reqID := logger.RequestIDFromContext(ctx)
@@ -199,11 +212,13 @@ func Heartbeat(c *gin.Context) {
 		}
 	}
 	w, err := service.Get().Worker.Heartbeat(ctx, workersvc.HeartbeatInput{
-		WorkerID: id,
-		Labels:   req.Labels,
-		HostInfo: req.HostInfo,
-		WorkRoot: req.WorkRoot,
-		Runtimes: req.Runtimes,
+		WorkerID:       id,
+		Labels:         req.Labels,
+		HostInfo:       req.HostInfo,
+		WorkRoot:       req.WorkRoot,
+		AllowedRoots:   req.AllowedRoots,
+		MaxConcurrency: req.MaxConcurrency,
+		Runtimes:       req.Runtimes,
 	})
 	if err != nil {
 		writeError(c, err)
@@ -286,7 +301,8 @@ func Delete(c *gin.Context) {
 }
 
 type pollTaskReq struct {
-	TimeoutSec int `json:"timeout_sec"`
+	Channel    string `json:"channel"`
+	TimeoutSec int    `json:"timeout_sec"`
 }
 
 type appendTaskLogsReq struct {
@@ -294,13 +310,21 @@ type appendTaskLogsReq struct {
 	Stderr string `json:"stderr"`
 }
 
+type appendControlEventsReq struct {
+	Events []workersvc.ControlTaskEvent `json:"events"`
+}
+
 type deleteWorkerResp struct {
 	Deleted bool  `json:"deleted"`
 	ID      int64 `json:"id"`
 }
 
-type pollTaskResp struct {
+type pollStepResp struct {
 	Task *runsvc.WorkerTaskDTO `json:"task"`
+}
+
+type pollControlResp struct {
+	ControlTask *workersvc.ControlTaskDTO `json:"control_task"`
 }
 
 type appendTaskLogsResp struct {
@@ -308,14 +332,15 @@ type appendTaskLogsResp struct {
 }
 
 type taskStatusResp struct {
-	Status string `json:"status"`
+	Status    string `json:"status"`
+	Cancelled bool   `json:"cancelled"`
 }
 
 type completeTaskResp struct {
 	Completed bool `json:"completed"`
 }
 
-// PollTask 供 Worker 通过长轮询领取分配给自己的待执行步骤任务（Spec 002 B14）。
+// PollTask 供 Worker 通过双通道长轮询领取步骤任务（channel="step"）或高优先级控制任务（channel="control"）（Spec 002 B14）。
 func PollTask(c *gin.Context) {
 	ctx := c.Request.Context()
 	reqID := logger.RequestIDFromContext(ctx)
@@ -337,12 +362,29 @@ func PollTask(c *gin.Context) {
 			return
 		}
 	}
-	task, err := service.Get().Run.PollWorkerTask(ctx, id, req.TimeoutSec)
-	if err != nil {
-		writeError(c, err)
-		return
+
+	channel := strings.TrimSpace(req.Channel)
+	if channel == "" {
+		channel = "step"
 	}
-	c.JSON(http.StatusOK, common.OK(reqID, pollTaskResp{Task: task}))
+	switch channel {
+	case "step":
+		task, pErr := service.Get().Run.PollWorkerTask(ctx, id, req.TimeoutSec)
+		if pErr != nil {
+			writeError(c, pErr)
+			return
+		}
+		c.JSON(http.StatusOK, common.OK(reqID, pollStepResp{Task: task}))
+	case "control":
+		ctrlTask, pErr := service.Get().Worker.PollControlTask(ctx, id, req.TimeoutSec)
+		if pErr != nil {
+			writeError(c, pErr)
+			return
+		}
+		c.JSON(http.StatusOK, common.OK(reqID, pollControlResp{ControlTask: ctrlTask}))
+	default:
+		writeError(c, errcode.InvalidParam(fmt.Sprintf("invalid poll channel: %q (must be 'step' or 'control')", channel)))
+	}
 }
 
 // AppendTaskLogs 接收 Worker 流式/分批上传的任务日志（Spec 002 B14）。
@@ -376,7 +418,7 @@ func AppendTaskLogs(c *gin.Context) {
 	c.JSON(http.StatusOK, common.OK(reqID, appendTaskLogsResp{Appended: true}))
 }
 
-// GetTaskStatus 供 Worker 检查任务是否已被取消（Spec 002 B14）。
+// GetTaskStatus 供 Worker 检查步骤任务取消信号并刷新租约（Spec 002 B14）。
 func GetTaskStatus(c *gin.Context) {
 	ctx := c.Request.Context()
 	reqID := logger.RequestIDFromContext(ctx)
@@ -395,15 +437,15 @@ func GetTaskStatus(c *gin.Context) {
 		writeError(c, err)
 		return
 	}
-	st, err := service.Get().Run.GetWorkerTaskStatus(ctx, id, taskID)
+	st, err := service.Get().Run.GetWorkerTaskStatus(ctx, id, taskID, c.Query("lease_id"))
 	if err != nil {
 		writeError(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, common.OK(reqID, taskStatusResp{Status: st}))
+	c.JSON(http.StatusOK, common.OK(reqID, taskStatusResp{Status: st, Cancelled: st == "cancelled"}))
 }
 
-// CompleteTask 接收 Worker 上报的任务终态结果与产物（Spec 002 B14）。
+// CompleteTask 接收 Worker 上报的步骤任务终态结果与产物（Spec 002 B14）。
 func CompleteTask(c *gin.Context) {
 	ctx := c.Request.Context()
 	reqID := logger.RequestIDFromContext(ctx)
@@ -434,7 +476,95 @@ func CompleteTask(c *gin.Context) {
 	c.JSON(http.StatusOK, common.OK(reqID, completeTaskResp{Completed: true}))
 }
 
-// sanitizeRequestHost 仅接受合法 host[:port] 字符串，拦截空白、斜杠或 Shell 元字符注入。
+// GetControlTaskStatus 供 Worker 检查控制任务取消状态并续租（Spec 002 B14）。
+func GetControlTaskStatus(c *gin.Context) {
+	ctx := c.Request.Context()
+	reqID := logger.RequestIDFromContext(ctx)
+
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeError(c, errcode.InvalidParam("invalid worker id"))
+		return
+	}
+	taskID, err := strconv.ParseInt(c.Param("task_id"), 10, 64)
+	if err != nil || taskID <= 0 {
+		writeError(c, errcode.InvalidParam("invalid control task id"))
+		return
+	}
+	if _, err := service.Get().Worker.Authenticate(ctx, id, extractBearerToken(c)); err != nil {
+		writeError(c, err)
+		return
+	}
+	res, err := service.Get().Worker.GetControlTaskStatus(ctx, id, taskID, c.Query("lease_id"))
+	if err != nil {
+		writeError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, common.OK(reqID, taskStatusResp{Status: res.Status, Cancelled: res.Cancelled}))
+}
+
+// AppendControlTaskEvents 接收控制任务流式事件（Spec 002 B14）。
+func AppendControlTaskEvents(c *gin.Context) {
+	ctx := c.Request.Context()
+	reqID := logger.RequestIDFromContext(ctx)
+
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeError(c, errcode.InvalidParam("invalid worker id"))
+		return
+	}
+	taskID, err := strconv.ParseInt(c.Param("task_id"), 10, 64)
+	if err != nil || taskID <= 0 {
+		writeError(c, errcode.InvalidParam("invalid control task id"))
+		return
+	}
+	if _, err := service.Get().Worker.Authenticate(ctx, id, extractBearerToken(c)); err != nil {
+		writeError(c, err)
+		return
+	}
+	var req appendControlEventsReq
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeError(c, errcode.InvalidParam(err.Error()))
+		return
+	}
+	if err := service.Get().Worker.AppendControlTaskEvents(ctx, id, taskID, req.Events); err != nil {
+		writeError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, common.OK(reqID, appendTaskLogsResp{Appended: true}))
+}
+
+// CompleteControlTask 接收 Worker 上报的控制任务终态结果（Spec 002 B14）。
+func CompleteControlTask(c *gin.Context) {
+	ctx := c.Request.Context()
+	reqID := logger.RequestIDFromContext(ctx)
+
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeError(c, errcode.InvalidParam("invalid worker id"))
+		return
+	}
+	taskID, err := strconv.ParseInt(c.Param("task_id"), 10, 64)
+	if err != nil || taskID <= 0 {
+		writeError(c, errcode.InvalidParam("invalid control task id"))
+		return
+	}
+	if _, err := service.Get().Worker.Authenticate(ctx, id, extractBearerToken(c)); err != nil {
+		writeError(c, err)
+		return
+	}
+	var req workersvc.ControlTaskCompletion
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeError(c, errcode.InvalidParam(err.Error()))
+		return
+	}
+	if err := service.Get().Worker.CompleteControlTask(ctx, id, taskID, req); err != nil {
+		writeError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, common.OK(reqID, completeTaskResp{Completed: true}))
+}
+
 func sanitizeRequestHost(raw string) string {
 	h := strings.TrimSpace(raw)
 	if h == "" || strings.ContainsAny(h, " \t\r\n/\\@'\"`$;|&<>") {
@@ -476,6 +606,10 @@ func toResp(w workersvc.Worker) workerResp {
 	if runtimes == nil {
 		runtimes = make([]discovery.RuntimeInfo, 0)
 	}
+	allowedRoots := w.AllowedRoots
+	if allowedRoots == nil {
+		allowedRoots = make([]string, 0)
+	}
 	return workerResp{
 		ID:              w.ID,
 		Name:            w.Name,
@@ -485,6 +619,9 @@ func toResp(w workersvc.Worker) workerResp {
 		Labels:          labels,
 		HostInfo:        hostInfo,
 		WorkRoot:        w.WorkRoot,
+		AllowedRoots:    allowedRoots,
+		MaxConcurrency:  w.MaxConcurrency,
+		ActiveTasks:     w.ActiveTasks,
 		Runtimes:        runtimes,
 		LastHeartbeatAt: w.LastHeartbeatAt,
 		CreatedBy:       w.CreatedBy,

@@ -31,23 +31,26 @@ func (q *Queries) ConsumeWorkerEnrollToken(ctx context.Context, arg ConsumeWorke
 
 const countWorkerReferences = `-- name: CountWorkerReferences :one
 SELECT
+    (SELECT COUNT(*)::bigint FROM projects p WHERE p.worker_id = $1) AS project_count,
     (SELECT COUNT(*)::bigint FROM workflows w WHERE w.worker_id = $1) AS workflow_count,
-    (SELECT COUNT(*)::bigint FROM agents a WHERE a.worker_id = $1) AS agent_count,
+    (SELECT COUNT(*)::bigint FROM agents a WHERE a.pinned_worker_id = $1) AS agent_count,
     (SELECT COUNT(*)::bigint FROM workflow_runs wr WHERE wr.worker_id = $1 AND wr.status IN (1, 2, 3, 7)) AS active_run_count,
     (SELECT COUNT(*)::bigint FROM assistant_sessions s WHERE s.worker_id = $1) AS session_count
 `
 
 type CountWorkerReferencesRow struct {
+	ProjectCount   int64
 	WorkflowCount  int64
 	AgentCount     int64
 	ActiveRunCount int64
 	SessionCount   int64
 }
 
-func (q *Queries) CountWorkerReferences(ctx context.Context, workerID *int64) (CountWorkerReferencesRow, error) {
+func (q *Queries) CountWorkerReferences(ctx context.Context, workerID int64) (CountWorkerReferencesRow, error) {
 	row := q.db.QueryRow(ctx, countWorkerReferences, workerID)
 	var i CountWorkerReferencesRow
 	err := row.Scan(
+		&i.ProjectCount,
 		&i.WorkflowCount,
 		&i.AgentCount,
 		&i.ActiveRunCount,
@@ -67,22 +70,26 @@ INSERT INTO workers (
     work_root,
     runtimes,
     last_heartbeat_at,
-    created_by
+    created_by,
+    allowed_roots,
+    max_concurrency
 ) VALUES (
-    $1, $2, $3, FALSE, $4, $5, $6, $7, NOW(), $8
+    $1, $2, $3, FALSE, $4, $5, $6, $7, NOW(), $8, $9, $10
 )
-RETURNING id, name, token_hash, is_builtin, revoked, labels, host_info, work_root, runtimes, last_heartbeat_at, created_by, created_at, updated_at
+RETURNING id, name, token_hash, is_builtin, revoked, labels, host_info, work_root, runtimes, last_heartbeat_at, created_by, created_at, updated_at, allowed_roots, max_concurrency
 `
 
 type CreateWorkerParams struct {
-	Name      string
-	TokenHash string
-	IsBuiltin bool
-	Labels    []byte
-	HostInfo  []byte
-	WorkRoot  string
-	Runtimes  []byte
-	CreatedBy string
+	Name           string
+	TokenHash      string
+	IsBuiltin      bool
+	Labels         []byte
+	HostInfo       []byte
+	WorkRoot       string
+	Runtimes       []byte
+	CreatedBy      string
+	AllowedRoots   []byte
+	MaxConcurrency int32
 }
 
 func (q *Queries) CreateWorker(ctx context.Context, arg CreateWorkerParams) (Worker, error) {
@@ -95,6 +102,8 @@ func (q *Queries) CreateWorker(ctx context.Context, arg CreateWorkerParams) (Wor
 		arg.WorkRoot,
 		arg.Runtimes,
 		arg.CreatedBy,
+		arg.AllowedRoots,
+		arg.MaxConcurrency,
 	)
 	var i Worker
 	err := row.Scan(
@@ -111,6 +120,8 @@ func (q *Queries) CreateWorker(ctx context.Context, arg CreateWorkerParams) (Wor
 		&i.CreatedBy,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.AllowedRoots,
+		&i.MaxConcurrency,
 	)
 	return i, err
 }
@@ -173,7 +184,7 @@ func (q *Queries) DeleteWorker(ctx context.Context, id int64) (int64, error) {
 }
 
 const getBuiltinWorker = `-- name: GetBuiltinWorker :one
-SELECT id, name, token_hash, is_builtin, revoked, labels, host_info, work_root, runtimes, last_heartbeat_at, created_by, created_at, updated_at
+SELECT id, name, token_hash, is_builtin, revoked, labels, host_info, work_root, runtimes, last_heartbeat_at, created_by, created_at, updated_at, allowed_roots, max_concurrency
 FROM workers
 WHERE is_builtin = TRUE
 ORDER BY id ASC
@@ -197,12 +208,14 @@ func (q *Queries) GetBuiltinWorker(ctx context.Context) (Worker, error) {
 		&i.CreatedBy,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.AllowedRoots,
+		&i.MaxConcurrency,
 	)
 	return i, err
 }
 
 const getWorkerByID = `-- name: GetWorkerByID :one
-SELECT id, name, token_hash, is_builtin, revoked, labels, host_info, work_root, runtimes, last_heartbeat_at, created_by, created_at, updated_at
+SELECT id, name, token_hash, is_builtin, revoked, labels, host_info, work_root, runtimes, last_heartbeat_at, created_by, created_at, updated_at, allowed_roots, max_concurrency
 FROM workers
 WHERE id = $1
 `
@@ -224,6 +237,38 @@ func (q *Queries) GetWorkerByID(ctx context.Context, id int64) (Worker, error) {
 		&i.CreatedBy,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.AllowedRoots,
+		&i.MaxConcurrency,
+	)
+	return i, err
+}
+
+const getWorkerByIDForUpdate = `-- name: GetWorkerByIDForUpdate :one
+SELECT id, name, token_hash, is_builtin, revoked, labels, host_info, work_root, runtimes, last_heartbeat_at, created_by, created_at, updated_at, allowed_roots, max_concurrency
+FROM workers
+WHERE id = $1
+FOR UPDATE
+`
+
+func (q *Queries) GetWorkerByIDForUpdate(ctx context.Context, id int64) (Worker, error) {
+	row := q.db.QueryRow(ctx, getWorkerByIDForUpdate, id)
+	var i Worker
+	err := row.Scan(
+		&i.ID,
+		&i.Name,
+		&i.TokenHash,
+		&i.IsBuiltin,
+		&i.Revoked,
+		&i.Labels,
+		&i.HostInfo,
+		&i.WorkRoot,
+		&i.Runtimes,
+		&i.LastHeartbeatAt,
+		&i.CreatedBy,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.AllowedRoots,
+		&i.MaxConcurrency,
 	)
 	return i, err
 }
@@ -252,7 +297,7 @@ func (q *Queries) GetWorkerEnrollTokenByHash(ctx context.Context, tokenHash stri
 }
 
 const listWorkersByIDs = `-- name: ListWorkersByIDs :many
-SELECT id, name, token_hash, is_builtin, revoked, labels, host_info, work_root, runtimes, last_heartbeat_at, created_by, created_at, updated_at
+SELECT id, name, token_hash, is_builtin, revoked, labels, host_info, work_root, runtimes, last_heartbeat_at, created_by, created_at, updated_at, allowed_roots, max_concurrency
 FROM workers
 WHERE id = ANY($1::bigint[])
 `
@@ -280,6 +325,8 @@ func (q *Queries) ListWorkersByIDs(ctx context.Context, dollar_1 []int64) ([]Wor
 			&i.CreatedBy,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.AllowedRoots,
+			&i.MaxConcurrency,
 		); err != nil {
 			return nil, err
 		}
@@ -297,7 +344,7 @@ SET
     revoked = TRUE,
     updated_at = NOW()
 WHERE id = $1
-RETURNING id, name, token_hash, is_builtin, revoked, labels, host_info, work_root, runtimes, last_heartbeat_at, created_by, created_at, updated_at
+RETURNING id, name, token_hash, is_builtin, revoked, labels, host_info, work_root, runtimes, last_heartbeat_at, created_by, created_at, updated_at, allowed_roots, max_concurrency
 `
 
 func (q *Queries) RevokeWorker(ctx context.Context, id int64) (Worker, error) {
@@ -317,6 +364,8 @@ func (q *Queries) RevokeWorker(ctx context.Context, id int64) (Worker, error) {
 		&i.CreatedBy,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.AllowedRoots,
+		&i.MaxConcurrency,
 	)
 	return i, err
 }
@@ -331,20 +380,24 @@ SET
     host_info = $5,
     work_root = $6,
     runtimes = $7,
+    allowed_roots = $8,
+    max_concurrency = $9,
     last_heartbeat_at = NOW(),
     updated_at = NOW()
 WHERE id = $1
-RETURNING id, name, token_hash, is_builtin, revoked, labels, host_info, work_root, runtimes, last_heartbeat_at, created_by, created_at, updated_at
+RETURNING id, name, token_hash, is_builtin, revoked, labels, host_info, work_root, runtimes, last_heartbeat_at, created_by, created_at, updated_at, allowed_roots, max_concurrency
 `
 
 type UpdateBuiltinWorkerCredentialParams struct {
-	ID        int64
-	Name      string
-	TokenHash string
-	Labels    []byte
-	HostInfo  []byte
-	WorkRoot  string
-	Runtimes  []byte
+	ID             int64
+	Name           string
+	TokenHash      string
+	Labels         []byte
+	HostInfo       []byte
+	WorkRoot       string
+	Runtimes       []byte
+	AllowedRoots   []byte
+	MaxConcurrency int32
 }
 
 func (q *Queries) UpdateBuiltinWorkerCredential(ctx context.Context, arg UpdateBuiltinWorkerCredentialParams) (Worker, error) {
@@ -356,6 +409,8 @@ func (q *Queries) UpdateBuiltinWorkerCredential(ctx context.Context, arg UpdateB
 		arg.HostInfo,
 		arg.WorkRoot,
 		arg.Runtimes,
+		arg.AllowedRoots,
+		arg.MaxConcurrency,
 	)
 	var i Worker
 	err := row.Scan(
@@ -372,6 +427,8 @@ func (q *Queries) UpdateBuiltinWorkerCredential(ctx context.Context, arg UpdateB
 		&i.CreatedBy,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.AllowedRoots,
+		&i.MaxConcurrency,
 	)
 	return i, err
 }
@@ -383,18 +440,22 @@ SET
     host_info = $3,
     work_root = $4,
     runtimes = $5,
+    allowed_roots = $6,
+    max_concurrency = $7,
     last_heartbeat_at = NOW(),
     updated_at = NOW()
 WHERE id = $1 AND revoked = FALSE
-RETURNING id, name, token_hash, is_builtin, revoked, labels, host_info, work_root, runtimes, last_heartbeat_at, created_by, created_at, updated_at
+RETURNING id, name, token_hash, is_builtin, revoked, labels, host_info, work_root, runtimes, last_heartbeat_at, created_by, created_at, updated_at, allowed_roots, max_concurrency
 `
 
 type UpdateWorkerHeartbeatParams struct {
-	ID       int64
-	Labels   []byte
-	HostInfo []byte
-	WorkRoot string
-	Runtimes []byte
+	ID             int64
+	Labels         []byte
+	HostInfo       []byte
+	WorkRoot       string
+	Runtimes       []byte
+	AllowedRoots   []byte
+	MaxConcurrency int32
 }
 
 func (q *Queries) UpdateWorkerHeartbeat(ctx context.Context, arg UpdateWorkerHeartbeatParams) (Worker, error) {
@@ -404,6 +465,8 @@ func (q *Queries) UpdateWorkerHeartbeat(ctx context.Context, arg UpdateWorkerHea
 		arg.HostInfo,
 		arg.WorkRoot,
 		arg.Runtimes,
+		arg.AllowedRoots,
+		arg.MaxConcurrency,
 	)
 	var i Worker
 	err := row.Scan(
@@ -420,6 +483,8 @@ func (q *Queries) UpdateWorkerHeartbeat(ctx context.Context, arg UpdateWorkerHea
 		&i.CreatedBy,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.AllowedRoots,
+		&i.MaxConcurrency,
 	)
 	return i, err
 }

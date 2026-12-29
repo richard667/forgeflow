@@ -534,6 +534,7 @@ func TestSpec002_B14_B15_WorkerLongPollAndWorkspaceLock(t *testing.T) {
 		"enroll_token": et.Data.Token,
 		"name":         "remote-exec-worker",
 		"labels":       []string{"linux"},
+		"work_root":    "/tmp/ff-b14-work",
 		"runtimes":     []map[string]any{},
 	})
 	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workers/enroll", "", enrollBody)
@@ -615,6 +616,7 @@ func TestSpec002_B14_B15_WorkerLongPollAndWorkspaceLock(t *testing.T) {
 				RunID         int64  `json:"run_id"`
 				StepKey       string `json:"step_key"`
 				Type          string `json:"type"`
+				LeaseID       string `json:"lease_id"`
 				WorkspacePath string `json:"workspace_path"`
 				WorkspaceMode string `json:"workspace_mode"`
 			} `json:"task"`
@@ -625,6 +627,7 @@ func TestSpec002_B14_B15_WorkerLongPollAndWorkspaceLock(t *testing.T) {
 		t.Fatalf("[B14] expected task for run %d remote_cmd, got %s", run1.Data.ID, string(raw))
 	}
 	taskID := pollResp.Data.Task.ID
+	leaseID := pollResp.Data.Task.LeaseID
 
 	// B14: Worker streams logs
 	logsPath := fmt.Sprintf("/api/v1/workers/%d/tasks/%d/logs", enrolled.Data.WorkerID, taskID)
@@ -642,7 +645,7 @@ func TestSpec002_B14_B15_WorkerLongPollAndWorkspaceLock(t *testing.T) {
 
 	// B14: Worker reports task completion
 	completePath := fmt.Sprintf("/api/v1/workers/%d/tasks/%d/complete", enrolled.Data.WorkerID, taskID)
-	st, _, raw = srv.DoJSON(t, http.MethodPost, completePath, enrolled.Data.WorkerToken, []byte(`{"status":"succeeded","exit_code":0}`))
+	st, _, raw = srv.DoJSON(t, http.MethodPost, completePath, enrolled.Data.WorkerToken, []byte(fmt.Sprintf(`{"status":"succeeded","lease_id":%q,"exit_code":0}`, leaseID)))
 	if st != http.StatusOK {
 		t.Fatalf("[B14] complete task expected 200, got %d body=%s", st, string(raw))
 	}
@@ -677,6 +680,7 @@ func TestSpec002_B15_R06_ConcurrentInPlaceBarrier(t *testing.T) {
 	enrollBody, _ := json.Marshal(map[string]any{
 		"enroll_token": et.Data.Token,
 		"name":         "r06-worker",
+		"work_root":    "/tmp/ff-r06-work",
 		"runtimes":     []map[string]any{},
 	})
 	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workers/enroll", "", enrollBody)
@@ -778,6 +782,7 @@ func TestSpec002_B5_B14_R04_OrphanTaskNotClaimedAfterCrash(t *testing.T) {
 	enrollBody, _ := json.Marshal(map[string]any{
 		"enroll_token": et.Data.Token,
 		"name":         "r04-worker",
+		"work_root":    "/tmp/ff-r04-work",
 		"runtimes":     []map[string]any{},
 	})
 	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workers/enroll", "", enrollBody)
@@ -888,6 +893,7 @@ func TestSpec002_B14_R05_WorkerDeleteAndRevokeGuardrails(t *testing.T) {
 	enrollBody, _ := json.Marshal(map[string]any{
 		"enroll_token": et.Data.Token,
 		"name":         "r05-worker",
+		"work_root":    "/tmp/ff-r05-work",
 		"runtimes":     []map[string]any{},
 	})
 	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workers/enroll", "", enrollBody)
@@ -1113,6 +1119,7 @@ func TestSpec002_B14_R10_R17_NonZeroExitCancelledAndLateLogsRejected(t *testing.
 	enrollBody, _ := json.Marshal(map[string]any{
 		"enroll_token": et.Data.Token,
 		"name":         "r10-worker",
+		"work_root":    "/tmp/ff-r10-work",
 		"runtimes":     []map[string]any{},
 	})
 	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workers/enroll", "", enrollBody)
@@ -1162,14 +1169,15 @@ func TestSpec002_B14_R10_R17_NonZeroExitCancelledAndLateLogsRejected(t *testing.
 	var p1 struct {
 		Data struct {
 			Task *struct {
-				ID int64 `json:"id"`
+				ID      int64  `json:"id"`
+				LeaseID string `json:"lease_id"`
 			} `json:"task"`
 		} `json:"data"`
 	}
 	harness.MustDecodeJSON(t, raw, &p1)
 	task1 := p1.Data.Task.ID
 
-	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/workers/%d/tasks/%d/complete", enrolled.Data.WorkerID, task1), enrolled.Data.WorkerToken, []byte(`{"status":"succeeded","exit_code":5,"stdout":"first"}`))
+	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/workers/%d/tasks/%d/complete", enrolled.Data.WorkerID, task1), enrolled.Data.WorkerToken, []byte(fmt.Sprintf(`{"status":"succeeded","lease_id":%q,"exit_code":5,"stdout":"first"}`, p1.Data.Task.LeaseID)))
 	if st != http.StatusOK {
 		t.Fatalf("complete1: %d %s", st, string(raw))
 	}
@@ -1199,12 +1207,13 @@ func TestSpec002_B14_R10_R17_NonZeroExitCancelledAndLateLogsRejected(t *testing.
 	var p2 struct {
 		Data struct {
 			Task *struct {
-				ID int64 `json:"id"`
+				ID      int64  `json:"id"`
+				LeaseID string `json:"lease_id"`
 			} `json:"task"`
 		} `json:"data"`
 	}
 	harness.MustDecodeJSON(t, raw, &p2)
-	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/workers/%d/tasks/%d/complete", enrolled.Data.WorkerID, p2.Data.Task.ID), enrolled.Data.WorkerToken, []byte(`{"status":"cancelled"}`))
+	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/workers/%d/tasks/%d/complete", enrolled.Data.WorkerID, p2.Data.Task.ID), enrolled.Data.WorkerToken, []byte(fmt.Sprintf(`{"status":"cancelled","lease_id":%q}`, p2.Data.Task.LeaseID)))
 	if st != http.StatusOK {
 		t.Fatalf("complete2: %d %s", st, string(raw))
 	}
@@ -1227,7 +1236,7 @@ func TestSpec002_B14_F04_CompleteWorkerTaskAtomicityIdempotencyAndLogs(t *testin
 		} `json:"data"`
 	}
 	harness.MustDecodeJSON(t, raw, &et)
-	regBody, _ := json.Marshal(map[string]any{"enroll_token": et.Data.Token, "name": "f04-worker", "runtimes": []map[string]any{}})
+	regBody, _ := json.Marshal(map[string]any{"enroll_token": et.Data.Token, "name": "f04-worker", "work_root": "/tmp/ff-f04-work", "runtimes": []map[string]any{}})
 	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workers/enroll", "", regBody)
 	if st != http.StatusCreated {
 		t.Fatalf("enroll worker: %d %s", st, string(raw))
@@ -1295,7 +1304,8 @@ func TestSpec002_B14_F04_CompleteWorkerTaskAtomicityIdempotencyAndLogs(t *testin
 	var p struct {
 		Data struct {
 			Task *struct {
-				ID int64 `json:"id"`
+				ID      int64  `json:"id"`
+				LeaseID string `json:"lease_id"`
 			} `json:"task"`
 		} `json:"data"`
 	}
@@ -1304,6 +1314,7 @@ func TestSpec002_B14_F04_CompleteWorkerTaskAtomicityIdempotencyAndLogs(t *testin
 		t.Fatalf("expected polled task, got nil")
 	}
 	taskID := p.Data.Task.ID
+	taskLease := p.Data.Task.LeaseID
 
 	// 1. Stream logs first
 	logsPath := fmt.Sprintf("/api/v1/workers/%d/tasks/%d/logs", enrolled.Data.WorkerID, taskID)
@@ -1314,7 +1325,7 @@ func TestSpec002_B14_F04_CompleteWorkerTaskAtomicityIdempotencyAndLogs(t *testin
 
 	// 2. Complete with invalid artifact path -> must return 400 AND leave task status as "running" (retryable!)
 	compPath := fmt.Sprintf("/api/v1/workers/%d/tasks/%d/complete", enrolled.Data.WorkerID, taskID)
-	badPayload := []byte(`{"status":"succeeded","exit_code":0,"artifacts":[{"path":"../evil.txt","content":"pwn"}]}`)
+	badPayload := []byte(fmt.Sprintf(`{"status":"succeeded","lease_id":%q,"exit_code":0,"artifacts":[{"path":"../evil.txt","content":"pwn"}]}`, taskLease))
 	st, _, raw = srv.DoJSON(t, http.MethodPost, compPath, enrolled.Data.WorkerToken, badPayload)
 	if st != http.StatusBadRequest {
 		t.Fatalf("[F04] invalid artifact path expected 400, got %d body=%s", st, string(raw))
@@ -1326,7 +1337,7 @@ func TestSpec002_B14_F04_CompleteWorkerTaskAtomicityIdempotencyAndLogs(t *testin
 	}
 
 	// 3. Retry with valid artifact and empty stdout (must merge previously streamed stdout!)
-	goodPayload := []byte(`{"status":"succeeded","exit_code":0,"stdout":"","artifacts":[{"path":"out/result.txt","content":"build-ok-f04"}]}`)
+	goodPayload := []byte(fmt.Sprintf(`{"status":"succeeded","lease_id":%q,"exit_code":0,"stdout":"","artifacts":[{"path":"out/result.txt","content":"build-ok-f04"}]}`, taskLease))
 	st, _, raw = srv.DoJSON(t, http.MethodPost, compPath, enrolled.Data.WorkerToken, goodPayload)
 	if st != http.StatusOK {
 		t.Fatalf("[F04] valid complete retry expected 200, got %d body=%s", st, string(raw))
@@ -1337,7 +1348,7 @@ func TestSpec002_B14_F04_CompleteWorkerTaskAtomicityIdempotencyAndLogs(t *testin
 	if st != http.StatusOK {
 		t.Fatalf("[F04] idempotent duplicate complete expected 200, got %d body=%s", st, string(raw))
 	}
-	st, _, raw = srv.DoJSON(t, http.MethodPost, compPath, enrolled.Data.WorkerToken, []byte(`{"status":"failed"}`))
+	st, _, raw = srv.DoJSON(t, http.MethodPost, compPath, enrolled.Data.WorkerToken, []byte(fmt.Sprintf(`{"status":"failed","lease_id":%q}`, taskLease)))
 	if st != http.StatusConflict {
 		t.Fatalf("[F04] conflicting terminal status expected 409, got %d body=%s", st, string(raw))
 	}
@@ -1370,7 +1381,7 @@ func TestSpec002_B6_B14_F08_F10_CancelledDownstreamSkippedAndIsolatedRetries(t *
 		} `json:"data"`
 	}
 	harness.MustDecodeJSON(t, raw, &et)
-	regBody, _ := json.Marshal(map[string]any{"enroll_token": et.Data.Token, "name": "f08-worker", "runtimes": []map[string]any{}})
+	regBody, _ := json.Marshal(map[string]any{"enroll_token": et.Data.Token, "name": "f08-worker", "work_root": "/tmp/ff-f08-work", "runtimes": []map[string]any{}})
 	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workers/enroll", "", regBody)
 	if st != http.StatusCreated {
 		t.Fatalf("enroll worker: %d %s", st, string(raw))
@@ -1422,12 +1433,13 @@ func TestSpec002_B6_B14_F08_F10_CancelledDownstreamSkippedAndIsolatedRetries(t *
 	var p1 struct {
 		Data struct {
 			Task *struct {
-				ID int64 `json:"id"`
+				ID      int64  `json:"id"`
+				LeaseID string `json:"lease_id"`
 			} `json:"task"`
 		} `json:"data"`
 	}
 	harness.MustDecodeJSON(t, raw, &p1)
-	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/workers/%d/tasks/%d/complete", enrolled.Data.WorkerID, p1.Data.Task.ID), enrolled.Data.WorkerToken, []byte(`{"status":"cancelled"}`))
+	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/workers/%d/tasks/%d/complete", enrolled.Data.WorkerID, p1.Data.Task.ID), enrolled.Data.WorkerToken, []byte(fmt.Sprintf(`{"status":"cancelled","lease_id":%q}`, p1.Data.Task.LeaseID)))
 	if st != http.StatusOK {
 		t.Fatalf("complete cancelled: %d %s", st, string(raw))
 	}
@@ -1493,6 +1505,7 @@ func TestSpec002_B6_B14_F08_F10_CancelledDownstreamSkippedAndIsolatedRetries(t *
 		Data struct {
 			Task *struct {
 				ID           int64    `json:"id"`
+				LeaseID      string   `json:"lease_id"`
 				FallbackCLIs []string `json:"fallback_clis"`
 			} `json:"task"`
 		} `json:"data"`
@@ -1502,7 +1515,7 @@ func TestSpec002_B6_B14_F08_F10_CancelledDownstreamSkippedAndIsolatedRetries(t *
 		t.Fatalf("[F08] expected worker harness task with fallback_clis=[codex], got %s", string(raw))
 	}
 	_, _, _ = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/workers/%d/tasks/%d/logs", enrolled.Data.WorkerID, hp1.Data.Task.ID), enrolled.Data.WorkerToken, []byte(`{"stdout":"attempt-1-stream\n"}`))
-	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/workers/%d/tasks/%d/complete", enrolled.Data.WorkerID, hp1.Data.Task.ID), enrolled.Data.WorkerToken, []byte(`{"status":"failed","exit_code":1,"error_message":"transient"}`))
+	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/workers/%d/tasks/%d/complete", enrolled.Data.WorkerID, hp1.Data.Task.ID), enrolled.Data.WorkerToken, []byte(fmt.Sprintf(`{"status":"failed","lease_id":%q,"exit_code":1,"error_message":"transient"}`, hp1.Data.Task.LeaseID)))
 	if st != http.StatusOK {
 		t.Fatalf("complete attempt 1: %d %s", st, string(raw))
 	}
@@ -1515,7 +1528,8 @@ func TestSpec002_B6_B14_F08_F10_CancelledDownstreamSkippedAndIsolatedRetries(t *
 	var hp2 struct {
 		Data struct {
 			Task *struct {
-				ID int64 `json:"id"`
+				ID      int64  `json:"id"`
+				LeaseID string `json:"lease_id"`
 			} `json:"task"`
 		} `json:"data"`
 	}
@@ -1524,7 +1538,7 @@ func TestSpec002_B6_B14_F08_F10_CancelledDownstreamSkippedAndIsolatedRetries(t *
 		t.Fatalf("[F08] expected retry task attempt 2, got nil")
 	}
 	_, _, _ = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/workers/%d/tasks/%d/logs", enrolled.Data.WorkerID, hp2.Data.Task.ID), enrolled.Data.WorkerToken, []byte(`{"stdout":"attempt-2-stream\n"}`))
-	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/workers/%d/tasks/%d/complete", enrolled.Data.WorkerID, hp2.Data.Task.ID), enrolled.Data.WorkerToken, []byte(`{"status":"succeeded","exit_code":0,"changed_files":["a.go"]}`))
+	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/workers/%d/tasks/%d/complete", enrolled.Data.WorkerID, hp2.Data.Task.ID), enrolled.Data.WorkerToken, []byte(fmt.Sprintf(`{"status":"succeeded","lease_id":%q,"exit_code":0,"changed_files":["a.go"]}`, hp2.Data.Task.LeaseID)))
 	if st != http.StatusOK {
 		t.Fatalf("complete attempt 2: %d %s", st, string(raw))
 	}
@@ -1614,7 +1628,7 @@ func TestSpec002_B12_B14_R49_R52_R53_R54_HardeningSuite(t *testing.T) {
 		} `json:"data"`
 	}
 	harness.MustDecodeJSON(t, raw, &et)
-	regBody, _ := json.Marshal(map[string]any{"enroll_token": et.Data.Token, "name": "r52-worker", "runtimes": []map[string]any{}})
+	regBody, _ := json.Marshal(map[string]any{"enroll_token": et.Data.Token, "name": "r52-worker", "work_root": "/tmp/ff-r52-work", "runtimes": []map[string]any{}})
 	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workers/enroll", "", regBody)
 	if st != http.StatusCreated {
 		t.Fatalf("enroll worker: %d %s", st, string(raw))
@@ -1683,6 +1697,7 @@ func TestSpec002_B12_B14_R49_R52_R53_R54_HardeningSuite(t *testing.T) {
 		Data struct {
 			Task *struct {
 				ID            int64  `json:"id"`
+				LeaseID       string `json:"lease_id"`
 				WorkspacePath string `json:"workspace_path"`
 			} `json:"task"`
 		} `json:"data"`
@@ -1697,13 +1712,13 @@ func TestSpec002_B12_B14_R49_R52_R53_R54_HardeningSuite(t *testing.T) {
 
 	comp1Path := fmt.Sprintf("/api/v1/workers/%d/tasks/%d/complete", enrolled.Data.WorkerID, p1.Data.Task.ID)
 	// R10: Empty status must be rejected with 400 (NOT defaulted to succeeded!)
-	st, _, raw = srv.DoJSON(t, http.MethodPost, comp1Path, enrolled.Data.WorkerToken, []byte(`{"status":""}`))
+	st, _, raw = srv.DoJSON(t, http.MethodPost, comp1Path, enrolled.Data.WorkerToken, []byte(fmt.Sprintf(`{"status":"","lease_id":%q}`, p1.Data.Task.LeaseID)))
 	if st != http.StatusBadRequest {
 		t.Fatalf("[R10] empty completion status expected 400, got %d body=%s", st, string(raw))
 	}
 
 	// R52: Conflicting artifact tree ("doc" + "doc/child") must return 400 and leave NO partial "doc" file!
-	st, _, raw = srv.DoJSON(t, http.MethodPost, comp1Path, enrolled.Data.WorkerToken, []byte(`{"status":"succeeded","exit_code":0,"artifacts":[{"path":"doc","content":"partial"},{"path":"doc/child","content":"conflict"}]}`))
+	st, _, raw = srv.DoJSON(t, http.MethodPost, comp1Path, enrolled.Data.WorkerToken, []byte(fmt.Sprintf(`{"status":"succeeded","lease_id":%q,"exit_code":0,"artifacts":[{"path":"doc","content":"partial"},{"path":"doc/child","content":"conflict"}]}`, p1.Data.Task.LeaseID)))
 	if st != http.StatusBadRequest {
 		t.Fatalf("[R52] conflicting artifact tree expected 400, got %d body=%s", st, string(raw))
 	}
@@ -1713,12 +1728,12 @@ func TestSpec002_B12_B14_R49_R52_R53_R54_HardeningSuite(t *testing.T) {
 	}
 
 	// R53: Attempt 1 reports failed WITH out/res.txt -> must NOT publish stale file!
-	st, _, raw = srv.DoJSON(t, http.MethodPost, comp1Path, enrolled.Data.WorkerToken, []byte(`{"status":"failed","exit_code":1,"error_message":"boom","artifacts":[{"path":"out/res.txt","content":"from-failed-attempt"}]}`))
+	st, _, raw = srv.DoJSON(t, http.MethodPost, comp1Path, enrolled.Data.WorkerToken, []byte(fmt.Sprintf(`{"status":"failed","lease_id":%q,"exit_code":1,"error_message":"boom","artifacts":[{"path":"out/res.txt","content":"from-failed-attempt"}]}`, p1.Data.Task.LeaseID)))
 	if st != http.StatusOK {
 		t.Fatalf("complete attempt 1 failed: %d %s", st, string(raw))
 	}
 	// R52: Conflicting payload on same terminal status must return 409!
-	st, _, raw = srv.DoJSON(t, http.MethodPost, comp1Path, enrolled.Data.WorkerToken, []byte(`{"status":"failed","exit_code":2,"error_message":"different"}`))
+	st, _, raw = srv.DoJSON(t, http.MethodPost, comp1Path, enrolled.Data.WorkerToken, []byte(fmt.Sprintf(`{"status":"failed","lease_id":%q,"exit_code":2,"error_message":"different"}`, p1.Data.Task.LeaseID)))
 	if st != http.StatusConflict {
 		t.Fatalf("[R52] duplicate complete with different payload expected 409, got %d body=%s", st, string(raw))
 	}
@@ -1731,7 +1746,8 @@ func TestSpec002_B12_B14_R49_R52_R53_R54_HardeningSuite(t *testing.T) {
 	var p2 struct {
 		Data struct {
 			Task *struct {
-				ID int64 `json:"id"`
+				ID      int64  `json:"id"`
+				LeaseID string `json:"lease_id"`
 			} `json:"task"`
 		} `json:"data"`
 	}
@@ -1740,7 +1756,7 @@ func TestSpec002_B12_B14_R49_R52_R53_R54_HardeningSuite(t *testing.T) {
 		t.Fatalf("expected retry task 2, got nil")
 	}
 	comp2Path := fmt.Sprintf("/api/v1/workers/%d/tasks/%d/complete", enrolled.Data.WorkerID, p2.Data.Task.ID)
-	st, _, raw = srv.DoJSON(t, http.MethodPost, comp2Path, enrolled.Data.WorkerToken, []byte(`{"status":"succeeded","exit_code":0}`))
+	st, _, raw = srv.DoJSON(t, http.MethodPost, comp2Path, enrolled.Data.WorkerToken, []byte(fmt.Sprintf(`{"status":"succeeded","lease_id":%q,"exit_code":0}`, p2.Data.Task.LeaseID)))
 	if st != http.StatusOK {
 		t.Fatalf("complete attempt 2: %d %s", st, string(raw))
 	}
@@ -1915,6 +1931,7 @@ func TestSpec002_B9_B14_ArtifactLimitSecurityHeadersBodyLimitAndTxPublish(t *tes
 	enrBody, _ := json.Marshal(map[string]any{
 		"enroll_token": et.Data.Token,
 		"name":         "tx-pub-worker",
+		"work_root":    "/tmp/ff-txpub-work",
 		"runtimes":     []map[string]any{{"cli_type": "claude", "binary_path": "/bin/echo", "version": "1.0", "available": true}},
 	})
 	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workers/enroll", "", enrBody)
@@ -1974,7 +1991,8 @@ func TestSpec002_B9_B14_ArtifactLimitSecurityHeadersBodyLimitAndTxPublish(t *tes
 	var polled struct {
 		Data struct {
 			Task *struct {
-				ID int64 `json:"id"`
+				ID      int64  `json:"id"`
+				LeaseID string `json:"lease_id"`
 			} `json:"task"`
 		} `json:"data"`
 	}
@@ -1985,12 +2003,12 @@ func TestSpec002_B9_B14_ArtifactLimitSecurityHeadersBodyLimitAndTxPublish(t *tes
 
 	compPath := fmt.Sprintf("/api/v1/workers/%d/tasks/%d/complete", enrolled.Data.WorkerID, polled.Data.Task.ID)
 	// First completion succeeds with "WINNER-V1"
-	st, _, raw = srv.DoJSON(t, http.MethodPost, compPath, enrolled.Data.WorkerToken, []byte(`{"status":"succeeded","exit_code":0,"artifacts":[{"path":"out/result.txt","content":"WINNER-V1"}]}`))
+	st, _, raw = srv.DoJSON(t, http.MethodPost, compPath, enrolled.Data.WorkerToken, []byte(fmt.Sprintf(`{"status":"succeeded","lease_id":%q,"exit_code":0,"artifacts":[{"path":"out/result.txt","content":"WINNER-V1"}]}`, polled.Data.Task.LeaseID)))
 	if st != http.StatusOK {
 		t.Fatalf("winner complete: %d %s", st, string(raw))
 	}
 	// Conflicting completion with "LOSER-V2" MUST return 409 AND MUST NOT overwrite out/result.txt!
-	st, _, raw = srv.DoJSON(t, http.MethodPost, compPath, enrolled.Data.WorkerToken, []byte(`{"status":"succeeded","exit_code":0,"artifacts":[{"path":"out/result.txt","content":"LOSER-V2"}]}`))
+	st, _, raw = srv.DoJSON(t, http.MethodPost, compPath, enrolled.Data.WorkerToken, []byte(fmt.Sprintf(`{"status":"succeeded","lease_id":%q,"exit_code":0,"artifacts":[{"path":"out/result.txt","content":"LOSER-V2"}]}`, polled.Data.Task.LeaseID)))
 	if st != http.StatusConflict {
 		t.Fatalf("conflicting complete expected 409, got %d body=%s", st, string(raw))
 	}

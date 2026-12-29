@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"time"
 )
 
 const appendWorkerTaskLogs = `-- name: AppendWorkerTaskLogs :one
@@ -127,7 +128,12 @@ func (q *Queries) CancelWorkerTasksByWorkerID(ctx context.Context, workerID int6
 
 const claimNextWorkerTask = `-- name: ClaimNextWorkerTask :one
 UPDATE worker_tasks
-SET status = 'running', updated_at = NOW()
+SET
+    status = 'running',
+    lease_id = $2,
+    leased_at = NOW(),
+    lease_expires_at = $3,
+    updated_at = NOW()
 WHERE id = (
     SELECT wt.id
     FROM worker_tasks wt
@@ -144,11 +150,17 @@ WHERE id = (
     LIMIT 1
     FOR UPDATE OF wt SKIP LOCKED
 )
-RETURNING id, worker_id, run_id, step_run_id, step_key, task_type, status, payload, stdout, stderr, result, created_at, updated_at, revision, attempt
+RETURNING id, worker_id, run_id, step_run_id, step_key, task_type, status, payload, stdout, stderr, result, created_at, updated_at, revision, attempt, lease_id, leased_at, lease_expires_at
 `
 
-func (q *Queries) ClaimNextWorkerTask(ctx context.Context, workerID int64) (WorkerTask, error) {
-	row := q.db.QueryRow(ctx, claimNextWorkerTask, workerID)
+type ClaimNextWorkerTaskParams struct {
+	WorkerID       int64
+	LeaseID        string
+	LeaseExpiresAt *time.Time
+}
+
+func (q *Queries) ClaimNextWorkerTask(ctx context.Context, arg ClaimNextWorkerTaskParams) (WorkerTask, error) {
+	row := q.db.QueryRow(ctx, claimNextWorkerTask, arg.WorkerID, arg.LeaseID, arg.LeaseExpiresAt)
 	var i WorkerTask
 	err := row.Scan(
 		&i.ID,
@@ -166,6 +178,9 @@ func (q *Queries) ClaimNextWorkerTask(ctx context.Context, workerID int64) (Work
 		&i.UpdatedAt,
 		&i.Revision,
 		&i.Attempt,
+		&i.LeaseID,
+		&i.LeasedAt,
+		&i.LeaseExpiresAt,
 	)
 	return i, err
 }
@@ -179,6 +194,8 @@ SET
 WHERE worker_tasks.id = $1
   AND worker_tasks.worker_id = $2
   AND worker_tasks.status IN ('queued', 'running')
+  AND worker_tasks.lease_id = $5
+  AND (worker_tasks.lease_expires_at IS NULL OR worker_tasks.lease_expires_at >= NOW())
   AND EXISTS (
       SELECT 1 FROM workflow_runs r
       WHERE r.id = worker_tasks.run_id
@@ -189,7 +206,7 @@ WHERE worker_tasks.id = $1
       WHERE sr.id = worker_tasks.step_run_id
         AND sr.revision = worker_tasks.revision
   )
-RETURNING worker_tasks.id, worker_tasks.worker_id, worker_tasks.run_id, worker_tasks.step_run_id, worker_tasks.step_key, worker_tasks.task_type, worker_tasks.status, worker_tasks.payload, worker_tasks.stdout, worker_tasks.stderr, worker_tasks.result, worker_tasks.created_at, worker_tasks.updated_at, worker_tasks.revision, worker_tasks.attempt
+RETURNING worker_tasks.id, worker_tasks.worker_id, worker_tasks.run_id, worker_tasks.step_run_id, worker_tasks.step_key, worker_tasks.task_type, worker_tasks.status, worker_tasks.payload, worker_tasks.stdout, worker_tasks.stderr, worker_tasks.result, worker_tasks.created_at, worker_tasks.updated_at, worker_tasks.revision, worker_tasks.attempt, worker_tasks.lease_id, worker_tasks.leased_at, worker_tasks.lease_expires_at
 `
 
 type CompleteWorkerTaskParams struct {
@@ -197,6 +214,7 @@ type CompleteWorkerTaskParams struct {
 	WorkerID int64
 	Status   string
 	Result   []byte
+	LeaseID  string
 }
 
 func (q *Queries) CompleteWorkerTask(ctx context.Context, arg CompleteWorkerTaskParams) (WorkerTask, error) {
@@ -205,6 +223,7 @@ func (q *Queries) CompleteWorkerTask(ctx context.Context, arg CompleteWorkerTask
 		arg.WorkerID,
 		arg.Status,
 		arg.Result,
+		arg.LeaseID,
 	)
 	var i WorkerTask
 	err := row.Scan(
@@ -223,8 +242,62 @@ func (q *Queries) CompleteWorkerTask(ctx context.Context, arg CompleteWorkerTask
 		&i.UpdatedAt,
 		&i.Revision,
 		&i.Attempt,
+		&i.LeaseID,
+		&i.LeasedAt,
+		&i.LeaseExpiresAt,
 	)
 	return i, err
+}
+
+const countActiveWorkerStepLeases = `-- name: CountActiveWorkerStepLeases :one
+SELECT COUNT(*)::bigint AS cnt
+FROM worker_tasks
+WHERE worker_id = $1
+  AND status = 'running'
+  AND lease_expires_at IS NOT NULL
+  AND lease_expires_at > NOW()
+`
+
+func (q *Queries) CountActiveWorkerStepLeases(ctx context.Context, workerID int64) (int64, error) {
+	row := q.db.QueryRow(ctx, countActiveWorkerStepLeases, workerID)
+	var cnt int64
+	err := row.Scan(&cnt)
+	return cnt, err
+}
+
+const countActiveWorkerStepLeasesByWorkerIDs = `-- name: CountActiveWorkerStepLeasesByWorkerIDs :many
+SELECT worker_id, COUNT(*)::bigint AS cnt
+FROM worker_tasks
+WHERE worker_id = ANY($1::bigint[])
+  AND status = 'running'
+  AND lease_expires_at IS NOT NULL
+  AND lease_expires_at > NOW()
+GROUP BY worker_id
+`
+
+type CountActiveWorkerStepLeasesByWorkerIDsRow struct {
+	WorkerID int64
+	Cnt      int64
+}
+
+func (q *Queries) CountActiveWorkerStepLeasesByWorkerIDs(ctx context.Context, dollar_1 []int64) ([]CountActiveWorkerStepLeasesByWorkerIDsRow, error) {
+	rows, err := q.db.Query(ctx, countActiveWorkerStepLeasesByWorkerIDs, dollar_1)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []CountActiveWorkerStepLeasesByWorkerIDsRow{}
+	for rows.Next() {
+		var i CountActiveWorkerStepLeasesByWorkerIDsRow
+		if err := rows.Scan(&i.WorkerID, &i.Cnt); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const createWorkerTask = `-- name: CreateWorkerTask :one
@@ -244,7 +317,7 @@ SELECT
 FROM workers w
 WHERE w.id = $1
   AND w.revoked = FALSE
-RETURNING id, worker_id, run_id, step_run_id, step_key, task_type, status, payload, stdout, stderr, result, created_at, updated_at, revision, attempt
+RETURNING id, worker_id, run_id, step_run_id, step_key, task_type, status, payload, stdout, stderr, result, created_at, updated_at, revision, attempt, lease_id, leased_at, lease_expires_at
 `
 
 type CreateWorkerTaskParams struct {
@@ -286,12 +359,15 @@ func (q *Queries) CreateWorkerTask(ctx context.Context, arg CreateWorkerTaskPara
 		&i.UpdatedAt,
 		&i.Revision,
 		&i.Attempt,
+		&i.LeaseID,
+		&i.LeasedAt,
+		&i.LeaseExpiresAt,
 	)
 	return i, err
 }
 
 const getWorkerTaskByID = `-- name: GetWorkerTaskByID :one
-SELECT id, worker_id, run_id, step_run_id, step_key, task_type, status, payload, stdout, stderr, result, created_at, updated_at, revision, attempt
+SELECT id, worker_id, run_id, step_run_id, step_key, task_type, status, payload, stdout, stderr, result, created_at, updated_at, revision, attempt, lease_id, leased_at, lease_expires_at
 FROM worker_tasks
 WHERE id = $1 AND worker_id = $2
 `
@@ -320,12 +396,15 @@ func (q *Queries) GetWorkerTaskByID(ctx context.Context, arg GetWorkerTaskByIDPa
 		&i.UpdatedAt,
 		&i.Revision,
 		&i.Attempt,
+		&i.LeaseID,
+		&i.LeasedAt,
+		&i.LeaseExpiresAt,
 	)
 	return i, err
 }
 
 const getWorkerTaskByIDForUpdate = `-- name: GetWorkerTaskByIDForUpdate :one
-SELECT id, worker_id, run_id, step_run_id, step_key, task_type, status, payload, stdout, stderr, result, created_at, updated_at, revision, attempt
+SELECT id, worker_id, run_id, step_run_id, step_key, task_type, status, payload, stdout, stderr, result, created_at, updated_at, revision, attempt, lease_id, leased_at, lease_expires_at
 FROM worker_tasks
 WHERE id = $1 AND worker_id = $2
 FOR UPDATE
@@ -355,6 +434,91 @@ func (q *Queries) GetWorkerTaskByIDForUpdate(ctx context.Context, arg GetWorkerT
 		&i.UpdatedAt,
 		&i.Revision,
 		&i.Attempt,
+		&i.LeaseID,
+		&i.LeasedAt,
+		&i.LeaseExpiresAt,
 	)
 	return i, err
+}
+
+const reapExpiredWorkerTaskLeases = `-- name: ReapExpiredWorkerTaskLeases :many
+UPDATE worker_tasks
+SET
+    status = 'failed',
+    result = $1,
+    updated_at = NOW()
+WHERE status = 'running'
+  AND lease_expires_at IS NOT NULL
+  AND lease_expires_at < NOW()
+RETURNING id, worker_id, run_id, step_run_id, step_key, task_type, status, payload, stdout, stderr, result, created_at, updated_at, revision, attempt, lease_id, leased_at, lease_expires_at
+`
+
+func (q *Queries) ReapExpiredWorkerTaskLeases(ctx context.Context, result []byte) ([]WorkerTask, error) {
+	rows, err := q.db.Query(ctx, reapExpiredWorkerTaskLeases, result)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []WorkerTask{}
+	for rows.Next() {
+		var i WorkerTask
+		if err := rows.Scan(
+			&i.ID,
+			&i.WorkerID,
+			&i.RunID,
+			&i.StepRunID,
+			&i.StepKey,
+			&i.TaskType,
+			&i.Status,
+			&i.Payload,
+			&i.Stdout,
+			&i.Stderr,
+			&i.Result,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.Revision,
+			&i.Attempt,
+			&i.LeaseID,
+			&i.LeasedAt,
+			&i.LeaseExpiresAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const renewWorkerTaskLease = `-- name: RenewWorkerTaskLease :execrows
+UPDATE worker_tasks
+SET
+    lease_expires_at = $3,
+    updated_at = NOW()
+WHERE id = $1
+  AND worker_id = $2
+  AND status = 'running'
+  AND ($4 = '' OR lease_id = $4)
+`
+
+type RenewWorkerTaskLeaseParams struct {
+	ID             int64
+	WorkerID       int64
+	LeaseExpiresAt *time.Time
+	Column4        any
+}
+
+func (q *Queries) RenewWorkerTaskLease(ctx context.Context, arg RenewWorkerTaskLeaseParams) (int64, error) {
+	result, err := q.db.Exec(ctx, renewWorkerTaskLease,
+		arg.ID,
+		arg.WorkerID,
+		arg.LeaseExpiresAt,
+		arg.Column4,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }

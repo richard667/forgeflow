@@ -5,6 +5,7 @@ import { Layout } from './components/Layout'
 import { AgentListPage } from './pages/AgentListPage'
 import { AssistantPage } from './pages/AssistantPage'
 import { LoginPage } from './pages/LoginPage'
+import { ProjectsPage } from './pages/ProjectsPage'
 import { RunDetailPage } from './pages/RunDetailPage'
 import { RunHistoryPage } from './pages/RunHistoryPage'
 import { SkillListPage } from './pages/SkillListPage'
@@ -57,6 +58,7 @@ export function App() {
           }
         >
           <Route index element={<Navigate to="/workflows" replace />} />
+          <Route path="projects" element={<ProjectsPage />} />
           <Route path="workflows" element={<WorkflowListPage />} />
           <Route path="workflows/:id" element={<WorkflowEditorPage />} />
           <Route path="workers" element={<WorkerListPage />} />

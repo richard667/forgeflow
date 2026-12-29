@@ -17,6 +17,7 @@ import (
 	assistanthandler "github.com/richard667/forgeflow/handler/assistant"
 	authhandler "github.com/richard667/forgeflow/handler/auth"
 	healthhandler "github.com/richard667/forgeflow/handler/health"
+	projecthandler "github.com/richard667/forgeflow/handler/project"
 	runhandler "github.com/richard667/forgeflow/handler/run"
 	skillhandler "github.com/richard667/forgeflow/handler/skill"
 	userhandler "github.com/richard667/forgeflow/handler/user"
@@ -63,8 +64,7 @@ func main() {
 	}
 	seedCancel()
 
-	// 服务启动恢复：在同一事务内清理重启瞬间滞留的孤儿任务、步骤与实例；若此时 DB 暂不可用，不阻塞 /healthz 启动，
-	// 但 runService 会在恢复成功前拒绝 Worker 领取新任务并在 DB 恢复后自动重试恢复（R04 / R40 / Spec 001 E1）。
+	// 服务启动恢复：在同一事务内清理重启瞬间滞留的孤儿步骤任务、控制任务与实例。
 	recoverCtx, recoverCancel := context.WithTimeout(ctx, 5*time.Second)
 	if err := service.Get().Run.RecoverOnStartup(recoverCtx); err != nil {
 		logger.Warn(ctx, "recover orphan runs on startup deferred until database is ready", zap.Error(err))
@@ -88,6 +88,7 @@ func main() {
 	healthhandler.RegisterRoutes(router)
 	authhandler.RegisterRoutes(router)
 	userhandler.RegisterRoutes(router)
+	projecthandler.RegisterRoutes(router)
 	skillhandler.RegisterRoutes(router)
 	workerhandler.RegisterRoutes(router)
 	agenthandler.RegisterRoutes(router)
@@ -96,16 +97,23 @@ func main() {
 	runhandler.RegisterRoutes(router)
 	webuihandler.RegisterRoutes(router)
 
-	// 可选启用内置本地 Worker：自动发现本机安装的 CLI（claude/codex/opencode/gemini）并保持心跳在线；
-	// 纳入 workerWg 并在优雅关闭时先行等待其终止子进程与还原 Skill Overlay（F07）。
-	workerCtx, workerCancel := context.WithCancel(ctx)
-	defer workerCancel()
-	var workerWg sync.WaitGroup
+	// 后台后台协程统一由 bgCtx + bgWg 托管，优雅关闭时收敛退出（RFC 001 租约回收 + 内置本地 Worker）。
+	bgCtx, bgCancel := context.WithCancel(ctx)
+	defer bgCancel()
+	var bgWg sync.WaitGroup
+
+	// 启动任务租约过期回收协程（每 15s 扫描 worker_tasks 与 worker_control_tasks）。
+	bgWg.Add(1)
+	go func() {
+		defer bgWg.Done()
+		runLeaseReaper(bgCtx, cfg.Worker.LeaseReapInterval())
+	}()
+
 	if cfg.Worker.IsBuiltinLocalEnabled() {
-		workerWg.Add(1)
+		bgWg.Add(1)
 		go func() {
-			defer workerWg.Done()
-			startBuiltinLocalHeartbeat(workerCtx, cfg)
+			defer bgWg.Done()
+			startBuiltinLocalHeartbeat(bgCtx, cfg)
 		}()
 	}
 
@@ -132,7 +140,7 @@ func main() {
 
 	select {
 	case err := <-errCh:
-		workerCancel()
+		bgCancel()
 		if err != nil {
 			logger.Error(ctx, "http server exited unexpectedly", zap.Error(err))
 		}
@@ -141,17 +149,16 @@ func main() {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.Server.ShutdownTimeout())
 		defer cancel()
 
-		// F07: 先取消内置本地 Worker 并等待子进程清理与 Overlay 还原（带超时上限），再关闭 HTTP 服务与 Run 引擎。
-		workerCancel()
-		workerDone := make(chan struct{})
+		bgCancel()
+		bgDone := make(chan struct{})
 		go func() {
-			workerWg.Wait()
-			close(workerDone)
+			bgWg.Wait()
+			close(bgDone)
 		}()
 		select {
-		case <-workerDone:
+		case <-bgDone:
 		case <-shutdownCtx.Done():
-			logger.Warn(shutdownCtx, "builtin local worker shutdown timed out")
+			logger.Warn(shutdownCtx, "background worker/reaper shutdown timed out")
 		}
 
 		if err := srv.Shutdown(shutdownCtx); err != nil {
@@ -162,15 +169,34 @@ func main() {
 	wg.Wait()
 }
 
-func startBuiltinLocalHeartbeat(ctx context.Context, cfg *config.Config) {
-	customSpecs := make([]discovery.CustomSpec, 0, len(cfg.Worker.CustomCLIs))
-	for _, c := range cfg.Worker.CustomCLIs {
-		customSpecs = append(customSpecs, discovery.CustomSpec{
-			CLIType:       c.CLIType,
-			BinaryPath:    c.BinaryPath,
-			CustomCommand: c.CustomCommand,
-		})
+func runLeaseReaper(ctx context.Context, interval time.Duration) {
+	if interval <= 0 {
+		interval = 15 * time.Second
 	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			reapCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			if n, err := service.Get().Run.ReapExpiredStepTaskLeases(reapCtx); err != nil {
+				logger.Warn(reapCtx, "reap expired step task leases failed", zap.Error(err))
+			} else if n > 0 {
+				logger.Warn(reapCtx, "reaped expired step task leases", zap.Int("count", n))
+			}
+			if n, err := service.Get().Worker.ReapExpiredControlTaskLeases(reapCtx); err != nil {
+				logger.Warn(reapCtx, "reap expired control task leases failed", zap.Error(err))
+			} else if n > 0 {
+				logger.Warn(reapCtx, "reaped expired control task leases", zap.Int("count", n))
+			}
+			cancel()
+		}
+	}
+}
+
+func startBuiltinLocalHeartbeat(ctx context.Context, cfg *config.Config) {
 	hostInfo := discovery.HostInfo()
 	labels := []string{"local"}
 	if osName, ok := hostInfo["os"].(string); ok && osName != "" {
@@ -180,17 +206,24 @@ func startBuiltinLocalHeartbeat(ctx context.Context, cfg *config.Config) {
 		labels = append(labels, arch)
 	}
 
-	runtimes := discovery.Discover(ctx, customSpecs)
+	maxConc := cfg.Worker.EffectiveMaxConcurrency()
+	runtimes := discovery.Discover(ctx)
 	regCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	res, err := service.Get().Worker.EnsureBuiltinLocal(regCtx, "local-builtin", cfg.Worker.WorkRoot, labels, hostInfo, runtimes)
+	res, err := service.Get().Worker.EnsureBuiltinLocal(
+		regCtx, "local-builtin", cfg.Worker.WorkRoot, cfg.Worker.AllowedRoots, maxConc, labels, hostInfo, runtimes,
+	)
 	cancel()
 	if err != nil {
 		logger.Warn(ctx, "register builtin local worker failed", zap.Error(err))
 		return
 	}
-	logger.Info(ctx, "builtin local worker online", zap.Int64("worker_id", res.WorkerID), zap.Int("runtimes", len(runtimes)))
+	logger.Info(ctx, "builtin local worker online",
+		zap.Int64("worker_id", res.WorkerID),
+		zap.Int("runtimes", len(runtimes)),
+		zap.Strings("allowed_roots", res.Worker.AllowedRoots),
+		zap.Int("max_concurrency", res.Worker.MaxConcurrency),
+	)
 
-	// 启动内置本地 Worker 的长轮询任务执行循环，使绑定本地节点的工作流开箱即用。
 	localAddr := cfg.Server.Addr
 	if len(localAddr) > 0 && localAddr[0] == ':' {
 		localAddr = "http://127.0.0.1" + localAddr
@@ -198,11 +231,12 @@ func startBuiltinLocalHeartbeat(ctx context.Context, cfg *config.Config) {
 		localAddr = "http://" + localAddr
 	}
 	runner := &workerclient.Runner{
-		ServerURL:   localAddr,
-		WorkerID:    res.WorkerID,
-		WorkerToken: res.WorkerToken,
-		WorkRoot:    cfg.Worker.WorkRoot,
-		CustomSpecs: customSpecs,
+		ServerURL:      localAddr,
+		WorkerID:       res.WorkerID,
+		WorkerToken:    res.WorkerToken,
+		WorkRoot:       res.Worker.WorkRoot,
+		AllowedRoots:   res.Worker.AllowedRoots,
+		MaxConcurrency: res.Worker.MaxConcurrency,
 	}
 	var pollWg sync.WaitGroup
 	pollWg.Add(1)
@@ -220,13 +254,15 @@ func startBuiltinLocalHeartbeat(ctx context.Context, cfg *config.Config) {
 			return
 		case <-ticker.C:
 			hbCtx, hbCancel := context.WithTimeout(ctx, 5*time.Second)
-			latest := discovery.Discover(hbCtx, customSpecs)
+			latest := discovery.Discover(hbCtx)
+			lbls := labels
 			_, hbErr := service.Get().Worker.Heartbeat(hbCtx, workersvc.HeartbeatInput{
-				WorkerID: res.WorkerID,
-				Labels:   labels,
-				HostInfo: hostInfo,
-				WorkRoot: cfg.Worker.WorkRoot,
-				Runtimes: latest,
+				WorkerID:       res.WorkerID,
+				Labels:         &lbls,
+				HostInfo:       hostInfo,
+				WorkRoot:       res.Worker.WorkRoot,
+				MaxConcurrency: &maxConc,
+				Runtimes:       latest,
 			})
 			hbCancel()
 			if hbErr != nil {

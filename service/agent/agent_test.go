@@ -1,96 +1,69 @@
 package agent
 
-import (
-	"strings"
-	"testing"
-)
+import "testing"
 
-func TestValidateCLIAgentFields(t *testing.T) {
-	wid := int64(7)
+func TestValidateFields_DecoupledAndExtraArgsDenylist(t *testing.T) {
+	wid := int64(3)
+	badWID := int64(0)
+
 	cases := []struct {
 		name           string
 		agentName      string
-		bindingMode    string
-		workerID       *int64
+		pinnedWorkerID *int64
 		cliType        string
-		permissionMode string
+		permMode       string
+		extraArgs      []string
 		wantErr        bool
 	}{
 		{
-			name:           "valid pinned",
-			agentName:      "Mac Claude",
-			bindingMode:    "pinned",
-			workerID:       &wid,
+			name:           "cross-worker reusable agent with nil pinned_worker_id",
+			agentName:      "Go Coder",
+			pinnedWorkerID: nil,
 			cliType:        "claude",
-			permissionMode: "write_paths",
+			permMode:       "write_paths",
+			extraArgs:      []string{"--model", "sonnet"},
+			wantErr:        false,
 		},
 		{
-			name:           "empty binding_mode defaults to pinned",
-			agentName:      "Default Pinned Codex",
-			bindingMode:    "",
-			workerID:       &wid,
+			name:           "optionally pinned agent",
+			agentName:      "Mac Codex",
+			pinnedWorkerID: &wid,
 			cliType:        "codex",
-			permissionMode: "readonly",
-		},
-		{
-			name:           "pinned missing worker_id",
-			agentName:      "Broken Pinned",
-			bindingMode:    "pinned",
-			workerID:       nil,
-			cliType:        "claude",
-			permissionMode: "write_paths",
-			wantErr:        true,
-		},
-		{
-			name:           "dynamic binding_mode rejected",
-			agentName:      "Rejected Dynamic",
-			bindingMode:    "dynamic",
-			workerID:       nil,
-			cliType:        "claude",
-			permissionMode: "write_paths",
-			wantErr:        true,
-		},
-		{
-			name:           "invalid permission mode",
-			agentName:      "Bad Perm",
-			bindingMode:    "pinned",
-			workerID:       &wid,
-			cliType:        "claude",
-			permissionMode: "god_mode",
-			wantErr:        true,
-		},
-		{
-			name:           "F17/R57 60 chinese chars allowed",
-			agentName:      strings.Repeat("代", 60),
-			bindingMode:    "pinned",
-			workerID:       &wid,
-			cliType:        "claude",
-			permissionMode: "write_paths",
+			permMode:       "readonly",
 			wantErr:        false,
 		},
 		{
-			name:           "F17/R57 128 chinese chars allowed",
-			agentName:      strings.Repeat("代", 128),
-			bindingMode:    "pinned",
-			workerID:       &wid,
+			name:           "non-positive pinned_worker_id rejected",
+			agentName:      "Bad Pinned",
+			pinnedWorkerID: &badWID,
 			cliType:        "claude",
-			permissionMode: "write_paths",
-			wantErr:        false,
+			wantErr:        true,
 		},
 		{
-			name:           "F17/R57 129 chinese chars rejected",
-			agentName:      strings.Repeat("代", 129),
-			bindingMode:    "pinned",
-			workerID:       &wid,
-			cliType:        "claude",
-			permissionMode: "write_paths",
-			wantErr:        true,
+			name:      "unsupported custom cli_type rejected",
+			agentName: "Custom CLI",
+			cliType:   "my-custom-cli",
+			wantErr:   true,
+		},
+		{
+			name:      "forbidden extra_args rejected",
+			agentName: "Unsafe Agent",
+			cliType:   "claude",
+			extraArgs: []string{"--dangerously-skip-permissions"},
+			wantErr:   true,
+		},
+		{
+			name:      "invalid permission_mode rejected",
+			agentName: "Bad Perm",
+			cliType:   "gemini",
+			permMode:  "root_shell",
+			wantErr:   true,
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := validateFields(tc.agentName, tc.bindingMode, tc.workerID, tc.cliType, nil, tc.permissionMode, nil)
+			_, err := validateFields(tc.agentName, tc.pinnedWorkerID, tc.cliType, nil, tc.permMode, tc.extraArgs)
 			if tc.wantErr && err == nil {
 				t.Fatalf("expected error, got nil")
 			}

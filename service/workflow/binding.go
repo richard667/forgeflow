@@ -84,8 +84,6 @@ func ResolveBindingsFromDAL(ctx context.Context, workerID *int64, raw json.RawMe
 				}
 				return nil, gErr
 			}
-			var nodeLabels []string
-			_ = json.Unmarshal(a.NodeLabels, &nodeLabels)
 			var extraArgs []string
 			_ = json.Unmarshal(a.ExtraArgs, &extraArgs)
 
@@ -109,10 +107,8 @@ func ResolveBindingsFromDAL(ctx context.Context, workerID *int64, raw json.RawMe
 			return &ir.MaterializedAgentProfile{
 				Key:            a.Key,
 				Name:           a.Name,
-				BindingMode:    a.BindingMode,
-				WorkerID:       a.WorkerID,
+				PinnedWorkerID: a.PinnedWorkerID,
 				CLIType:        a.CliType,
-				NodeLabels:     nodeLabels,
 				AgentsMD:       a.AgentsMd,
 				SystemPrompt:   a.SystemPrompt,
 				PermissionMode: a.PermissionMode,

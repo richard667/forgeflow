@@ -204,7 +204,7 @@ INSERT INTO workflow_runs (
 ) VALUES (
     $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12
 )
-RETURNING id, workflow_id, workflow_version, status, trigger_type, triggered_by, params, started_at, finished_at, created_at, definition_snapshot, workspace_dir, outputs, error_message, worker_id, workspace_mode, triggered_by_user_id
+RETURNING id, workflow_id, workflow_version, status, trigger_type, triggered_by, params, started_at, finished_at, created_at, definition_snapshot, workspace_dir, outputs, error_message, worker_id, workspace_mode, triggered_by_user_id, project_id
 `
 
 type CreateRunParams struct {
@@ -256,6 +256,7 @@ func (q *Queries) CreateRun(ctx context.Context, arg CreateRunParams) (WorkflowR
 		&i.WorkerID,
 		&i.WorkspaceMode,
 		&i.TriggeredByUserID,
+		&i.ProjectID,
 	)
 	return i, err
 }
@@ -463,7 +464,7 @@ func (q *Queries) GetMaxChatTurn(ctx context.Context, arg GetMaxChatTurnParams) 
 }
 
 const getRunByID = `-- name: GetRunByID :one
-SELECT id, workflow_id, workflow_version, status, trigger_type, triggered_by, params, started_at, finished_at, created_at, definition_snapshot, workspace_dir, outputs, error_message, worker_id, workspace_mode, triggered_by_user_id
+SELECT id, workflow_id, workflow_version, status, trigger_type, triggered_by, params, started_at, finished_at, created_at, definition_snapshot, workspace_dir, outputs, error_message, worker_id, workspace_mode, triggered_by_user_id, project_id
 FROM workflow_runs
 WHERE id = $1
 `
@@ -489,12 +490,13 @@ func (q *Queries) GetRunByID(ctx context.Context, id int64) (WorkflowRun, error)
 		&i.WorkerID,
 		&i.WorkspaceMode,
 		&i.TriggeredByUserID,
+		&i.ProjectID,
 	)
 	return i, err
 }
 
 const getRunByIDForUpdate = `-- name: GetRunByIDForUpdate :one
-SELECT id, workflow_id, workflow_version, status, trigger_type, triggered_by, params, started_at, finished_at, created_at, definition_snapshot, workspace_dir, outputs, error_message, worker_id, workspace_mode, triggered_by_user_id
+SELECT id, workflow_id, workflow_version, status, trigger_type, triggered_by, params, started_at, finished_at, created_at, definition_snapshot, workspace_dir, outputs, error_message, worker_id, workspace_mode, triggered_by_user_id, project_id
 FROM workflow_runs
 WHERE id = $1
 FOR UPDATE
@@ -521,6 +523,7 @@ func (q *Queries) GetRunByIDForUpdate(ctx context.Context, id int64) (WorkflowRu
 		&i.WorkerID,
 		&i.WorkspaceMode,
 		&i.TriggeredByUserID,
+		&i.ProjectID,
 	)
 	return i, err
 }
@@ -807,7 +810,7 @@ SET
     finished_at = COALESCE($6, finished_at)
 WHERE id = $1
   AND status NOT IN (4, 5, 6)
-RETURNING id, workflow_id, workflow_version, status, trigger_type, triggered_by, params, started_at, finished_at, created_at, definition_snapshot, workspace_dir, outputs, error_message, worker_id, workspace_mode, triggered_by_user_id
+RETURNING id, workflow_id, workflow_version, status, trigger_type, triggered_by, params, started_at, finished_at, created_at, definition_snapshot, workspace_dir, outputs, error_message, worker_id, workspace_mode, triggered_by_user_id, project_id
 `
 
 type UpdateRunStateParams struct {
@@ -847,6 +850,7 @@ func (q *Queries) UpdateRunState(ctx context.Context, arg UpdateRunStateParams) 
 		&i.WorkerID,
 		&i.WorkspaceMode,
 		&i.TriggeredByUserID,
+		&i.ProjectID,
 	)
 	return i, err
 }
