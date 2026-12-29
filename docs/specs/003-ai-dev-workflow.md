@@ -20,6 +20,12 @@ Implemented
 ## Goal
 基于 forgeflow 统一状态机，把“需求多轮对话写 Spec → 独立 Spec 评审（可打回接着聊）→ 并行编写开发/测试方案 → 双外部 Harness 并行编写业务代码与测试代码 → 汇聚部署测试”固化为确定性、可审计、可恢复的端到端 AI 研发契约。
 
+## Invariants
+- **I1**: 真实 `api_key` / 平台密钥绝不落盘到 `definition_snapshot`、工作区文件、CLI 进程环境变量、启动参数、日志或错误响应中。
+- **I2**: `push_back` 仅原子重置目标 `chat` 节点及其依赖下游的修订与状态，绝不取消或破坏无依赖关系的独立并行分支，并立即取消被重置下游的旧修订在途协程以防死锁。
+- **I3**: 评审门禁（`on_reject` / `fail_on_reject`）要求 `approved` 为严格 JSON 布尔值，非法或非布尔值绝不放行下游。
+- **I4**: Worker 临时注入的 `Skills`/`AGENTS.md` 清理时按精确增量记录与备份还原，绝不误删仓库原有文件。
+
 ## Behavior
 
 ### 一、LLM 与 Hugging Face 模型连接契约
@@ -35,11 +41,12 @@ Implemented
 
 - **B3**: `type = "chat"` 节点启动时，初始修订号为 `revision = 1`，使用 `with.model_ref`、`with.system_prompt` 与可选 `with.initial_prompt` 生成首轮 AI 引导回复（可通过 B6 查询，服务重启后不丢失），随后将该 `StepRun` 置为 `waiting_input` 并按 [002-workflow-execution.md](002-workflow-execution.md) B5 的并发等待规则更新 `Run` 状态。
 - **B4**: `POST /api/v1/runs/:id/steps/:step_key/messages`（需 Bearer JWT）向处于 `waiting_input` 的 `chat` 节点提交用户消息 `{ "content": "..." }`：
+  - 该同步接口豁免较短的全局 HTTP `WriteTimeout`/`RequestTimeout`（按推理超时控制），并关联所属 Run 的取消信号。
   - 节点临时进入 `running`，将完整历史对话（包含历史评审打回注入的反馈）连同本条消息发送至目标模型，记录该轮用户消息与 AI 回复后回到 `waiting_input`（服务重启后仍可通过 B6 完整读取）。
   - 返回 HTTP `200`，响应 `data` 包含 `turn`（轮次）、`revision`（当前修订号）、`assistant_message`、`ready_to_complete`（bool，AI 是否判定需求已清晰并提议定稿）以及当 `ready_to_complete = true` 时的 `draft_spec`（Markdown 草案）。
   - 若本次同步模型调用失败或超时（见 E3），不得写入失败消息，节点与 `Run` 必须回退保持 `waiting_input`，允许用户直接重试发送。
-- **B5**: **双向定稿**：无论 AI 是否已提议定稿，用户在任意 `waiting_input` 轮次均可调用 `POST /api/v1/runs/:id/steps/:step_key/confirm`（需 Bearer JWT，可选携带人工微调后的 `spec_content`）：
-  - 最终 Spec 内容按以下优先级确定：① 请求体提供非空 `spec_content` 时直接采用；② 否则若当前修订最新轮次已生成 `draft_spec` 时直接采用；③ 否则基于全部历史对话调用 `with.model_ref` 汇总生成最终 Spec（若该次模型调用失败则按 E3 返回错误，节点与 `Run` 保持 `waiting_input`）。
+- **B5**: **双向定稿**：无论 AI 是否已提议定稿，用户在任意 `waiting_input` 轮次均可调用 `POST /api/v1/runs/:id/steps/:step_key/confirm`（需 Bearer JWT，豁免短全局 HTTP 超时，可选携带人工微调后的 `spec_content`）：
+  - 最终 Spec 内容按以下优先级确定：① 请求体提供非空 `spec_content` 时直接采用；② 否则仅当**当前修订最新一轮 assistant 回复**已生成 `draft_spec`（`ready_to_complete = true`）时直接采用（若用户后续又追问且最新轮次未给出新草案，严禁误用早期轮次的过期旧草案）；③ 否则基于全部历史对话调用 `with.model_ref` 汇总生成最终 Spec（若该次模型调用失败则按 E3 返回错误，节点与 `Run` 保持 `waiting_input`）。
   - 服务将最终 Spec 写入 `with.output_file`（如 `artifacts/spec.md`），按 [002-workflow-execution.md](002-workflow-execution.md) B3 校验并发布 `outputs`，将节点置为 `succeeded`，恢复 `Run` 为 `running` 并触发下游节点；返回 HTTP `200`，响应 `data` 包含 `step_key`、`revision`、`status`（`"succeeded"`）及已发布的 `outputs`。
 - **B6**: `GET /api/v1/runs/:id/steps/:step_key/messages`（需 Bearer JWT）按时间正序返回该步骤全部历史对话消息（每条含 `revision`、`turn`、`role`、`content`、`created_at`）。
 
@@ -49,31 +56,42 @@ Implemented
   - 当 `with.output_format = "json"` 时，校验返回为合法 JSON 并按 `outputs`（`from = "json"`）提取字段（如 `$.approved`、`$.comments`）。
   - 当声明 `with.output_file` 时，将文档落盘至对应路径（如 `artifacts/dev_plan.md`、`artifacts/test_plan.md`）并按 `outputs`（`from = "file"`）发布。
   - 多个并行 `agent` 节点彼此上下文完全隔离，不共享会话历史。
-- **B8**: **Spec Review 自动打回续聊（`push_back`）与独立门禁**：当 `agent` 节点声明了 `with.on_reject`（`{ "target_step_key": "...", "max_revisions": int }`，默认 `max_revisions = 3`）且评审输出判定 `approved == false` 时（注：`revision` 从 `1` 开始计数，`max_revisions` 表示包含首版在内的最大总修订版数，例如 `max_revisions = 3` 最多允许被打回 2 次）：
-  - 若当前 `revision < max_revisions`：将目标 `chat` 节点的修订号递增为 `revision + 1`，**保留该 `chat` 节点原有全部对话历史**，向对话中追加一条 `role = "review_feedback"` 的评审意见消息，并尝试由 AI 基于评审意见生成一条新的澄清追问（若该次自动追问调用失败，仍保留 `review_feedback` 消息不中断流程）；随后将目标 `chat` 节点置为 `waiting_input` 并按 [002-workflow-execution.md](002-workflow-execution.md) B5 更新 `Run` 状态，同时将目标节点受影响的下游节点重置为 `pending`（历史修订轮次的评审记录与日志保留可查）。用户可直接通过 B4 接着与 AI 对话完善需求并经 B5 重新定稿。
-  - 若未配置 `with.on_reject` 但声明了 `with.fail_on_reject = true`（适用于从仓库文件开始的独立 Spec 评审门禁节点）且评审输出判定 `approved == false`（或缺少布尔 `approved`）时，评审步骤置为 `failed` 并记录评审意见，阻断下游节点。
+- **B8**: **Spec Review 自动打回续聊（`push_back`）与独立门禁**：当 `agent` 节点声明了 `with.on_reject`（`{ "target_step_key": "...", "max_revisions": int }`，默认 `max_revisions = 3`）或 `with.fail_on_reject = true` 时，其 JSON 输出中的 `approved` 字段必须为严格布尔类型（缺失或为字符串 `"false"` 等非布尔值时按 E5 判定评审节点 `failed` 并阻断下游）：
+  - 当配置 `with.on_reject` 且 `approved == false`（注：`revision` 从 `1` 开始计数，`max_revisions` 表示包含首版在内的最大总修订版数，例如 `max_revisions = 3` 最多允许被打回 2 次）：若当前 `revision < max_revisions`，在事务内原子将目标 `chat` 节点的修订号递增为 `revision + 1`、**保留该 `chat` 节点原有全部对话历史**、向对话中追加一条 `role = "review_feedback"` 的评审意见消息，并尝试由 AI 基于评审意见生成一条新的澄清追问（若该次自动追问调用失败，仍保留 `review_feedback` 消息不中断流程）；随后将目标 `chat` 节点置为 `waiting_input` 并按 [002-workflow-execution.md](002-workflow-execution.md) B5 更新 `Run` 状态，同时**仅将目标节点受影响的依赖下游节点重置为 `pending` 并立即取消其旧修订在途协程**（不得取消或重置无依赖关系的独立并行分支，历史修订轮次的评审记录与日志保留可查）。用户可直接通过 B4 接着与 AI 对话完善需求并经 B5 重新定稿。
+  - 若未配置 `with.on_reject` 但声明了 `with.fail_on_reject = true`（适用于从仓库文件开始的独立 Spec 评审门禁节点）且评审输出判定 `approved == false` 时，评审步骤置为 `failed` 并记录评审意见，阻断下游节点。
 
 ### 四、节点 3：`harness`（外部 Coding Agent 读 Spec 写业务代码与测试代码）
 
 - **B9**: `type = "harness"` 节点驱动外部 Coding Agent CLI（`with.provider` 指定主执行器，如 `claude`、`codex`、`opencode`；可选 `with.fallback` 指定失败降级列表）：
-  - 读取 `with.input_files`（如 `spec.md`、`dev_plan.md` 或 `test_plan.md`）与 `with.prompt`，在受控工作目录中运行外部 CLI，直接编写业务代码或编写测试用例与测试代码。
-  - 若配置 `with.write_paths`（目录前缀白名单），节点结束前校验所有新增/修改文件均位于白名单范围内；并行运行的多个 `harness` 节点必须各自声明互不重叠的 `write_paths`（若任一方未声明 `write_paths` 视为全工作区可写，同样判定重叠），否则按 E1 拒绝。
+  - 若模板绑定了 `worker_id`（即使未声明 `agent_ref`），同样派发至目标 Worker 执行并透传 `fallback` 列表。
+  - 读取 `with.input_files`（如 `spec.md`、`dev_plan.md` 或 `test_plan.md`；声明的输入文件缺失时明确失败）与 `with.prompt`，在受控工作目录中运行外部 CLI，直接编写业务代码或编写测试用例与测试代码；超时或取消时立即终止整个子进程组。
+  - 若配置 `with.write_paths`（目录前缀白名单），节点结束前校验所有新增/修改/删除文件均位于白名单范围内；并行运行的多个 `harness` 节点必须各自声明互不重叠的 `write_paths`（若任一方未声明 `write_paths` 视为全工作区可写，同样判定重叠），否则按 E1 拒绝。
   - 节点内置暴露 `builtin` 输出字段 `changed_files` 与 `exit_code`，配合 [002-workflow-execution.md](002-workflow-execution.md) B3 的 `from = "builtin"` 规则发布；成功退出且通过白名单校验后置为 `succeeded`，并按 [002-workflow-execution.md](002-workflow-execution.md) B6 解锁下游汇聚的 `command` 部署测试节点。
-- **B10**: **密钥隔离保证**：当 `harness` 节点通过 `with.model_ref` 接入 LLM 或 Hugging Face 模型时，`api_key_env` 对应的真实密钥值不得出现在外部 CLI 进程的环境变量、启动参数、工作区文件、节点日志（`GET .../logs`）及错误响应中，且不同 CLI 与模型协议（如 `claude` 搭配 OpenAI 协议的 Hugging Face 模型）均可在密钥隔离前提下透明完成调用。
+- **B10**: **密钥隔离保证**：当 `harness` 节点通过 `with.model_ref` 接入 LLM 或 Hugging Face 模型时，`api_key_env` 对应的真实密钥值及平台敏感环境变量均自动剥离，不得出现在外部 CLI 进程的环境变量、启动参数、工作区文件、节点日志（`GET .../logs`）及错误响应中，且不同 CLI 与模型协议（如 `claude` 搭配 OpenAI 协议的 Hugging Face 模型，含工具定义/调用/结果桥接）均可在密钥隔离前提下透明完成调用。
 
 ### 五、独立 CLI Agent 与 AI 小助手双模式编排及按次隔离注入
 
 - **B11**: 工作流 AI 节点（`chat`、`agent`、`harness`）支持通过 `with.agent_ref` 引用 [004-agent-management.md](004-agent-management.md) 中的独立 CLI Agent，且 `chat`/`agent` 节点支持通过 `with.assistant_ref` 引用 [006-ai-assistant.md](006-ai-assistant.md) 中的 AI 小助手（此时可省略 `with.model_ref` 与 `with.system_prompt`）；同一 Agent、小助手及同类步骤允许在单条工作流中任意重复使用。发布为 `active` 或触发 Run 时必须校验：所有 `agent_ref`/`assistant_ref` 均存在；当存在 `agent_ref` 时模板必须绑定 `worker_id` 且目标 Worker 满足每个引用 CLI Agent 的绑定条件（目标 Worker 与引用 CLI Agent 绑定的 `worker_id` 一致且具备对应的可用 `cli_type`），否则按 E1 返回 `400`。触发 Run 时将引用的 CLI Agent（含绑定的 `Skills`、`AGENTS.md`、`system_prompt`、`permission_mode`、`extra_args`）及 AI 小助手非敏感配置物化锁定进本次 Run 快照（严禁在快照中存明文 `api_key`）。
-- **B12**: **按次隔离注入与 `chat` 双模式执行**：Worker 执行 CLI Agent 步骤时，将快照中的 `Skills`（写入 `.claude/skills/<key>/` 与 `.agents/skills/<key>/`）、`AGENTS.md` 与 `system_prompt` 临时物化到本次任务工作区，任务结束后自动清理平台注入文件，不污染代码仓库与宿主机全局目录。`chat` 节点引用 `with.assistant_ref` 时由 Server 直接调用 AI 小助手 LLM 端点（自动注入其 `system_prompt` 与绑定 `Skills`）；引用 `with.agent_ref` 时由绑定 Worker 执行对应 CLI（优先使用该步骤持久化的原生 `session_id` 续接会话，不支持或失败时自动回退为完整历史对话上下文拼接），对外保持 B4–B6 对话与双向定稿契约一致。
+- **B12**: **按次隔离注入与 `chat` 双模式执行**：Worker 执行 CLI Agent 步骤时，先将服务端下发的上游归档输入文件（如隔离模式下的定稿 Spec）同步至工作区，再将快照中的 `Skills`（写入 `.claude/skills/<key>/` 与 `.agents/skills/<key>/`）、`AGENTS.md` 与 `system_prompt` 临时物化到本次任务工作区，并精确记录新建目录与既有文件备份；任务结束后按记录自动清理与还原，绝不污染或误删代码仓库原有文件与宿主机全局目录。`chat` 节点引用 `with.assistant_ref` 时由 Server 直接调用 AI 小助手 LLM 端点（自动注入其 `system_prompt` 与绑定 `Skills`）；引用 `with.agent_ref` 时由绑定 Worker 执行对应 CLI（优先使用该步骤持久化的原生 `session_id` 续接会话，不支持或失败时自动回退为完整历史对话上下文拼接），对外保持 B4–B6 对话与双向定稿契约一致。
 
 ## Errors
-- **E1**: 违反 B1-B2（引用未声明 `model_ref`、不支持的 `provider`、在 `definition` 中明文写入 `api_key`、`on_reject.target_step_key` 非上游 `chat` 节点、并行 `harness` 节点 `write_paths` 重叠或缺少节点必填 `with` 字段）时，发布为 `active` 或触发 Run 被拒绝，返回 HTTP `400` 及业务错误码 `100400`。
+
+### 校验与入参错误（Validation）
+- **E1**: 违反 B1–B2、B9、B11（引用未声明 `model_ref`、不支持的 `provider`、在 `definition` 中明文写入 `api_key`、`on_reject.target_step_key` 非上游 `chat` 节点、并行 `harness` 节点 `write_paths` 重叠、引用不存在的 `agent_ref`/`assistant_ref`、绑定 Worker 不满足 CLI Agent 条件或缺少节点必填 `with` 字段）时，发布为 `active` 或触发 Run 被拒绝，返回 HTTP `400` 及业务错误码 `100400`。
+
+### 运行时、状态与并发错误（Runtime）
 - **E2**: 运行期 `api_key_env` 指定的环境变量缺失或为空时，节点置为 `failed` 并记录脱敏错误原因（严禁打印密钥内容）。
 - **E3**: LLM / Hugging Face 接口返回 4xx/5xx、限流（429）或超时时，按 `retry` 对瞬时错误（429/5xx/网络超时）重试；耗尽后后台节点（`agent` / `harness` / `chat` 启动首轮）置为 `failed`；同步对话与定稿接口（`POST .../messages` 与需调用模型的 `POST .../confirm`）返回 HTTP `504`（`100504`）或 HTTP `503`（`100503`），且节点与 `Run` 必须保持 `waiting_input` 不丢弃既有对话状态。
 - **E4**: 对非 `chat` 节点、未处于 `waiting_input` 的步骤或已终态的 Run 调用 `messages` / `confirm` 时，返回 HTTP `409`（`100409`）且不修改状态；Run 或 Step 不存在返回 HTTP `404`（`100404`）；未携带有效 Bearer JWT 返回 HTTP `401`（`100401`）。
-- **E5**: `agent` 节点声明 `output_format = "json"` 但模型输出非合法 JSON 或缺少 `outputs` 所需 JSONPath 时，按 `retry` 重试，耗尽后置为 `failed`。
+- **E5**: `agent` 节点声明 `output_format = "json"` 但模型输出非合法 JSON、缺少 `outputs` 所需 JSONPath、或评审门禁节点（`on_reject`/`fail_on_reject`）的 `approved` 非严格布尔类型时，按 `retry` 重试，耗尽后置为 `failed` 并阻断下游。
 - **E6**: `review_spec` 触发 `push_back` 且已达到 `max_revisions` 上限时，不再回退，评审节点置为 `failed` 并记录 `max_revisions_exceeded`，阻断下游。
-- **E7**: `harness` 节点指定的外部 CLI 不可用且所有 `fallback` 均失败、修改文件超出 `write_paths` 白名单、执行超时或非零退出时，终止子进程组、记录 `exit_code` 与 stderr 摘要并将节点置为 `failed`。
+- **E7**: `harness` 节点指定的外部 CLI 不可用且所有 `fallback` 均失败、声明的 `input_files` 缺失、修改或删除文件超出 `write_paths` 白名单、执行超时或非零退出时，立即终止子进程组、记录 `exit_code` 与 stderr 摘要并将节点置为 `failed`。
+
+### 明确不支持 / Must Not
+- 严禁在 `definition` 或 Run `definition_snapshot` 中存储明文 `api_key`。
+- 严禁评审节点对非布尔 `approved`（如字符串 `"false"`）按通过放行。
+- 严禁 `chat` 空 `confirm` 复用后续追问之前的过期旧 `draft_spec`。
+- 严禁 `push_back` 误杀与目标 `chat` 无依赖关系的独立并行步骤。
 
 ## Examples
 
@@ -278,6 +296,9 @@ Implemented
 ## Conformance
 - [ai_dev_workflow_test.go](../../conformance/spec003_ai_dev_workflow/ai_dev_workflow_test.go)
 
-## Related Specs
-- [001-workflow-api.md](001-workflow-api.md)
-- [002-workflow-execution.md](002-workflow-execution.md)
+## Related Docs
+- Related Specs:
+  - [001-workflow-api.md](001-workflow-api.md)
+  - [002-workflow-execution.md](002-workflow-execution.md)
+  - [004-agent-management.md](004-agent-management.md)
+  - [006-ai-assistant.md](006-ai-assistant.md)

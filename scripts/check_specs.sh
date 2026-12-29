@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# 校验 docs/specs/ 与 conformance/ 的一一对应关系、条目编号引用以及 README.md 索引一致性。
+# 校验 docs/specs/ 与 conformance/ 的一一对应关系、Spec 结构完整性、
+# 基于 Go AST 的 B*/E* 双向引用覆盖以及 README.md 索引一致性。
 # 用法：
 #   ./scripts/check_specs.sh        # 只读校验（CI 使用）
 #   ./scripts/check_specs.sh --fix  # 重新生成 docs/specs/README.md 并校验
@@ -18,8 +19,13 @@ fi
 
 errors=0
 
-tmp_readme="$(mktemp)"
-trap 'rm -f "$tmp_readme"' EXIT
+tmp_dir="$(mktemp -d)"
+trap 'rm -rf "$tmp_dir"' EXIT
+tmp_readme="$tmp_dir/README.md"
+ast_bin="$tmp_dir/check_specs_ast"
+
+# 编译零依赖 Go AST 校验器（仅依赖 Go 标准库，彻底排除注释、字符串与空赋值绕过）
+(cd "$ROOT_DIR" && go build -o "$ast_bin" ./scripts/check_specs_ast)
 
 cat >"$tmp_readme" <<'EOF'
 # Specs Index
@@ -30,13 +36,7 @@ cat >"$tmp_readme" <<'EOF'
 |---|---|---|
 EOF
 
-# 0. 禁止 conformance 中使用 `_ = ... spec:` 形式的无执行占位赋值（F20 / R44）
-if grep -rnE '^[[:space:]]*_[[:space:]]*=.*spec:' "$CONF_DIR" --include='*_test.go' >&2; then
-  echo "ERROR: placeholder '_ = ... spec:' assignments are forbidden in conformance/" >&2
-  errors=$((errors + 1))
-fi
-
-# 1. 遍历所有 spec 文件：生成索引行 + 校验映射与编号引用
+# 1. 遍历所有 spec 文件：校验必填结构、生成索引行、校验映射与 AST 双向编号覆盖
 for spec_file in "$SPECS_DIR"/[0-9][0-9][0-9]-*.md; do
   [ -e "$spec_file" ] || continue
   base="$(basename "$spec_file" .md)"
@@ -51,6 +51,18 @@ for spec_file in "$SPECS_DIR"/[0-9][0-9][0-9]-*.md; do
 
   printf '| [%s](%s.md) | %s | %s |\n' "$num" "$base" "$title" "$status" >>"$tmp_readme"
 
+  # 1a. 校验 Spec 模板必备章节与 Errors 静态/运行时分段
+  for heading in "## Status" "## Scope" "## Goal" "## Behavior" "## Errors" "## Examples" "## Conformance"; do
+    if ! grep -qx "$heading" "$spec_file"; then
+      echo "ERROR: $base.md missing required section '$heading'" >&2
+      errors=$((errors + 1))
+    fi
+  done
+  if ! grep -q '^### 校验与入参错误' "$spec_file" || ! grep -q '^### 运行时' "$spec_file"; then
+    echo "ERROR: $base.md ## Errors must separate '### 校验与入参错误' and '### 运行时...' subsections" >&2
+    errors=$((errors + 1))
+  fi
+
   if [ "$status" = "Not implemented" ]; then
     if ! printf '%s\n' "$conf_section" | grep -q 'none yet'; then
       echo "ERROR: $base.md has Status 'Not implemented' but ## Conformance does not say 'none yet'" >&2
@@ -59,7 +71,7 @@ for spec_file in "$SPECS_DIR"/[0-9][0-9][0-9]-*.md; do
     continue
   fi
 
-  # 非 Not implemented：校验 conformance 目录或显式路径存在，并校验显式引用的路径均有效
+  # 1b. 非 Not implemented：校验 conformance 目录或显式路径存在，并校验显式引用的路径均有效
   target_conf=""
   if [ -d "$expected_conf_dir" ]; then
     target_conf="$expected_conf_dir"
@@ -79,35 +91,26 @@ for spec_file in "$SPECS_DIR"/[0-9][0-9][0-9]-*.md; do
     continue
   fi
 
-  # 校验每条 B*/E* 编号在真实执行的 TestSpecNNN_ 函数名或表驱动 spec: "ID" 行中至少被引用一次
+  # 1c. 通过 Go AST 提取真实执行的 TestSpecNNN_ 函数名与表驱动 spec: "ID"
+  if ! ref_ids="$("$ast_bin" -num "$num" -target "$target_conf")"; then
+    errors=$((errors + 1))
+    continue
+  fi
+
   ids="$(grep -oE '\*\*[BE][0-9]+\*\*' "$spec_file" | tr -d '*' | sort -u || true)"
   for id in $ids; do
-    if ! grep -rqE "(^func[[:space:]]+TestSpec${num}_([A-Za-z0-9]+_)*${id}(_|\()|^[[:space:]]*[^/_].*spec:[[:space:]]*\"${id}\")" "$target_conf" --include='*_test.go'; then
-      echo "ERROR: $base.md defines $id but no conformance test in $target_conf references it" >&2
+    if ! printf '%s\n' "$ref_ids" | grep -qx "$id"; then
+      echo "ERROR: $base.md defines $id but no conformance test in $target_conf references it (AST check)" >&2
       errors=$((errors + 1))
     fi
   done
 
-  # 反向编号校验：conformance 中 TestSpecNNN_... 或 spec: "ID" 引用的 B*/E* 编号必须存在于本 spec 中（R44）
-  if [ -d "$target_conf" ]; then
-    ref_ids="$(
-      {
-        grep -rhE "^func[[:space:]]+TestSpec${num}_" "$target_conf" --include='*_test.go' \
-          | sed -E "s/^func[[:space:]]+TestSpec${num}_([A-Za-z0-9_]+)\(.*/\1/" \
-          | tr '_' '\n' \
-          | grep -E '^[BE][0-9]+$' || true
-        grep -rhE '^[[:space:]]*[^/_].*spec:[[:space:]]*"[BE][0-9]+"' "$target_conf" --include='*_test.go' \
-          | grep -oE 'spec:[[:space:]]*"[BE][0-9]+"' \
-          | grep -oE '[BE][0-9]+' || true
-      } | sort -u
-    )"
-    for rid in $ref_ids; do
-      if ! printf '%s\n' "$ids" | grep -qx "$rid"; then
-        echo "ERROR: $target_conf references unknown spec ID $rid not defined in $base.md" >&2
-        errors=$((errors + 1))
-      fi
-    done
-  fi
+  for rid in $ref_ids; do
+    if ! printf '%s\n' "$ids" | grep -qx "$rid"; then
+      echo "ERROR: $target_conf references unknown spec ID $rid not defined in $base.md (AST check)" >&2
+      errors=$((errors + 1))
+    fi
+  done
 done
 
 # 2. 反向校验：每个 conformance/specNNN_* 必须有对应 spec

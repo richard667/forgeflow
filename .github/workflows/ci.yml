@@ -3,8 +3,12 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "docs/rfcs/**"
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review, labeled]
+    paths-ignore:
+      - "docs/rfcs/**"
   workflow_dispatch:
 
 concurrency:
