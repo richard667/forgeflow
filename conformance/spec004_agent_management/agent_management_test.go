@@ -564,13 +564,70 @@ func TestSpec004_B2_B3_DualChannelConcurrencyLeasesAndReaper(t *testing.T) {
 	var enrolled enrollResp
 	harness.MustDecodeJSON(t, raw, &enrolled)
 
-	// Create and activate a 1-step command workflow bound to this worker, then trigger TWO runs
-	wfBody, _ := json.Marshal(map[string]any{
-		"key":            "lease-cmd-wf",
-		"name":           "Lease Test Workflow",
+	// Register a Project bound to this worker (answering control channel fs_resolve_repo once), then create & activate a 1-step command workflow with default_project_id and trigger TWO runs
+	ctrlDone := make(chan error, 1)
+	go func() {
+		pollURL := fmt.Sprintf("/api/v1/workers/%d/poll", enrolled.Data.WorkerID)
+		stCtrl, _, rCtrl := srv.DoJSON(t, http.MethodPost, pollURL, enrolled.Data.WorkerToken, []byte(`{"channel":"control","timeout_sec":10}`))
+		if stCtrl != http.StatusOK {
+			ctrlDone <- fmt.Errorf("poll control status=%d body=%s", stCtrl, string(rCtrl))
+			return
+		}
+		var pr struct {
+			Data struct {
+				ControlTask *struct {
+					ID      int64  `json:"id"`
+					Kind    string `json:"kind"`
+					LeaseID string `json:"lease_id"`
+				} `json:"control_task"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(rCtrl, &pr); err != nil || pr.Data.ControlTask == nil {
+			ctrlDone <- fmt.Errorf("missing control_task: %s", string(rCtrl))
+			return
+		}
+		compURL := fmt.Sprintf("/api/v1/workers/%d/control-tasks/%d/complete", enrolled.Data.WorkerID, pr.Data.ControlTask.ID)
+		compBody, _ := json.Marshal(map[string]any{
+			"status":   "succeeded",
+			"lease_id": pr.Data.ControlTask.LeaseID,
+			"result": map[string]any{
+				"normalized_repo_path": "/tmp/lease-code/repo",
+				"exists_dir":           true,
+				"in_allowed_roots":     true,
+			},
+		})
+		stComp, _, rComp := srv.DoJSON(t, http.MethodPost, compURL, enrolled.Data.WorkerToken, compBody)
+		if stComp != http.StatusOK {
+			ctrlDone <- fmt.Errorf("complete control status=%d body=%s", stComp, string(rComp))
+			return
+		}
+		ctrlDone <- nil
+	}()
+
+	projBody, _ := json.Marshal(map[string]any{
+		"name":           "Lease Test Repo",
 		"worker_id":      enrolled.Data.WorkerID,
-		"workspace_path": "/tmp/lease-code/repo",
+		"repo_path":      "/tmp/lease-code/repo",
 		"workspace_mode": "isolated_copy",
+	})
+	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/projects", userToken, projBody)
+	if err := <-ctrlDone; err != nil {
+		t.Fatalf("mock worker control channel failed: %v", err)
+	}
+	if st != http.StatusCreated {
+		t.Fatalf("create project expected 201, got %d body=%s", st, string(raw))
+	}
+	var projResp struct {
+		Data struct {
+			ID int64 `json:"id"`
+		} `json:"data"`
+	}
+	harness.MustDecodeJSON(t, raw, &projResp)
+
+	wfBody, _ := json.Marshal(map[string]any{
+		"key":                "lease-cmd-wf",
+		"name":               "Lease Test Workflow",
+		"default_project_id": projResp.Data.ID,
 		"definition": map[string]any{
 			"schema_version": "v1",
 			"steps": []map[string]any{
@@ -591,12 +648,10 @@ func TestSpec004_B2_B3_DualChannelConcurrencyLeasesAndReaper(t *testing.T) {
 	harness.MustDecodeJSON(t, raw, &wfResp)
 
 	actBody, _ := json.Marshal(map[string]any{
-		"name":           "Lease Test Workflow",
-		"status":         "active",
-		"worker_id":      enrolled.Data.WorkerID,
-		"workspace_path": "/tmp/lease-code/repo",
-		"workspace_mode": "isolated_copy",
-		"definition":     wfResp.Data.Definition,
+		"name":               "Lease Test Workflow",
+		"status":             "active",
+		"default_project_id": projResp.Data.ID,
+		"definition":         wfResp.Data.Definition,
 	})
 	st, _, raw = srv.DoJSON(t, http.MethodPut, fmt.Sprintf("/api/v1/workflows/%d", wfResp.Data.ID), userToken, actBody)
 	if st != http.StatusOK {

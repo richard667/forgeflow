@@ -16,15 +16,17 @@ const (
 	CodePayloadTooLarge    = 100413
 	CodeTooManyRequests    = 100429
 	CodeInternal           = 100500
+	CodeBadGateway         = 100502
 	CodeServiceUnavailable = 100503
 	CodeGatewayTimeout     = 100504
 )
 
-// Error 表示携带业务错误码与对应 HTTP 状态码的领域错误。
+// Error 表示携带业务错误码、对应 HTTP 状态码与可选结构化详情的领域错误。
 type Error struct {
 	Code       int
 	HTTPStatus int
 	Message    string
+	Data       any
 	Err        error
 }
 
@@ -79,9 +81,24 @@ func Conflict(msg string) *Error {
 	return New(CodeConflict, http.StatusConflict, msg)
 }
 
+// ConflictWithData 返回附带结构化冲突详情（如 merge_conflict / blocking_files）的 409 错误。
+func ConflictWithData(msg string, data any) *Error {
+	return &Error{Code: CodeConflict, HTTPStatus: http.StatusConflict, Message: msg, Data: data}
+}
+
 // PayloadTooLarge 返回请求体或产物大小超出上限错误（HTTP 413）。
 func PayloadTooLarge(msg string) *Error {
 	return New(CodePayloadTooLarge, http.StatusRequestEntityTooLarge, msg)
+}
+
+// PayloadTooLargeWithData 返回附带摘要数据（如超限 diff_stat）的 413 错误。
+func PayloadTooLargeWithData(msg string, data any) *Error {
+	return &Error{Code: CodePayloadTooLarge, HTTPStatus: http.StatusRequestEntityTooLarge, Message: msg, Data: data}
+}
+
+// BadGateway 返回上游执行或远端 Git 推送失败错误（HTTP 502）。
+func BadGateway(msg string, err error) *Error {
+	return Wrap(CodeBadGateway, http.StatusBadGateway, msg, err)
 }
 
 // ServiceUnavailable 返回服务未就绪或上游不可用错误。

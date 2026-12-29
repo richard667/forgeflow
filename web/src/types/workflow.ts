@@ -1,10 +1,11 @@
 export type WorkflowStatus = 'draft' | 'active' | 'archived'
-export type StepType = 'chat' | 'agent' | 'harness' | 'command' | 'approval'
+export type StepType = 'agent' | 'command' | 'approval'
 export type ModelProvider = 'openai_compatible' | 'anthropic' | 'huggingface'
-export type HarnessProvider = 'claude' | 'codex' | 'opencode' | 'gemini'
 export type StandardCLIType = 'claude' | 'codex' | 'opencode' | 'gemini'
 export type WorkspaceMode = 'in_place' | 'isolated_copy' | 'git_worktree'
 export type AgentPermissionMode = 'readonly' | 'write_paths' | 'full_auto'
+export type ApprovalDecision = 'approve' | 'reject' | 'retry'
+export type DeliveryStatus = 'none' | 'pending' | 'pushed' | 'merged' | 'discarded'
 export type UserRole = 'admin' | 'member'
 
 // === 团队成员与认证（RFC 004 / Spec 001） ===
@@ -196,7 +197,7 @@ export interface AgentUpsertPayload {
   extra_args: string[]
 }
 
-// === 独立 AI 小助手（Spec 006） ===
+// === 独立 AI 小助手（Spec 006，将在阶段四改造为单实例 CLI 模式） ===
 export interface AssistantDTO {
   id: number
   key: string
@@ -285,16 +286,7 @@ export interface AssistantMessageDTO {
   created_at: string
 }
 
-// === Workflow & Run ===
-export interface ModelConfig {
-  provider: ModelProvider
-  model: string
-  base_url?: string
-  api_key_env?: string
-  temperature?: number
-  max_tokens?: number
-}
-
+// === 纯流程 3 节点 Workflow & Run（RFC 003 / Spec 001–003） ===
 export interface RetryPolicy {
   limit: number
   interval_sec: number
@@ -305,14 +297,9 @@ export interface OutputSpec {
   path: string
 }
 
-export interface OnRejectConfig {
+export interface OnRejectRetryConfig {
   target_step_key: string
-  max_revisions?: number
-}
-
-export interface HarnessFallback {
-  provider: HarnessProvider
-  model_ref?: string
+  max_retries?: number
 }
 
 export interface StepDef {
@@ -332,9 +319,7 @@ export interface UILayout {
 
 export interface WorkflowDefinition {
   schema_version?: string
-  workspace?: string
   params?: Record<string, unknown>
-  models?: Record<string, ModelConfig>
   steps: StepDef[]
   outputs?: Record<string, string>
   ui_layout?: UILayout
@@ -348,9 +333,7 @@ export interface WorkflowDTO {
   status: WorkflowStatus
   definition: WorkflowDefinition
   version: number
-  worker_id?: number | null
-  workspace_path?: string
-  workspace_mode?: WorkspaceMode
+  default_project_id?: number | null
   created_by: string
   created_at: string
   updated_at: string
@@ -362,6 +345,13 @@ export interface RunSummary {
   workflow_key: string
   workflow_name: string
   workflow_version: number
+  project_id?: number | null
+  project_key: string
+  project_name: string
+  spec_path?: string
+  workspace_mode: WorkspaceMode | string
+  branch_name?: string
+  delivery_status: DeliveryStatus | string
   status: string
   trigger_type: string
   triggered_by: string
@@ -377,9 +367,16 @@ export interface StepRunDetail {
   status: string
   revision: number
   attempt: number
+  base_commit?: string
+  commit_sha?: string
   exit_code?: number
   outputs: Record<string, unknown>
   error_message?: string
+  show_git_diff?: boolean
+  review_files?: string[]
+  approved_by_user_id?: number | null
+  approved_by?: string
+  approval_comment?: string
   started_at?: string
   finished_at?: string
 }
@@ -389,7 +386,23 @@ export interface RunDetail {
   workflow_id: number
   workflow_version: number
   status: string
+  project_id?: number | null
+  project_key: string
+  project_name: string
+  spec_path?: string
+  workspace_mode: WorkspaceMode | string
+  branch_name?: string
+  base_branch?: string
+  base_commit?: string
+  head_commit?: string
+  delivery_status: DeliveryStatus | string
+  merged_target_branch?: string
+  merge_commit_sha?: string
+  merged_at?: string
+  merged_by?: string
+  diff_stat?: string
   trigger_type: string
+  triggered_by_user_id?: number | null
   triggered_by: string
   params: Record<string, unknown>
   outputs: Record<string, unknown>
@@ -417,27 +430,66 @@ export interface StepLogsDetail {
   finished_at?: string
 }
 
-export interface ChatMessageDetail {
-  revision: number
-  turn: number
-  role: 'assistant' | 'user' | 'review_feedback' | string
-  content: string
-  ready_to_complete?: boolean
-  draft_spec?: string
+export interface StepEventDetail {
+  seq: number
+  event_type: 'thinking' | 'tool_call' | 'tool_result' | 'file_change' | 'status' | string
+  payload: Record<string, unknown>
   created_at: string
 }
 
-export interface ChatReplyDetail {
-  turn: number
-  revision: number
-  assistant_message: string
-  ready_to_complete: boolean
-  draft_spec?: string
-}
-
-export interface ChatConfirmDetail {
+export interface StepEventsResult {
+  run_id: number
   step_key: string
   revision: number
-  status: string
-  outputs: Record<string, unknown>
+  attempt: number
+  items: StepEventDetail[]
+}
+
+export interface RunDiffResult {
+  branch_name: string
+  base_branch: string
+  base_commit: string
+  head_commit: string
+  delivery_status: DeliveryStatus | string
+  diff_stat: string
+  diff_patch: string
+  truncated: boolean
+}
+
+export interface PushRunResult {
+  branch_name: string
+  remote: string
+  delivery_status: DeliveryStatus | string
+  head_commit: string
+}
+
+export interface MergeRunResult {
+  branch_name: string
+  target_branch: string
+  merge_commit_sha: string
+  merged_at?: string
+  merged_by: string
+  delivery_status: DeliveryStatus | string
+}
+
+export interface DiscardRunResult {
+  branch_name: string
+  delivery_status: DeliveryStatus | string
+}
+
+export interface MergeConflictData {
+  reason?:
+    | 'merge_conflict'
+    | 'not_fast_forward'
+    | 'worktree_dirty'
+    | 'untracked_blocking_files'
+    | 'target_checked_out_elsewhere'
+    | 'target_branch_moved'
+    | string
+  conflicted_files?: string[]
+  blocking_files?: string[]
+  dirty_files?: string[]
+  checked_out_worktree?: string
+  branch_name?: string
+  target_branch?: string
 }

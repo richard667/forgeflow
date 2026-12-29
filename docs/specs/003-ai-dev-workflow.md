@@ -1,7 +1,7 @@
 # Spec: 统一 CLI Agent 工作流节点执行与隔离注入契约
 
 ## Status
-Partially implemented (待按 RFC 001/003 落地)
+Implemented
 
 ## Scope
 本 spec 在 [002-workflow-execution.md](002-workflow-execution.md) 定义的三节点基础格式与执行内核之上，定义工作流中 **统一 `type = "agent"` 节点** 的完整可观察行为契约，覆盖：

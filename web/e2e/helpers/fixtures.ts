@@ -1,3 +1,6 @@
+import { execFileSync } from 'node:child_process'
+import fs from 'node:fs'
+import path from 'node:path'
 import { test as base, expect, type Page } from '@playwright/test'
 
 export const MOCK_LLM_BASE_URL = `http://127.0.0.1:${process.env.E2E_LLM_PORT || 18089}/v1`
@@ -24,15 +27,97 @@ export async function getAuthToken(page: Page): Promise<string> {
   return token
 }
 
+export async function apiEnsureGitProject(
+  page: Page,
+  name = 'E2E 主测试仓库',
+): Promise<{ id: number; key: string; name: string; repoDir: string; workerId: number }> {
+  const token = await getAuthToken(page)
+
+  // Check if project with same name already exists
+  const projListResp = await page.request.get('/api/v1/projects', {
+    headers: { Authorization: `Bearer ${token}` },
+  })
+  expect(projListResp.ok(), `GET /api/v1/projects failed: ${projListResp.status()}`).toBeTruthy()
+  const projListJson = (await projListResp.json()) as {
+    data: { items: Array<{ id: number; key: string; name: string; repo_path: string; worker_id: number }> }
+  }
+  const existing = (projListJson.data.items || []).find((p) => p.name === name)
+  if (existing) {
+    return {
+      id: existing.id,
+      key: existing.key,
+      name: existing.name,
+      repoDir: existing.repo_path,
+      workerId: existing.worker_id,
+    }
+  }
+
+  // Locate local-builtin worker and its allowed_roots[0]
+  const wResp = await page.request.get('/api/v1/workers', {
+    headers: { Authorization: `Bearer ${token}` },
+  })
+  expect(wResp.ok(), `GET /api/v1/workers failed: ${wResp.status()}`).toBeTruthy()
+  const wJson = (await wResp.json()) as {
+    data: { items: Array<{ id: number; is_builtin: boolean; allowed_roots: string[] }> }
+  }
+  const builtin = (wJson.data.items || []).find((w) => w.is_builtin)
+  expect(builtin, 'Expected local-builtin worker').toBeTruthy()
+  expect(builtin!.allowed_roots.length, 'Expected builtin worker allowed_roots').toBeGreaterThan(0)
+
+  const repoDir = path.join(builtin!.allowed_roots[0], `e2e-proj-${Date.now()}-${Math.floor(Math.random() * 1000)}`)
+  fs.mkdirSync(path.join(repoDir, 'docs', 'specs'), { recursive: true })
+  execFileSync('git', ['-C', repoDir, 'init', '-b', 'main'])
+  fs.writeFileSync(path.join(repoDir, 'README.md'), '# E2E Git Project\n', 'utf8')
+  fs.writeFileSync(
+    path.join(repoDir, 'docs', 'specs', '001-e2e-feature.md'),
+    '# Spec 001: E2E Feature\n\nVerify Stage 3 workflow delivery.\n',
+    'utf8',
+  )
+  execFileSync('git', ['-C', repoDir, 'add', '.'])
+  execFileSync('git', ['-C', repoDir, 'commit', '-m', 'init e2e repo'], {
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'E2E',
+      GIT_AUTHOR_EMAIL: 'e2e@forgeflow.local',
+      GIT_COMMITTER_NAME: 'E2E',
+      GIT_COMMITTER_EMAIL: 'e2e@forgeflow.local',
+    },
+  })
+
+  const createResp = await page.request.post('/api/v1/projects', {
+    headers: { Authorization: `Bearer ${token}` },
+    data: {
+      name,
+      worker_id: builtin!.id,
+      repo_path: repoDir,
+      default_branch: 'main',
+      spec_dir: 'docs/specs',
+      workspace_mode: 'git_worktree',
+    },
+  })
+  expect(
+    createResp.ok(),
+    `POST /api/v1/projects failed: ${createResp.status()} ${await createResp.text()}`,
+  ).toBeTruthy()
+  const created = (await createResp.json()) as {
+    data: { id: number; key: string; name: string; repo_path: string; worker_id: number }
+  }
+  return {
+    id: created.data.id,
+    key: created.data.key,
+    name: created.data.name,
+    repoDir: created.data.repo_path,
+    workerId: created.data.worker_id,
+  }
+}
+
 export async function apiCreateWorkflow(
   page: Page,
   payload: {
     name: string
     description?: string
     definition?: Record<string, unknown>
-    worker_id?: number | null
-    workspace_path?: string
-    workspace_mode?: string
+    default_project_id?: number | null
   },
 ): Promise<{ id: number; key: string; name: string; version: number }> {
   const token = await getAuthToken(page)
@@ -42,9 +127,7 @@ export async function apiCreateWorkflow(
       name: payload.name,
       description: payload.description || 'e2e seeded workflow',
       definition: payload.definition || {},
-      ...(payload.worker_id !== undefined ? { worker_id: payload.worker_id } : {}),
-      ...(payload.workspace_path !== undefined ? { workspace_path: payload.workspace_path } : {}),
-      ...(payload.workspace_mode !== undefined ? { workspace_mode: payload.workspace_mode } : {}),
+      ...(payload.default_project_id !== undefined ? { default_project_id: payload.default_project_id } : {}),
     },
   })
   expect(resp.ok(), `POST /api/v1/workflows failed: ${resp.status()} ${await resp.text()}`).toBeTruthy()
@@ -158,7 +241,6 @@ export const test = base.extend({
     page.on('console', (msg) => {
       if (msg.type() === 'error') {
         const text = msg.text()
-        // Ignore expected HTTP 400/401/409/404 browser resource logs triggered by negative-path assertions
         if (text.includes('Failed to load resource: the server responded with a status of')) {
           return
         }
@@ -171,7 +253,6 @@ export const test = base.extend({
 
     await use(page)
 
-    // R43: 自动执行测试计划声明的全局横向视口溢出检查
     if (!page.isClosed() && page.url().startsWith('http')) {
       await assertNoHorizontalOverflow(page)
     }

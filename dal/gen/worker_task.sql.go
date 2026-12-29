@@ -143,8 +143,8 @@ WHERE id = (
     WHERE wt.worker_id = $1
       AND wt.status = 'queued'
       AND w.revoked = FALSE
-      AND r.status IN (1, 2, 3, 7)
-      AND sr.status IN (1, 2, 7)
+      AND r.status IN (1, 2, 3)
+      AND sr.status IN (1, 2)
       AND sr.revision = wt.revision
     ORDER BY wt.id ASC
     LIMIT 1
@@ -199,7 +199,7 @@ WHERE worker_tasks.id = $1
   AND EXISTS (
       SELECT 1 FROM workflow_runs r
       WHERE r.id = worker_tasks.run_id
-        AND r.status IN (1, 2, 3, 7)
+        AND r.status IN (1, 2, 3)
   )
   AND EXISTS (
       SELECT 1 FROM workflow_step_runs sr

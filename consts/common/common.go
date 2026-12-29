@@ -29,3 +29,13 @@ func Fail(requestID string, code int, message string) Response {
 		RequestID: requestID,
 	}
 }
+
+// FailWithData 构造附带结构化错误详情（如 merge_conflict / diff_stat）的错误响应体。
+func FailWithData(requestID string, code int, message string, data any) Response {
+	return Response{
+		Code:      code,
+		Message:   message,
+		RequestID: requestID,
+		Data:      data,
+	}
+}

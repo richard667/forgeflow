@@ -9,7 +9,9 @@ import (
 	"mime"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -24,13 +26,19 @@ import (
 	"github.com/richard667/forgeflow/dal/gen"
 	"github.com/richard667/forgeflow/logger"
 	"github.com/richard667/forgeflow/service/ir"
+	workersvc "github.com/richard667/forgeflow/service/worker"
 	wfsvc "github.com/richard667/forgeflow/service/workflow"
+	"github.com/richard667/forgeflow/utils"
 	"go.uber.org/zap"
 )
 
-// CreateRunInput 定义触发 Workflow 执行实例的输入参数。
+// CreateRunInput 定义触发工作流执行实例的输入参数（Spec 002 B4）。
 type CreateRunInput struct {
 	WorkflowID        int64
+	ProjectID         *int64
+	SpecPath          string
+	BaseBranch        string
+	WorkspaceMode     string
 	TriggerType       consts.TriggerType
 	TriggeredBy       string
 	TriggeredByUserID *int64
@@ -38,16 +46,20 @@ type CreateRunInput struct {
 	ExpectedVersion   *int32
 }
 
-// StepRunDetail 表示单个步骤实例的领域模型。
+// StepRunDetail 表示单个步骤实例的领域模型（Spec 002 B7）。
 type StepRunDetail struct {
 	StepKey          string         `json:"step_key"`
 	Type             string         `json:"type"`
 	Status           string         `json:"status"`
 	Revision         int32          `json:"revision"`
 	Attempt          int32          `json:"attempt"`
+	BaseCommit       string         `json:"base_commit,omitempty"`
+	CommitSHA        string         `json:"commit_sha,omitempty"`
 	ExitCode         *int32         `json:"exit_code,omitempty"`
 	Outputs          map[string]any `json:"outputs"`
 	ErrorMessage     *string        `json:"error_message,omitempty"`
+	ShowGitDiff      bool           `json:"show_git_diff"`
+	ReviewFiles      []string       `json:"review_files"`
 	ApprovedByUserID *int64         `json:"approved_by_user_id,omitempty"`
 	ApprovedBy       string         `json:"approved_by,omitempty"`
 	ApprovalComment  string         `json:"approval_comment,omitempty"`
@@ -55,12 +67,27 @@ type StepRunDetail struct {
 	FinishedAt       *time.Time     `json:"finished_at,omitempty"`
 }
 
-// RunDetail 表示执行实例完整详情的领域模型。
+// RunDetail 表示执行实例完整详情的领域模型（Spec 002 B7）。
 type RunDetail struct {
 	ID                 int64           `json:"id"`
 	WorkflowID         int64           `json:"workflow_id"`
 	WorkflowVersion    int32           `json:"workflow_version"`
 	Status             string          `json:"status"`
+	ProjectID          *int64          `json:"project_id,omitempty"`
+	ProjectKey         string          `json:"project_key"`
+	ProjectName        string          `json:"project_name"`
+	SpecPath           string          `json:"spec_path,omitempty"`
+	WorkspaceMode      string          `json:"workspace_mode"`
+	BranchName         string          `json:"branch_name,omitempty"`
+	BaseBranch         string          `json:"base_branch,omitempty"`
+	BaseCommit         string          `json:"base_commit,omitempty"`
+	HeadCommit         string          `json:"head_commit,omitempty"`
+	DeliveryStatus     string          `json:"delivery_status"`
+	MergedTargetBranch string          `json:"merged_target_branch,omitempty"`
+	MergeCommitSHA     string          `json:"merge_commit_sha,omitempty"`
+	MergedAt           *time.Time      `json:"merged_at,omitempty"`
+	MergedBy           string          `json:"merged_by,omitempty"`
+	DiffStat           string          `json:"diff_stat,omitempty"`
 	TriggerType        string          `json:"trigger_type"`
 	TriggeredByUserID  *int64          `json:"triggered_by_user_id,omitempty"`
 	TriggeredBy        string          `json:"triggered_by"`
@@ -74,7 +101,7 @@ type RunDetail struct {
 	Steps              []StepRunDetail `json:"steps"`
 }
 
-// StepLogsDetail 表示步骤执行日志与产物清单。
+// StepLogsDetail 表示步骤执行日志与产物清单（Spec 002 B8）。
 type StepLogsDetail struct {
 	RunID        int64          `json:"run_id"`
 	StepKey      string         `json:"step_key"`
@@ -91,86 +118,92 @@ type StepLogsDetail struct {
 	FinishedAt   *time.Time     `json:"finished_at,omitempty"`
 }
 
+// StepEventDetail 表示单条结构化步骤观测事件（Spec 002 B8）。
+type StepEventDetail struct {
+	Seq       int64           `json:"seq"`
+	EventType string          `json:"event_type"`
+	Payload   json.RawMessage `json:"payload"`
+	CreatedAt time.Time       `json:"created_at"`
+}
+
+// StepEventsResult 表示步骤结构化事件增量查询结果（Spec 002 B8）。
+type StepEventsResult struct {
+	RunID    int64             `json:"run_id"`
+	StepKey  string            `json:"step_key"`
+	Revision int32             `json:"revision"`
+	Attempt  int32             `json:"attempt"`
+	Items    []StepEventDetail `json:"items"`
+}
+
+// WorkerStepEventInput 表示 Worker 上报的单条步骤事件。
+type WorkerStepEventInput struct {
+	Seq       int64           `json:"seq"`
+	EventType string          `json:"event_type"`
+	Payload   json.RawMessage `json:"payload"`
+}
+
 // ArtifactContent 表示产物文件的读取结果。
 type ArtifactContent struct {
 	ContentType string
 	Data        []byte
 }
 
-// ChatMessageDetail 表示 chat 节点历史对话消息（Spec 003）。
-type ChatMessageDetail struct {
-	Revision        int32     `json:"revision"`
-	Turn            int32     `json:"turn"`
-	Role            string    `json:"role"`
-	Content         string    `json:"content"`
-	ReadyToComplete bool      `json:"ready_to_complete,omitempty"`
-	DraftSpec       *string   `json:"draft_spec,omitempty"`
-	CreatedAt       time.Time `json:"created_at"`
+// ArtifactRefEntry 记录按次隔离版本目录中的单个已生效产物指针（RFC 003 G6 / Spec 002 I5）。
+type ArtifactRefEntry struct {
+	StoredRel string `json:"stored_rel"`
+	StepKey   string `json:"step_key"`
 }
 
-// ChatReplyDetail 表示向 chat 节点发送用户消息后的同步回复（Spec 003）。
-type ChatReplyDetail struct {
-	Turn             int32   `json:"turn"`
-	Revision         int32   `json:"revision"`
-	AssistantMessage string  `json:"assistant_message"`
-	ReadyToComplete  bool    `json:"ready_to_complete"`
-	DraftSpec        *string `json:"draft_spec,omitempty"`
-}
-
-// ChatConfirmDetail 表示确认定稿 chat 节点的响应（Spec 003）。
-type ChatConfirmDetail struct {
-	StepKey  string         `json:"step_key"`
-	Revision int32          `json:"revision"`
-	Status   string         `json:"status"`
-	Outputs  map[string]any `json:"outputs"`
-}
-
-// StepExecutor 抽象单个节点类型的执行器，便于 Spec 002/003 分模块扩展。
+// StepExecutor 抽象单个节点类型的执行器。
 type StepExecutor interface {
 	Execute(ctx context.Context, execCtx *StepExecContext) StepExecResult
 }
 
 // StepExecContext 封装步骤执行所需的全部上下文。
 type StepExecContext struct {
-	RunID         int64
-	StepRunID     int64
-	Step          *ir.StepDef
-	Def           *ir.Definition
-	Params        map[string]any
-	StepOutputs   map[string]map[string]any
-	WorkspaceDir  string
-	WorkspaceMode string
-	WorkerID      *int64
-	CLISessionID  string
-	Revision      int32
-	Attempt       int32
-	WorkspaceMu   *sync.Mutex
-	DispatchTask  DispatchWorkerTaskFunc
+	RunID              int64
+	StepRunID          int64
+	Step               *ir.StepDef
+	Def                *ir.Definition
+	RunVars            ir.RunVars
+	Params             map[string]any
+	StepOutputs        map[string]map[string]any
+	WorkspaceDir       string
+	WorkspaceMode      string
+	BranchName         string
+	BaseCommit         string
+	ExpectedHeadCommit string
+	SpecPath           string
+	RetryFeedback      string
+	WorkerID           *int64
+	Revision           int32
+	Attempt            int32
+	ArtifactRefs       map[string]ArtifactRefEntry
+	DispatchTask       DispatchWorkerTaskFunc
 }
 
 // StepExecResult 封装步骤执行结果。
 type StepExecResult struct {
-	Status       consts.StepStatus
-	Stdout       string
-	Stderr       string
-	ExitCode     *int32
-	Artifacts    []string
-	Outputs      map[string]any
-	ErrorMessage string
-	// PushBack 仅用于 agent 节点评审不通过触发打回续聊（Spec 003 B8）。
-	PushBack *PushBackAction
-}
-
-// PushBackAction 描述评审打回目标 chat 节点的动作。
-type PushBackAction struct {
-	TargetStepKey string
-	MaxRevisions  int
-	Comments      string
+	Status         consts.StepStatus
+	Stdout         string
+	Stderr         string
+	ExitCode       *int32
+	Artifacts      []string
+	Outputs        map[string]any
+	ErrorMessage   string
+	StepBaseCommit string
+	CommitSHA      string
+	HeadCommit     string
+	DiffStat       string
+	DiffPatch      string
+	SpecCommitted  bool
 }
 
 // RunListFilter 定义运行历史查询的可选过滤与统一服务端页码分页条件（RFC 004 / Spec 002 B13）。
 type RunListFilter struct {
 	WorkflowID  *int64
+	ProjectID   *int64
+	SpecPath    string
 	Status      *consts.RunStatus
 	TriggeredBy string
 	Keyword     string
@@ -178,13 +211,20 @@ type RunListFilter struct {
 	PageSize    int
 }
 
-// RunSummary 表示运行历史列表中的单条摘要记录。
+// RunSummary 表示运行历史列表中的单条摘要记录（含 Project 不可变快照与交付状态）。
 type RunSummary struct {
 	ID              int64      `json:"id"`
 	WorkflowID      int64      `json:"workflow_id"`
 	WorkflowKey     string     `json:"workflow_key"`
 	WorkflowName    string     `json:"workflow_name"`
 	WorkflowVersion int32      `json:"workflow_version"`
+	ProjectID       *int64     `json:"project_id,omitempty"`
+	ProjectKey      string     `json:"project_key"`
+	ProjectName     string     `json:"project_name"`
+	SpecPath        string     `json:"spec_path,omitempty"`
+	WorkspaceMode   string     `json:"workspace_mode"`
+	BranchName      string     `json:"branch_name,omitempty"`
+	DeliveryStatus  string     `json:"delivery_status"`
 	Status          string     `json:"status"`
 	TriggerType     string     `json:"trigger_type"`
 	TriggeredBy     string     `json:"triggered_by"`
@@ -202,34 +242,37 @@ type RunListResult struct {
 	PageSize int          `json:"page_size"`
 }
 
-// ApproveStepInput 定义人工审批输入参数（含操作人归属）。
+// ApproveStepInput 定义人工审批输入参数（支持 approve / reject / retry，Spec 002 B11）。
 type ApproveStepInput struct {
 	RunID            int64
 	StepKey          string
-	Approved         bool
+	Decision         string
 	Comment          string
 	ApprovedByUserID *int64
 	ApprovedBy       string
 }
 
-// RunService 定义工作流执行实例领域服务接口。
+// RunService 定义工作流执行实例与 Git 交付闭环领域服务接口。
 type RunService interface {
 	CreateRun(ctx context.Context, in CreateRunInput) (RunDetail, error)
 	ListRuns(ctx context.Context, filter RunListFilter) (RunListResult, error)
 	GetRun(ctx context.Context, runID int64) (RunDetail, error)
 	GetStepLogs(ctx context.Context, runID int64, stepKey string, revision, attempt *int32) (StepLogsDetail, error)
+	GetStepEvents(ctx context.Context, runID int64, stepKey string, revision, attempt *int32, afterSeq int64) (StepEventsResult, error)
 	ReadArtifact(ctx context.Context, runID int64, relPath string) (ArtifactContent, error)
 	ApproveStep(ctx context.Context, in ApproveStepInput) (StepRunDetail, error)
 	CancelRun(ctx context.Context, runID int64) (RunDetail, error)
 
-	// Spec 003 chat 节点交互方法。
-	SendChatMessage(ctx context.Context, runID int64, stepKey, content string) (ChatReplyDetail, error)
-	ConfirmChatStep(ctx context.Context, runID int64, stepKey, specContent string) (ChatConfirmDetail, error)
-	ListChatMessages(ctx context.Context, runID int64, stepKey string) ([]ChatMessageDetail, error)
+	// Spec 002 B15 Git Worktree 分支交付闭环接口。
+	GetRunDiff(ctx context.Context, runID int64) (RunDiffResult, error)
+	PushRunBranch(ctx context.Context, runID int64, in PushRunInput) (PushRunResult, error)
+	MergeRunBranch(ctx context.Context, runID int64, in MergeRunInput) (MergeRunResult, error)
+	DiscardRunBranch(ctx context.Context, runID int64) (DiscardRunResult, error)
 
-	// Spec 002 B14 Worker 长轮询任务协议方法。
+	// Spec 002 B14 Worker 步骤任务协议方法。
 	PollWorkerTask(ctx context.Context, workerID int64, timeoutSec int) (*WorkerTaskDTO, error)
 	AppendWorkerTaskLogs(ctx context.Context, workerID, taskID int64, stdout, stderr string) error
+	AppendWorkerTaskEvents(ctx context.Context, workerID, taskID int64, events []WorkerStepEventInput) error
 	GetWorkerTaskStatus(ctx context.Context, workerID, taskID int64, leaseID string) (string, error)
 	CompleteWorkerTask(ctx context.Context, workerID, taskID int64, comp WorkerTaskCompletion) error
 	ReapExpiredStepTaskLeases(ctx context.Context) (int, error)
@@ -246,14 +289,15 @@ type stepFlight struct {
 }
 
 type runController struct {
-	mu          sync.Mutex
-	workspaceMu sync.Mutex
-	ctx         context.Context
-	cancel      context.CancelFunc
-	inFlight    map[string]stepFlight
+	mu       sync.Mutex
+	ctx      context.Context
+	cancel   context.CancelFunc
+	inFlight map[string]stepFlight
 }
 
 type runService struct {
+	workerSvc workersvc.WorkerService
+
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
 	wg         sync.WaitGroup
@@ -271,10 +315,11 @@ type runService struct {
 	executors map[string]StepExecutor
 }
 
-// NewRunService 构造工作流执行引擎领域服务。
-func NewRunService() RunService {
+// NewRunService 构造工作流执行引擎领域服务（依赖 WorkerService 经 control 通道执行 Git/重置控制任务）。
+func NewRunService(workerSvc workersvc.WorkerService) RunService {
 	baseCtx, baseCancel := context.WithCancel(context.Background())
 	svc := &runService{
+		workerSvc:    workerSvc,
 		baseCtx:      baseCtx,
 		baseCancel:   baseCancel,
 		controllers:  make(map[int64]*runController),
@@ -283,18 +328,11 @@ func NewRunService() RunService {
 		executors:    make(map[string]StepExecutor),
 	}
 	svc.executors[consts.StepTypeCommand] = &commandExecutor{}
-	svc.executors[consts.StepTypeChat] = &chatExecutor{}
 	svc.executors[consts.StepTypeAgent] = &agentExecutor{}
-	svc.executors[consts.StepTypeHarness] = &harnessExecutor{}
 	return svc
 }
 
-// RegisterExecutor 注册或覆盖指定节点类型的执行器（供 Spec 003 注入或测试替换）。
-func (s *runService) RegisterExecutor(stepType string, exec StepExecutor) {
-	s.executors[stepType] = exec
-}
-
-// RecoverOnStartup 在服务启动时在同一事务内扫描并清理重启瞬间滞留的孤儿任务、步骤与实例（R04 / Spec 002 B5）。
+// RecoverOnStartup 在服务启动时在同一事务内扫描并清理重启瞬间滞留的孤儿任务、步骤与实例（Spec 002 B5 / I4）。
 func (s *runService) RecoverOnStartup(ctx context.Context) error {
 	if dal.Get() == nil {
 		return nil
@@ -334,7 +372,7 @@ func (s *runService) ensureRecovered(ctx context.Context) error {
 	return s.RecoverOnStartup(ctx)
 }
 
-// EnsureRecovered 供健康检查（/readyz）确认启动期孤儿清理已完成（F11）。
+// EnsureRecovered 供健康检查（/readyz）确认启动期孤儿清理已完成。
 func (s *runService) EnsureRecovered(ctx context.Context) error {
 	return s.ensureRecovered(ctx)
 }
@@ -388,15 +426,15 @@ func (s *runService) cleanupController(runID int64) {
 	s.ctrlMu.Unlock()
 }
 
-// CreateRun 创建工作流执行实例并异步启动 DAG 调度（Spec 002 B4 / R48 / R49）。
+// CreateRun 对 active 纯流程模板绑定目标 Project 与可选 Spec 创建执行实例（Spec 002 B4 / E1 / E4 / E6）。
 func (s *runService) CreateRun(ctx context.Context, in CreateRunInput) (RunDetail, error) {
 	if in.WorkflowID <= 0 {
 		return RunDetail{}, errcode.InvalidParam("invalid workflow id")
 	}
-	// R48: 启动期孤儿清理完成前禁止创建新 Run，杜绝首次 poll 补偿恢复误杀本次启动后创建的新 Run。
 	if err := s.ensureRecovered(ctx); err != nil {
 		return RunDetail{}, errcode.ServiceUnavailable("startup orphan recovery not completed", err)
 	}
+
 	wf, err := dal.Get().GetWorkflowByID(ctx, in.WorkflowID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -407,7 +445,6 @@ func (s *runService) CreateRun(ctx context.Context, in CreateRunInput) (RunDetai
 	if consts.WorkflowStatus(wf.Status) != consts.WorkflowStatusActive {
 		return RunDetail{}, errcode.InvalidParam("only active workflow can be triggered")
 	}
-	// R38: 支持可选 expected_version 校验，防止另一窗口发布新版本后静默运行非预期版本。
 	if in.ExpectedVersion != nil {
 		if *in.ExpectedVersion <= 0 {
 			return RunDetail{}, errcode.InvalidParam("expected_version must be positive")
@@ -417,44 +454,110 @@ func (s *runService) CreateRun(ctx context.Context, in CreateRunInput) (RunDetai
 		}
 	}
 
-	resolvedSnapshot, def, err := wfsvc.ResolveBindingsFromDAL(ctx, wf.WorkerID, wf.Definition)
+	// 解析目标 Project（请求体优先，否则回退模板 default_project_id，两者均空返回 400）。
+	var targetProjectID int64
+	switch {
+	case in.ProjectID != nil && *in.ProjectID > 0:
+		targetProjectID = *in.ProjectID
+	case in.ProjectID != nil && *in.ProjectID <= 0:
+		return RunDetail{}, errcode.InvalidParam("invalid project_id")
+	case wf.DefaultProjectID != nil && *wf.DefaultProjectID > 0:
+		targetProjectID = *wf.DefaultProjectID
+	default:
+		return RunDetail{}, errcode.InvalidParam("project_id is required when workflow has no default_project_id")
+	}
+
+	proj, err := dal.Get().GetProjectByID(ctx, targetProjectID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return RunDetail{}, errcode.InvalidParam(fmt.Sprintf("project_id %d not found", targetProjectID))
+		}
+		return RunDetail{}, fmt.Errorf("get project %d: %w", targetProjectID, err)
+	}
+
+	// 校验目标 Project 所属 Worker 未吊销且 normalized_repo_path 仍在 allowed_roots 安全边界内。
+	workerMeta, err := wfsvc.LookupBoundWorkerMeta(ctx, &proj.WorkerID)
+	if err != nil {
+		return RunDetail{}, err
+	}
+	if !utils.IsPathWithinAnyRoot(proj.NormalizedRepoPath, workerMeta.AllowedRoots) {
+		return RunDetail{}, errcode.InvalidParam(fmt.Sprintf("project repo_path %q is outside worker %q allowed_roots", proj.NormalizedRepoPath, workerMeta.Name))
+	}
+
+	// 校验目标 Worker 满足工作流中全部 Agent 的 cli_type 与可选 pinned_worker_id，并物化锁定 Run 定义快照。
+	resolvedSnapshot, def, err := wfsvc.ResolveBindingsFromDAL(ctx, &proj.WorkerID, wf.Definition)
 	if err != nil {
 		return RunDetail{}, err
 	}
 
-	mergedParams, err := ir.ValidateAndMergeParams(def, in.Params)
+	// 校验 workspace_mode（请求体优先，否则回退 Project.workspace_mode）。
+	rawWSMode := strings.TrimSpace(in.WorkspaceMode)
+	if rawWSMode == "" {
+		rawWSMode = proj.WorkspaceMode
+	}
+	wsMode, err := wfsvc.NormalizeWorkspaceMode(rawWSMode)
 	if err != nil {
 		return RunDetail{}, errcode.InvalidParam(err.Error())
 	}
 
+	// 校验可选 spec_path（若模板引用 ${run.spec_path} 则必填，且必须位于 Project.spec_dir 内）。
+	cleanSpecPath := ""
+	if strings.TrimSpace(in.SpecPath) != "" {
+		sp, spErr := utils.ValidateSafeMarkdownRelPath(in.SpecPath)
+		if spErr != nil {
+			return RunDetail{}, errcode.InvalidParam("invalid spec_path: " + spErr.Error())
+		}
+		specDir := strings.TrimSpace(proj.SpecDir)
+		if specDir == "" {
+			specDir = "docs/specs"
+		}
+		parentDir := path.Dir(sp)
+		if parentDir == "." || !utils.IsRelDirWithin(parentDir, specDir) {
+			return RunDetail{}, errcode.InvalidParam(fmt.Sprintf("spec_path %q must reside within project spec_dir %q", sp, specDir))
+		}
+		cleanSpecPath = sp
+	} else if ir.ReferencesRunSpecPath(def) {
+		return RunDetail{}, errcode.InvalidParam("spec_path is required because workflow definition references ${run.spec_path}")
+	}
+
+	// 合并并校验所有 ${params.<k>}。
+	mergedParams, err := ir.ValidateAndMergeParams(def, in.Params)
+	if err != nil {
+		return RunDetail{}, errcode.InvalidParam(err.Error())
+	}
 	paramsRaw, err := json.Marshal(mergedParams)
 	if err != nil {
 		return RunDetail{}, fmt.Errorf("marshal run params: %w", err)
 	}
 
-	wsMode := wf.WorkspaceMode
-	if strings.TrimSpace(wsMode) == "" {
-		wsMode = "isolated_copy"
+	// 解析并校验 base_branch；git_worktree 模式下经 Worker 控制任务 git_resolve_base 校验合法 Git 仓库并锁定 base_commit。
+	baseBranch := strings.TrimSpace(in.BaseBranch)
+	if baseBranch == "" {
+		baseBranch = strings.TrimSpace(proj.DefaultBranch)
 	}
-	baseWorkspace := strings.TrimSpace(wf.WorkspacePath)
-	if baseWorkspace == "" {
-		baseWorkspace = strings.TrimSpace(def.Workspace)
-	}
-	// R49: 仅当未绑定 Worker 或绑定本机内置 Worker 时才调用本机 EvalSymlinks；远端路径仅做词法 Clean，绝不被 Server 本机文件系统改写。
-	isLocalWorker := wf.WorkerID == nil
-	if wf.WorkerID != nil {
-		if wm, wErr := wfsvc.LookupBoundWorkerMeta(ctx, wf.WorkerID); wErr == nil && wm != nil {
-			isLocalWorker = wm.IsBuiltin
+	if baseBranch != "" {
+		if err := utils.ValidateGitRefName(baseBranch); err != nil {
+			return RunDetail{}, errcode.InvalidParam("invalid base_branch: " + err.Error())
 		}
 	}
-	baseWorkspace = normalizeWorkspacePath(baseWorkspace, isLocalWorker)
 
-	// Spec 002 B15 / R06: in_place 模式下，同一 (worker_id, workspace_path) 仅允许一个非终态 Run 执行。
-	// 应用层先做快速检查，数据库由部分唯一索引 uq_workflow_runs_active_in_place 保证强并发互斥。
-	if wf.WorkerID != nil && wsMode == "in_place" && baseWorkspace != "" {
+	baseCommit := ""
+	if wsMode == "git_worktree" {
+		if baseBranch == "" {
+			return RunDetail{}, errcode.InvalidParam("base_branch is required for git_worktree mode when project has no default_branch")
+		}
+		resolvedSHA, gErr := s.resolveGitBaseOnWorker(ctx, proj.WorkerID, proj.ID, proj.NormalizedRepoPath, baseBranch, cleanSpecPath, proj.SpecDir)
+		if gErr != nil {
+			return RunDetail{}, gErr
+		}
+		baseCommit = resolvedSHA
+	}
+
+	// Spec 002 I2 / B4: in_place 模式下，与同 (worker_id, normalized_repo_path) 其他非终态 in_place Run 及在途 assistant_turn 双向互斥。
+	if wsMode == "in_place" {
 		cnt, cErr := dal.Get().CountActiveInPlaceRuns(ctx, gen.CountActiveInPlaceRunsParams{
-			WorkerID:     wf.WorkerID,
-			WorkspaceDir: baseWorkspace,
+			WorkerID:           &proj.WorkerID,
+			NormalizedRepoPath: proj.NormalizedRepoPath,
 		})
 		if cErr != nil {
 			return RunDetail{}, fmt.Errorf("check active in_place runs: %w", cErr)
@@ -462,12 +565,37 @@ func (s *runService) CreateRun(ctx context.Context, in CreateRunInput) (RunDetai
 		if cnt > 0 {
 			return RunDetail{}, errcode.Conflict("workspace is currently locked by an active in_place run")
 		}
+		asstCnt, aErr := dal.Get().CountActiveInPlaceAssistantTurns(ctx, gen.CountActiveInPlaceAssistantTurnsParams{
+			WorkerID:           proj.WorkerID,
+			NormalizedRepoPath: proj.NormalizedRepoPath,
+		})
+		if aErr != nil {
+			return RunDetail{}, fmt.Errorf("check active assistant_turns: %w", aErr)
+		}
+		if asstCnt > 0 {
+			return RunDetail{}, errcode.Conflict("workspace is currently locked by an active assistant turn")
+		}
 	}
 
 	var createdRun gen.WorkflowRun
 	var createdSteps []gen.WorkflowStepRun
 
+	projIDCopy := proj.ID
+	workerIDCopy := proj.WorkerID
 	err = dal.WithTx(ctx, func(q gen.Querier) error {
+		if wsMode == "in_place" {
+			asstCnt, aErr := q.CountActiveInPlaceAssistantTurns(ctx, gen.CountActiveInPlaceAssistantTurnsParams{
+				WorkerID:           proj.WorkerID,
+				NormalizedRepoPath: proj.NormalizedRepoPath,
+			})
+			if aErr != nil {
+				return fmt.Errorf("check active assistant_turns in tx: %w", aErr)
+			}
+			if asstCnt > 0 {
+				return errcode.Conflict("workspace is currently locked by an active assistant turn")
+			}
+		}
+
 		runRow, txErr := q.CreateRun(ctx, gen.CreateRunParams{
 			WorkflowID:         wf.ID,
 			WorkflowVersion:    wf.Version,
@@ -477,10 +605,21 @@ func (s *runService) CreateRun(ctx context.Context, in CreateRunInput) (RunDetai
 			TriggeredByUserID:  in.TriggeredByUserID,
 			Params:             paramsRaw,
 			DefinitionSnapshot: resolvedSnapshot,
-			WorkspaceDir:       baseWorkspace,
+			WorkspaceDir:       proj.NormalizedRepoPath,
 			Outputs:            []byte(`{}`),
-			WorkerID:           wf.WorkerID,
+			WorkerID:           &workerIDCopy,
 			WorkspaceMode:      wsMode,
+			ProjectID:          &projIDCopy,
+			ProjectKey:         proj.Key,
+			ProjectName:        proj.Name,
+			RepoPath:           proj.RepoPath,
+			NormalizedRepoPath: proj.NormalizedRepoPath,
+			SpecPath:           cleanSpecPath,
+			BaseBranch:         baseBranch,
+			BranchName:         "",
+			BaseCommit:         baseCommit,
+			HeadCommit:         baseCommit,
+			DeliveryStatus:     consts.DeliveryStatusNone,
 		})
 		if txErr != nil {
 			if isUniqueConstraintError(txErr) {
@@ -489,43 +628,40 @@ func (s *runService) CreateRun(ctx context.Context, in CreateRunInput) (RunDetai
 			return fmt.Errorf("create workflow run: %w", txErr)
 		}
 
-		wsDir := baseWorkspace
-		if strings.TrimSpace(wsDir) == "" {
-			wsBase := filepath.Join(os.TempDir(), "forgeflow-workspaces")
-			if mkErr := os.MkdirAll(wsBase, 0o750); mkErr != nil {
-				return fmt.Errorf("create run workspace base %q: %w", wsBase, mkErr)
+		if wsMode == "git_worktree" {
+			branchName := fmt.Sprintf("forgeflow/run-%d", runRow.ID)
+			if bErr := q.UpdateRunBranchName(ctx, gen.UpdateRunBranchNameParams{
+				ID:         runRow.ID,
+				BranchName: branchName,
+			}); bErr != nil {
+				return fmt.Errorf("update run branch_name: %w", bErr)
 			}
-			var tmpErr error
-			wsDir, tmpErr = os.MkdirTemp(wsBase, fmt.Sprintf("run-%d-*", runRow.ID))
-			if tmpErr != nil {
-				return fmt.Errorf("create isolated run workspace: %w", tmpErr)
-			}
-		} else if wf.WorkerID == nil {
-			if mkErr := os.MkdirAll(wsDir, 0o750); mkErr != nil {
-				return fmt.Errorf("create run workspace %q: %w", wsDir, mkErr)
-			}
-		}
-		if wsDir != runRow.WorkspaceDir {
-			if updErr := q.UpdateRunWorkspace(ctx, gen.UpdateRunWorkspaceParams{
-				ID:           runRow.ID,
-				WorkspaceDir: wsDir,
-			}); updErr != nil {
-				return fmt.Errorf("update run workspace: %w", updErr)
-			}
-			runRow.WorkspaceDir = wsDir
+			runRow.BranchName = branchName
 		}
 
 		steps := make([]gen.WorkflowStepRun, 0, len(def.Steps))
 		for i := range def.Steps {
 			st := def.Steps[i]
+			showDiff := true
+			reviewFilesBytes := []byte(`[]`)
+			if st.Type == consts.StepTypeApproval && st.ApprovalWith != nil {
+				showDiff = st.ApprovalWith.EffectiveShowGitDiff()
+				if len(st.ApprovalWith.ReviewFiles) > 0 {
+					if b, mErr := json.Marshal(st.ApprovalWith.ReviewFiles); mErr == nil {
+						reviewFilesBytes = b
+					}
+				}
+			}
 			sr, sErr := q.CreateStepRun(ctx, gen.CreateStepRunParams{
-				RunID:    runRow.ID,
-				StepKey:  st.Key,
-				Status:   int16(consts.StepStatusPending),
-				Output:   []byte(`{}`),
-				StepType: st.Type,
-				Revision: 1,
-				Attempt:  0,
+				RunID:       runRow.ID,
+				StepKey:     st.Key,
+				Status:      int16(consts.StepStatusPending),
+				Output:      []byte(`{}`),
+				StepType:    st.Type,
+				Revision:    1,
+				Attempt:     0,
+				ShowGitDiff: showDiff,
+				ReviewFiles: reviewFilesBytes,
 			})
 			if sErr != nil {
 				return fmt.Errorf("create step run %q: %w", st.Key, sErr)
@@ -546,13 +682,11 @@ func (s *runService) CreateRun(ctx context.Context, in CreateRunInput) (RunDetai
 }
 
 const (
-	defaultRunPageSize = 20
-	maxRunPageSize     = 100
-	// maxArtifactReadBytes 限制单次 ReadArtifact 读取的最大文件体积（16 MiB），超限返回 413。
+	defaultRunPageSize   = 20
+	maxRunPageSize       = 100
 	maxArtifactReadBytes = 16 << 20
 )
 
-// retryDB 对关键后台状态回写执行有限次短退避重试，跳过 pgx.ErrNoRows 与业务错误，耗尽后记录结构化 Error 日志。
 func retryDB(ctx context.Context, opName string, fn func(context.Context) error) error {
 	backoffs := []time.Duration{0, 100 * time.Millisecond, 250 * time.Millisecond}
 	var lastErr error
@@ -602,7 +736,7 @@ func retryDB(ctx context.Context, opName string, fn func(context.Context) error)
 	return lastErr
 }
 
-// ListRuns 按 (created_at DESC, id DESC) 执行统一服务端页码分页（Spec 002 B13 / RFC 004）。
+// ListRuns 按 (created_at DESC, id DESC) 执行统一服务端页码分页，支持 project_id / spec_path / workflow_id / status / triggered_by / keyword（Spec 002 B13）。
 func (s *runService) ListRuns(ctx context.Context, filter RunListFilter) (RunListResult, error) {
 	pool := dal.Pool()
 	if pool == nil {
@@ -633,6 +767,13 @@ func (s *runService) ListRuns(ctx context.Context, filter RunListFilter) (RunLis
 		"w.key",
 		"w.name",
 		"r.workflow_version",
+		"r.project_id",
+		"r.project_key",
+		"r.project_name",
+		"r.spec_path",
+		"r.workspace_mode",
+		"r.branch_name",
+		"r.delivery_status",
 		"r.status",
 		"r.trigger_type",
 		"r.triggered_by",
@@ -646,6 +787,14 @@ func (s *runService) ListRuns(ctx context.Context, filter RunListFilter) (RunLis
 	if filter.WorkflowID != nil {
 		countQB = countQB.Where(sq.Eq{"r.workflow_id": *filter.WorkflowID})
 		qb = qb.Where(sq.Eq{"r.workflow_id": *filter.WorkflowID})
+	}
+	if filter.ProjectID != nil {
+		countQB = countQB.Where(sq.Eq{"r.project_id": *filter.ProjectID})
+		qb = qb.Where(sq.Eq{"r.project_id": *filter.ProjectID})
+	}
+	if sp := strings.TrimSpace(filter.SpecPath); sp != "" {
+		countQB = countQB.Where(sq.Eq{"r.spec_path": sp})
+		qb = qb.Where(sq.Eq{"r.spec_path": sp})
 	}
 	if filter.Status != nil {
 		countQB = countQB.Where(sq.Eq{"r.status": int16(*filter.Status)})
@@ -661,6 +810,10 @@ func (s *runService) ListRuns(ctx context.Context, filter RunListFilter) (RunLis
 		cond := sq.Or{
 			sq.ILike{"w.key": pattern},
 			sq.ILike{"w.name": pattern},
+			sq.ILike{"r.project_key": pattern},
+			sq.ILike{"r.project_name": pattern},
+			sq.ILike{"r.spec_path": pattern},
+			sq.ILike{"r.branch_name": pattern},
 			sq.ILike{"r.triggered_by": pattern},
 			sq.Expr("CAST(r.id AS TEXT) ILIKE ?", pattern),
 		}
@@ -704,6 +857,13 @@ func (s *runService) ListRuns(ctx context.Context, filter RunListFilter) (RunLis
 			&rec.WorkflowKey,
 			&rec.WorkflowName,
 			&rec.WorkflowVersion,
+			&rec.ProjectID,
+			&rec.ProjectKey,
+			&rec.ProjectName,
+			&rec.SpecPath,
+			&rec.WorkspaceMode,
+			&rec.BranchName,
+			&rec.DeliveryStatus,
 			&rawStatus,
 			&rawTrigType,
 			&rec.TriggeredBy,
@@ -814,7 +974,73 @@ func (s *runService) GetStepLogs(ctx context.Context, runID int64, stepKey strin
 	return toStepLogsDetail(att), nil
 }
 
-// ReadArtifact 安全读取指定 Run 工作区内的产物文件内容（Spec 002 B9）。
+// GetStepEvents 按 seq 正序增量查询步骤的结构化过程事件（Spec 002 B8）。
+func (s *runService) GetStepEvents(ctx context.Context, runID int64, stepKey string, revision, attempt *int32, afterSeq int64) (StepEventsResult, error) {
+	if runID <= 0 || strings.TrimSpace(stepKey) == "" {
+		return StepEventsResult{}, errcode.InvalidParam("invalid run id or step key")
+	}
+	if afterSeq < 0 {
+		return StepEventsResult{}, errcode.InvalidParam("after_seq must be >= 0")
+	}
+	stepRow, err := dal.Get().GetStepRun(ctx, gen.GetStepRunParams{
+		RunID:   runID,
+		StepKey: stepKey,
+	})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return StepEventsResult{}, errcode.NotFound("step run not found")
+		}
+		return StepEventsResult{}, fmt.Errorf("get step run %d/%s: %w", runID, stepKey, err)
+	}
+
+	rev := stepRow.Revision
+	att := maxInt32(stepRow.Attempt, 1)
+	if revision == nil && attempt == nil {
+		if coord, cErr := dal.Get().GetLatestStepEventCoord(ctx, gen.GetLatestStepEventCoordParams{
+			RunID:   runID,
+			StepKey: stepKey,
+		}); cErr == nil {
+			rev = coord.Revision
+			att = coord.Attempt
+		}
+	} else {
+		if revision != nil {
+			rev = *revision
+		}
+		if attempt != nil {
+			att = *attempt
+		}
+	}
+
+	rows, err := dal.Get().ListStepEvents(ctx, gen.ListStepEventsParams{
+		RunID:    runID,
+		StepKey:  stepKey,
+		Revision: rev,
+		Attempt:  att,
+		Seq:      afterSeq,
+	})
+	if err != nil {
+		return StepEventsResult{}, fmt.Errorf("list step events %d/%s: %w", runID, stepKey, err)
+	}
+	items := make([]StepEventDetail, 0, len(rows))
+	for _, r := range rows {
+		items = append(items, StepEventDetail{
+			Seq:       r.Seq,
+			EventType: r.EventType,
+			Payload:   append(json.RawMessage(nil), r.Payload...),
+			CreatedAt: r.CreatedAt,
+		})
+	}
+	return StepEventsResult{
+		RunID:    runID,
+		StepKey:  stepKey,
+		Revision: rev,
+		Attempt:  att,
+		Items:    items,
+	}, nil
+}
+
+// ReadArtifact 安全读取该 Run 已生效版本指针指向的归档产物，隔离模式绝不回退源仓库陈旧文件（Spec 002 I5 / B9）。
 func (s *runService) ReadArtifact(ctx context.Context, runID int64, relPath string) (ArtifactContent, error) {
 	if runID <= 0 {
 		return ArtifactContent{}, errcode.InvalidParam("invalid run id")
@@ -831,84 +1057,91 @@ func (s *runService) ReadArtifact(ctx context.Context, runID int64, relPath stri
 		}
 		return ArtifactContent{}, fmt.Errorf("get run %d: %w", runID, err)
 	}
-	// R15/F08: 非 in_place 的 Worker Run 仅从该 Run 的独立归档目录读取产物，绝不回退读 Server 源仓库陈旧文件。
-	var candidateRoots []string
-	if runRow.WorkerID != nil && strings.TrimSpace(runRow.WorkspaceMode) != "in_place" {
-		candidateRoots = []string{runArtifactRoot(runRow.ID, runRow.WorkspaceDir, runRow.WorkspaceMode, true)}
-	} else if runRow.WorkspaceDir != "" {
-		candidateRoots = []string{runRow.WorkspaceDir}
+
+	refs := decodeArtifactRefs(runRow.ArtifactRefs)
+	archiveRoot := runArchiveBaseDir(runRow.ID)
+
+	// 优先读取已通过 DB 事务原子切换的独立版本归档目录指针（覆盖全部非 in_place Run 及 Worker 上传的产物）。
+	if entry, ok := refs[cleaned]; ok && strings.TrimSpace(entry.StoredRel) != "" {
+		return readArtifactFromRoot(archiveRoot, entry.StoredRel, cleaned)
 	}
-	if len(candidateRoots) == 0 {
+	// 非 in_place 隔离模式严禁回退读取源仓库同名文件（Spec 002 I5 / B9）。
+	if strings.TrimSpace(runRow.WorkspaceMode) != "in_place" {
 		return ArtifactContent{}, errcode.NotFound("artifact not found")
 	}
-
-	for _, root := range candidateRoots {
-		fullPath, _, err := ir.ResolveWorkspacePath(root, cleaned)
-		if err != nil {
-			return ArtifactContent{}, errcode.InvalidParam(err.Error())
-		}
-
-		absRoot, err := filepath.EvalSymlinks(root)
-		if err != nil {
-			if os.IsNotExist(err) {
-				continue
-			}
-			return ArtifactContent{}, fmt.Errorf("resolve workspace symlinks: %w", err)
-		}
-		realTarget, err := filepath.EvalSymlinks(fullPath)
-		if err != nil {
-			if os.IsNotExist(err) {
-				continue
-			}
-			return ArtifactContent{}, fmt.Errorf("resolve artifact symlinks: %w", err)
-		}
-		rel, err := filepath.Rel(absRoot, realTarget)
-		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			return ArtifactContent{}, errcode.InvalidParam("artifact path escapes workspace")
-		}
-
-		info, err := os.Stat(realTarget)
-		if err != nil {
-			if os.IsNotExist(err) {
-				continue
-			}
-			return ArtifactContent{}, fmt.Errorf("stat artifact: %w", err)
-		}
-		if info.IsDir() {
-			continue
-		}
-		if info.Size() > maxArtifactReadBytes {
-			return ArtifactContent{}, errcode.PayloadTooLarge(fmt.Sprintf("artifact %q exceeds maximum read size (%d MiB)", cleaned, maxArtifactReadBytes>>20))
-		}
-
-		f, err := os.Open(realTarget)
-		if err != nil {
-			return ArtifactContent{}, fmt.Errorf("open artifact: %w", err)
-		}
-		data, err := io.ReadAll(io.LimitReader(f, maxArtifactReadBytes+1))
-		_ = f.Close()
-		if err != nil {
-			return ArtifactContent{}, fmt.Errorf("read artifact: %w", err)
-		}
-		if int64(len(data)) > maxArtifactReadBytes {
-			return ArtifactContent{}, errcode.PayloadTooLarge(fmt.Sprintf("artifact %q exceeds maximum read size (%d MiB)", cleaned, maxArtifactReadBytes>>20))
-		}
-
-		ct := detectArtifactContentType(cleaned, data)
-		return ArtifactContent{ContentType: ct, Data: data}, nil
+	if strings.TrimSpace(runRow.NormalizedRepoPath) == "" {
+		return ArtifactContent{}, errcode.NotFound("artifact not found")
 	}
-	return ArtifactContent{}, errcode.NotFound("artifact not found")
+	return readArtifactFromRoot(runRow.NormalizedRepoPath, cleaned, cleaned)
 }
 
-// ApproveStep 对处于 waiting_approval 的人工审批步骤执行同意或拒绝，并记录审批操作人（Spec 002 B11 / RFC 004）。
+func readArtifactFromRoot(root, relOnDisk, displayName string) (ArtifactContent, error) {
+	fullPath, _, err := ir.ResolveWorkspacePath(root, relOnDisk)
+	if err != nil {
+		return ArtifactContent{}, errcode.InvalidParam(err.Error())
+	}
+	absRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return ArtifactContent{}, errcode.NotFound("artifact not found")
+		}
+		return ArtifactContent{}, fmt.Errorf("resolve artifact root symlinks: %w", err)
+	}
+	realTarget, err := filepath.EvalSymlinks(fullPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return ArtifactContent{}, errcode.NotFound("artifact not found")
+		}
+		return ArtifactContent{}, fmt.Errorf("resolve artifact symlinks: %w", err)
+	}
+	rel, err := filepath.Rel(absRoot, realTarget)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return ArtifactContent{}, errcode.InvalidParam("artifact path escapes workspace")
+	}
+	info, err := os.Stat(realTarget)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return ArtifactContent{}, errcode.NotFound("artifact not found")
+		}
+		return ArtifactContent{}, fmt.Errorf("stat artifact: %w", err)
+	}
+	if info.IsDir() {
+		return ArtifactContent{}, errcode.NotFound("artifact not found")
+	}
+	if info.Size() > maxArtifactReadBytes {
+		return ArtifactContent{}, errcode.PayloadTooLarge(fmt.Sprintf("artifact %q exceeds maximum read size (%d MiB)", displayName, maxArtifactReadBytes>>20))
+	}
+	f, err := os.Open(realTarget)
+	if err != nil {
+		return ArtifactContent{}, fmt.Errorf("open artifact: %w", err)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxArtifactReadBytes+1))
+	_ = f.Close()
+	if err != nil {
+		return ArtifactContent{}, fmt.Errorf("read artifact: %w", err)
+	}
+	if int64(len(data)) > maxArtifactReadBytes {
+		return ArtifactContent{}, errcode.PayloadTooLarge(fmt.Sprintf("artifact %q exceeds maximum read size (%d MiB)", displayName, maxArtifactReadBytes>>20))
+	}
+	ct := detectArtifactContentType(displayName, data)
+	return ArtifactContent{ContentType: ct, Data: data}, nil
+}
+
+// ApproveStep 对处于 waiting_approval 的人工审批步骤执行 approve / reject / retry（两阶段无长锁 Git 回滚，Spec 002 B11）。
 func (s *runService) ApproveStep(ctx context.Context, in ApproveStepInput) (StepRunDetail, error) {
-	runID, stepKey, approved, comment := in.RunID, in.StepKey, in.Approved, in.Comment
-	if runID <= 0 || strings.TrimSpace(stepKey) == "" {
+	runID, stepKey, decision, comment := in.RunID, strings.TrimSpace(in.StepKey), strings.TrimSpace(in.Decision), in.Comment
+	if runID <= 0 || stepKey == "" {
 		return StepRunDetail{}, errcode.InvalidParam("invalid run id or step key")
+	}
+	switch decision {
+	case consts.ApprovalDecisionApprove, consts.ApprovalDecisionReject, consts.ApprovalDecisionRetry:
+	default:
+		return StepRunDetail{}, errcode.InvalidParam(fmt.Sprintf("invalid decision %q (must be 'approve', 'reject', or 'retry')", decision))
 	}
 	if err := s.ensureRecovered(ctx); err != nil {
 		return StepRunDetail{}, errcode.ServiceUnavailable("startup orphan recovery not completed", err)
 	}
+
 	runRow, err := dal.Get().GetRunByID(ctx, runID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -934,6 +1167,11 @@ func (s *runService) ApproveStep(ctx context.Context, in ApproveStepInput) (Step
 		return StepRunDetail{}, errcode.Conflict("step is not waiting for approval")
 	}
 
+	if decision == consts.ApprovalDecisionRetry {
+		return s.approveStepRetryTwoPhase(ctx, runRow, stepRow, in)
+	}
+
+	approved := decision == consts.ApprovalDecisionApprove
 	now := time.Now().UTC()
 	nextStatus := consts.StepStatusSucceeded
 	var errMsg *string
@@ -947,6 +1185,7 @@ func (s *runService) ApproveStep(ctx context.Context, in ApproveStepInput) (Step
 	}
 
 	rawApprovalMap := map[string]any{
+		"decision": decision,
 		"approved": approved,
 		"comment":  comment,
 	}
@@ -954,7 +1193,14 @@ func (s *runService) ApproveStep(ctx context.Context, in ApproveStepInput) (Step
 	outMap := rawApprovalMap
 	if def, dErr := ir.ValidateDefinition(runRow.DefinitionSnapshot); dErr == nil {
 		if stepDef, ok := def.StepMap[stepKey]; ok && len(stepDef.Outputs) > 0 {
-			extracted, _, exErr := extractStepOutputs(stepDef, runRow.WorkspaceDir, decodeJSONMap(runRow.Params), loadStepOutputsMap(ctx, runID), string(rawApprovalBytes), rawApprovalMap)
+			extracted, _, exErr := extractStepOutputs(
+				stepDef,
+				runRow,
+				decodeJSONMap(runRow.Params),
+				loadStepOutputsMap(ctx, runID),
+				string(rawApprovalBytes),
+				rawApprovalMap,
+			)
 			if exErr != nil {
 				return StepRunDetail{}, errcode.InvalidParam(exErr.Error())
 			}
@@ -963,7 +1209,6 @@ func (s *runService) ApproveStep(ctx context.Context, in ApproveStepInput) (Step
 	}
 	outBytes, _ := json.Marshal(outMap)
 
-	// F06: 在同一事务内锁定 Run 行并原子完成 CAS + 终态更新 + Attempt 写入，杜绝半途失败导致步骤卡死在 running。
 	var updated gen.WorkflowStepRun
 	err = dal.WithTx(ctx, func(q gen.Querier) error {
 		lockedRun, lErr := q.GetRunByIDForUpdate(ctx, runID)
@@ -1006,9 +1251,6 @@ func (s *runService) ApproveStep(ctx context.Context, in ApproveStepInput) (Step
 			ApprovalComment:  comment,
 		})
 		if uErr != nil {
-			if errors.Is(uErr, pgx.ErrNoRows) {
-				return errcode.Conflict("run is already in terminal state")
-			}
 			return fmt.Errorf("update approved step state: %w", uErr)
 		}
 
@@ -1018,7 +1260,7 @@ func (s *runService) ApproveStep(ctx context.Context, in ApproveStepInput) (Step
 			Revision:     stepRow.Revision,
 			Attempt:      maxInt32(stepRow.Attempt, 1),
 			Status:       int16(nextStatus),
-			Stdout:       fmt.Sprintf("approved=%v comment=%s\n", approved, comment),
+			Stdout:       fmt.Sprintf("decision=%s comment=%s\n", decision, comment),
 			Stderr:       "",
 			ExitCode:     nil,
 			Artifacts:    []byte(`[]`),
@@ -1035,12 +1277,259 @@ func (s *runService) ApproveStep(ctx context.Context, in ApproveStepInput) (Step
 		return StepRunDetail{}, err
 	}
 
-	// 同步推进一步并唤醒后续节点调度，确保调用方随后查询状态一致。
 	s.dispatch(runID)
 	return toStepRunDetail(updated), nil
 }
 
-// CancelRun 取消处于非终态的执行实例并终止所有在途子进程与模型调用（Spec 002 B12 / F06 / R48）。
+// approveStepRetryTwoPhase 实现 RFC 003 G4 / Spec 002 B11 两阶段无长锁 approval retry（含 Git 精确回滚）。
+func (s *runService) approveStepRetryTwoPhase(ctx context.Context, runRow gen.WorkflowRun, approvalRow gen.WorkflowStepRun, in ApproveStepInput) (StepRunDetail, error) {
+	trimmedComment := strings.TrimSpace(in.Comment)
+	if trimmedComment == "" {
+		return StepRunDetail{}, errcode.InvalidParam("non-empty comment is required for decision='retry'")
+	}
+	def, err := ir.ValidateDefinition(runRow.DefinitionSnapshot)
+	if err != nil {
+		return StepRunDetail{}, fmt.Errorf("parse run definition snapshot: %w", err)
+	}
+	approvalDef, ok := def.StepMap[approvalRow.StepKey]
+	if !ok || approvalDef.ApprovalWith == nil || approvalDef.ApprovalWith.OnRejectRetry == nil {
+		return StepRunDetail{}, errcode.InvalidParam("approval step does not configure on_reject_retry")
+	}
+	cfg := approvalDef.ApprovalWith.OnRejectRetry
+	targetKey := strings.TrimSpace(cfg.TargetStepKey)
+	maxRetries := cfg.MaxRetries
+	if maxRetries <= 0 {
+		maxRetries = 3
+	}
+
+	allSteps, err := dal.Get().ListStepRunsByRunID(ctx, runRow.ID)
+	if err != nil {
+		return StepRunDetail{}, fmt.Errorf("list step runs for retry: %w", err)
+	}
+	stepByKey := make(map[string]gen.WorkflowStepRun, len(allSteps))
+	for _, st := range allSteps {
+		stepByKey[st.StepKey] = st
+	}
+	targetRow, ok := stepByKey[targetKey]
+	if !ok {
+		return StepRunDetail{}, errcode.InvalidParam(fmt.Sprintf("on_reject_retry target step %q not found", targetKey))
+	}
+	// Spec 002 B11: 严格满足 (revision - 1) < max_retries。
+	if int(targetRow.Revision-1) >= maxRetries {
+		return StepRunDetail{}, errcode.Conflict(fmt.Sprintf("retry limit reached for step %q (max_retries=%d)", targetKey, maxRetries))
+	}
+
+	// 计算受影响集合：{target_step_key} ∪ descendants(target_step_key)
+	affectedSet := map[string]bool{targetKey: true}
+	for dk := range def.Descendants[targetKey] {
+		affectedSet[dk] = true
+	}
+	affectedKeys := make([]string, 0, len(affectedSet))
+	for k := range affectedSet {
+		affectedKeys = append(affectedKeys, k)
+	}
+	sort.Strings(affectedKeys)
+
+	// 阶段 1（事务外）：确定是否需要 Git 回滚；取受影响集合按拓扑顺序最早一个产生过提交的可写步骤的 base_commit。
+	rollbackCommit := ""
+	needGitReset := false
+	if runRow.WorkspaceMode == "git_worktree" {
+		hasWritableCommit := false
+		for _, k := range def.TopoOrder {
+			if !affectedSet[k] {
+				continue
+			}
+			sd := def.StepMap[k]
+			sr := stepByKey[k]
+			if sd != nil && sd.IsWritable() {
+				if sr.CommitSha != "" {
+					hasWritableCommit = true
+					if rollbackCommit == "" && sr.BaseCommit != "" {
+						rollbackCommit = sr.BaseCommit
+					}
+				} else if rollbackCommit == "" && sr.BaseCommit != "" {
+					rollbackCommit = sr.BaseCommit
+				}
+			}
+		}
+		if hasWritableCommit {
+			if rollbackCommit == "" {
+				rollbackCommit = runRow.BaseCommit
+			}
+			if rollbackCommit != "" {
+				needGitReset = true
+			}
+		}
+	}
+
+	var resetDiffStat, resetDiffPatch string
+	if needGitReset {
+		if runRow.WorkerID == nil || *runRow.WorkerID <= 0 {
+			return StepRunDetail{}, errcode.InvalidParam("run has no associated worker for worktree_reset")
+		}
+		resetRes, rErr := s.resetWorktreeOnWorker(ctx, *runRow.WorkerID, runRow.ProjectID, runRow.NormalizedRepoPath, runRow.ID, runRow.BranchName, rollbackCommit, runRow.BaseCommit)
+		if rErr != nil {
+			return StepRunDetail{}, rErr
+		}
+		if resetRes.HeadCommit != rollbackCommit {
+			return StepRunDetail{}, errcode.BadGateway(fmt.Sprintf("worktree_reset head mismatch: got %q want %q", resetRes.HeadCommit, rollbackCommit), nil)
+		}
+		resetDiffStat = resetRes.DiffStat
+		resetDiffPatch = resetRes.DiffPatch
+	}
+
+	// 阶段 2（短 DB 行锁事务）：重检 waiting_approval 与 max_retries，更新受影响步骤 revision/attempt/状态与 Run git 状态。
+	now := time.Now().UTC()
+	var updatedApproval gen.WorkflowStepRun
+	err = dal.WithTx(ctx, func(q gen.Querier) error {
+		lockedRun, lErr := q.GetRunByIDForUpdate(ctx, runRow.ID)
+		if lErr != nil {
+			if errors.Is(lErr, pgx.ErrNoRows) {
+				return errcode.NotFound("run not found")
+			}
+			return fmt.Errorf("lock run for approval retry: %w", lErr)
+		}
+		if consts.RunStatus(lockedRun.Status).IsTerminal() {
+			return errcode.Conflict("run is already in terminal state")
+		}
+		curApproval, sErr := q.GetStepRun(ctx, gen.GetStepRunParams{RunID: runRow.ID, StepKey: approvalRow.StepKey})
+		if sErr != nil {
+			return sErr
+		}
+		if consts.StepStatus(curApproval.Status) != consts.StepStatusWaitingApproval {
+			return errcode.Conflict("step is no longer waiting for approval")
+		}
+		curTarget, tErr := q.GetStepRun(ctx, gen.GetStepRunParams{RunID: runRow.ID, StepKey: targetKey})
+		if tErr != nil {
+			return tErr
+		}
+		if int(curTarget.Revision-1) >= maxRetries {
+			return errcode.Conflict(fmt.Sprintf("retry limit reached for step %q (max_retries=%d)", targetKey, maxRetries))
+		}
+
+		// 归档本次审批打回记录到 step_attempts（按历史 revision/attempt 完整留存）
+		retryMeta, _ := json.Marshal(map[string]any{
+			"decision":        consts.ApprovalDecisionRetry,
+			"comment":         trimmedComment,
+			"target_step_key": targetKey,
+			"approved_by":     in.ApprovedBy,
+		})
+		if _, aErr := q.UpsertStepAttempt(ctx, gen.UpsertStepAttemptParams{
+			RunID:        runRow.ID,
+			StepKey:      approvalRow.StepKey,
+			Revision:     curApproval.Revision,
+			Attempt:      maxInt32(curApproval.Attempt, 1),
+			Status:       int16(consts.StepStatusFailed),
+			Stdout:       fmt.Sprintf("decision=retry target=%s comment=%s\n", targetKey, trimmedComment),
+			Stderr:       "",
+			ExitCode:     nil,
+			Artifacts:    []byte(`[]`),
+			Outputs:      retryMeta,
+			ErrorMessage: &trimmedComment,
+			StartedAt:    derefTime(curApproval.StartedAt, now),
+			FinishedAt:   &now,
+		}); aErr != nil {
+			return fmt.Errorf("record approval retry attempt: %w", aErr)
+		}
+
+		// 递增受影响集合步骤 revision、重置 attempt=0、清空 outputs/commit_sha/base_commit/error_message/approved_by
+		for _, k := range affectedKeys {
+			curSt, gErr := q.GetStepRun(ctx, gen.GetStepRunParams{RunID: runRow.ID, StepKey: k})
+			if gErr != nil {
+				return gErr
+			}
+			feedback := ""
+			if k == targetKey {
+				feedback = trimmedComment
+			}
+			if rErr := q.ResetStepRunForRevision(ctx, gen.ResetStepRunForRevisionParams{
+				RunID:         runRow.ID,
+				StepKey:       k,
+				Status:        int16(consts.StepStatusPending),
+				Revision:      curSt.Revision + 1,
+				RetryFeedback: feedback,
+			}); rErr != nil {
+				return fmt.Errorf("reset step %q for retry: %w", k, rErr)
+			}
+		}
+
+		if cErr := q.CancelWorkerTasksByRunAndStepKeys(ctx, gen.CancelWorkerTasksByRunAndStepKeysParams{
+			RunID:   runRow.ID,
+			Column2: affectedKeys,
+		}); cErr != nil {
+			return fmt.Errorf("cancel stale worker tasks on retry: %w", cErr)
+		}
+
+		// 清理受影响步骤先前发布的产物指针，防止重试期间误读旧修订产物
+		refs := decodeArtifactRefs(lockedRun.ArtifactRefs)
+		refsChanged := false
+		for rel, entry := range refs {
+			if affectedSet[entry.StepKey] {
+				delete(refs, rel)
+				refsChanged = true
+			}
+		}
+		if refsChanged {
+			refsBytes, _ := json.Marshal(refs)
+			if uErr := q.UpdateRunArtifactRefs(ctx, gen.UpdateRunArtifactRefsParams{
+				ID:           runRow.ID,
+				ArtifactRefs: refsBytes,
+			}); uErr != nil {
+				return fmt.Errorf("prune reset step artifact refs: %w", uErr)
+			}
+		}
+
+		if needGitReset {
+			nextDelivery := consts.DeliveryStatusPending
+			if rollbackCommit == lockedRun.BaseCommit {
+				nextDelivery = consts.DeliveryStatusNone
+				resetDiffStat = ""
+				resetDiffPatch = ""
+			}
+			if gErr := q.UpdateRunGitProgress(ctx, gen.UpdateRunGitProgressParams{
+				ID:             runRow.ID,
+				HeadCommit:     rollbackCommit,
+				DeliveryStatus: nextDelivery,
+				DiffStat:       resetDiffStat,
+				DiffPatch:      truncateStringBytes(resetDiffPatch, maxStoredDiffPatchBytes),
+			}); gErr != nil {
+				return fmt.Errorf("update run git progress after reset: %w", gErr)
+			}
+		}
+
+		if _, uErr := q.UpdateRunState(ctx, gen.UpdateRunStateParams{
+			ID:           runRow.ID,
+			Status:       int16(consts.RunStatusRunning),
+			Outputs:      lockedRun.Outputs,
+			ErrorMessage: nil,
+			StartedAt:    lockedRun.StartedAt,
+			FinishedAt:   nil,
+		}); uErr != nil {
+			return fmt.Errorf("resume run to running after retry: %w", uErr)
+		}
+
+		updatedApproval, err = q.GetStepRun(ctx, gen.GetStepRunParams{RunID: runRow.ID, StepKey: approvalRow.StepKey})
+		return err
+	})
+	if err != nil {
+		return StepRunDetail{}, err
+	}
+
+	ctrl := s.getOrCreateController(runRow.ID)
+	ctrl.mu.Lock()
+	for _, k := range affectedKeys {
+		if fl, ok := ctrl.inFlight[k]; ok {
+			fl.cancel()
+			delete(ctrl.inFlight, k)
+		}
+	}
+	ctrl.mu.Unlock()
+
+	s.dispatch(runRow.ID)
+	return toStepRunDetail(updatedApproval), nil
+}
+
+// CancelRun 取消处于非终态的执行实例并终止所有在途 Worker 子进程（Spec 002 B12）。
 func (s *runService) CancelRun(ctx context.Context, runID int64) (RunDetail, error) {
 	if runID <= 0 {
 		return RunDetail{}, errcode.InvalidParam("invalid run id")
@@ -1059,14 +1548,12 @@ func (s *runService) CancelRun(ctx context.Context, runID int64) (RunDetail, err
 		return RunDetail{}, errcode.Conflict("run is already in terminal state")
 	}
 
-	// 先取消内存中的执行上下文，立即向在途子进程组/HTTP 请求传播取消信号。
 	s.cancelController(runID)
 
 	now := time.Now().UTC()
 	var updatedRun gen.WorkflowRun
 	var updatedSteps []gen.WorkflowStepRun
 
-	// F06: 在事务内使用 SELECT ... FOR UPDATE 锁定 workflow_runs 行，与 handlePushBack/ApproveStep 严格串行化。
 	err = dal.WithTx(ctx, func(q gen.Querier) error {
 		lockedRun, lErr := q.GetRunByIDForUpdate(ctx, runID)
 		if lErr != nil {
@@ -1109,7 +1596,6 @@ func (s *runService) CancelRun(ctx context.Context, runID int64) (RunDetail, err
 		return RunDetail{}, err
 	}
 
-	// 等待并发中的 dispatch 释放控制器锁，同时取消并清空全部在途步骤登记，确保无延迟步骤写回（F06）。
 	s.ctrlMu.Lock()
 	ctrl, hasCtrl := s.controllers[runID]
 	s.ctrlMu.Unlock()
@@ -1184,7 +1670,6 @@ func (s *runService) dispatch(runID int64) {
 		stepOutputs[st.StepKey] = decodeJSONMap(st.Output)
 	}
 
-	// 1. 若有步骤已 failed 或 cancelled，将其所有仍为 pending 的传递下游步骤置为 skipped（Spec 002 B6 / F06 / F10）。
 	now := time.Now().UTC()
 	for _, st := range steps {
 		stStatus := consts.StepStatus(st.Status)
@@ -1203,6 +1688,8 @@ func (s *runService) dispatch(runID int64) {
 						ErrorMessage: desc.ErrorMessage,
 						StartedAt:    desc.StartedAt,
 						FinishedAt:   &now,
+						BaseCommit:   "",
+						CommitSha:    "",
 					})
 					if uErr != nil {
 						if errors.Is(uErr, pgx.ErrNoRows) {
@@ -1216,7 +1703,6 @@ func (s *runService) dispatch(runID int64) {
 		}
 	}
 
-	// 2. 查找所有就绪的 pending 节点（所有 depends_on 均为 succeeded）。
 	var readyKeys []string
 	for i := range def.Steps {
 		stepDef := &def.Steps[i]
@@ -1228,7 +1714,6 @@ func (s *runService) dispatch(runID int64) {
 			if fl.revision >= sr.Revision {
 				continue
 			}
-			// F03: 旧修订在途协程已被新修订取代，立即取消并摘除，防止新修订永久卡死在 pending。
 			fl.cancel()
 			delete(ctrl.inFlight, stepDef.Key)
 		}
@@ -1244,24 +1729,35 @@ func (s *runService) dispatch(runID int64) {
 		}
 	}
 
-	// 3. 推进就绪节点（approval 直接进入 waiting_approval；其余节点置为 running 并异步并行执行）。
+	runVars := runVarsFromRow(runRow)
 	params := decodeJSONMap(runRow.Params)
 	startedCount := 0
 	for _, key := range readyKeys {
 		stepDef := def.StepMap[key]
 		sr := stepByKey[key]
 		if stepDef.Type == consts.StepTypeApproval {
-			updated, uErr := dal.Get().UpdateStepRunStateIfActive(dbCtx, gen.UpdateStepRunStateIfActiveParams{
-				RunID:        runID,
-				StepKey:      key,
-				Status:       int16(consts.StepStatusWaitingApproval),
-				Revision:     sr.Revision,
-				Attempt:      maxInt32(sr.Attempt, 1),
-				ExitCode:     nil,
-				Output:       sr.Output,
-				ErrorMessage: nil,
-				StartedAt:    &now,
-				FinishedAt:   nil,
+			showDiff := true
+			renderedReviewFiles := make([]string, 0)
+			if stepDef.ApprovalWith != nil {
+				showDiff = stepDef.ApprovalWith.EffectiveShowGitDiff()
+				for _, rf := range stepDef.ApprovalWith.ReviewFiles {
+					rendered, rErr := ir.RenderTemplate(rf, runVars, params, stepOutputs)
+					if rErr == nil && strings.TrimSpace(rendered) != "" {
+						renderedReviewFiles = append(renderedReviewFiles, rendered)
+					}
+				}
+			}
+			rfBytes, _ := json.Marshal(renderedReviewFiles)
+			updated, uErr := dal.Get().UpdateStepRunReviewContext(dbCtx, gen.UpdateStepRunReviewContextParams{
+				RunID:       runID,
+				StepKey:     key,
+				Status:      int16(consts.StepStatusWaitingApproval),
+				Revision:    sr.Revision,
+				Attempt:     maxInt32(sr.Attempt, 1),
+				BaseCommit:  runRow.HeadCommit,
+				ShowGitDiff: showDiff,
+				ReviewFiles: rfBytes,
+				StartedAt:   &now,
 			})
 			if uErr != nil {
 				if errors.Is(uErr, pgx.ErrNoRows) {
@@ -1285,10 +1781,11 @@ func (s *runService) dispatch(runID int64) {
 			ErrorMessage: nil,
 			StartedAt:    &now,
 			FinishedAt:   nil,
+			BaseCommit:   runRow.HeadCommit,
+			CommitSha:    "",
 		})
 		if uErr != nil {
 			if errors.Is(uErr, pgx.ErrNoRows) {
-				// F06: Run 已并发终态（如取消）或 revision 已变更，立即中止不再启动新协程。
 				return
 			}
 			logger.Error(dbCtx, "mark step running failed", zap.Int64("run_id", runID), zap.String("step_key", key), zap.Error(uErr))
@@ -1299,14 +1796,12 @@ func (s *runService) dispatch(runID int64) {
 		ctrl.inFlight[key] = stepFlight{revision: updated.Revision, cancel: stepCancel}
 		startedCount++
 
-		// 深拷贝上游 outputs 快照，确保并行协程无共享 map 竞争。
 		outputsSnap := cloneNestedMap(stepOutputs)
 		paramsSnap := cloneFlatMap(params)
-		s.launchStep(stepCtx, stepCancel, ctrl, runRow, def, stepDef, updated, paramsSnap, outputsSnap)
+		s.launchStep(stepCtx, stepCancel, ctrl, runRow, def, stepDef, updated, runVars, paramsSnap, outputsSnap)
 	}
 
-	// 4. 根据全部步骤当前状态计算 Run 状态并持久化（Spec 002 B5 & B6）。
-	s.recomputeAndPersistRunState(dbCtx, runRow, def, stepByKey, stepOutputs, startedCount > 0)
+	s.recomputeAndPersistRunState(dbCtx, runRow, def, stepByKey, runVars, stepOutputs, startedCount > 0)
 }
 
 func (s *runService) recomputeAndPersistRunState(
@@ -1314,6 +1809,7 @@ func (s *runService) recomputeAndPersistRunState(
 	runRow gen.WorkflowRun,
 	def *ir.Definition,
 	stepByKey map[string]gen.WorkflowStepRun,
+	runVars ir.RunVars,
 	stepOutputs map[string]map[string]any,
 	justStarted bool,
 ) {
@@ -1323,7 +1819,6 @@ func (s *runService) recomputeAndPersistRunState(
 
 	var (
 		hasRunning         bool
-		hasWaitingInput    bool
 		hasWaitingApproval bool
 		hasFailed          bool
 		hasCancelled       bool
@@ -1334,8 +1829,6 @@ func (s *runService) recomputeAndPersistRunState(
 		switch consts.StepStatus(st.Status) {
 		case consts.StepStatusRunning:
 			hasRunning = true
-		case consts.StepStatusWaitingInput:
-			hasWaitingInput = true
 		case consts.StepStatusWaitingApproval:
 			hasWaitingApproval = true
 		case consts.StepStatusFailed:
@@ -1359,9 +1852,6 @@ func (s *runService) recomputeAndPersistRunState(
 	switch {
 	case justStarted || hasRunning:
 		nextStatus = consts.RunStatusRunning
-	case hasWaitingInput:
-		// Spec 002 B5: 无 running 且无就绪步骤时，waiting_input 优先于 waiting_approval。
-		nextStatus = consts.RunStatusWaitingInput
 	case hasWaitingApproval:
 		nextStatus = consts.RunStatusWaitingApproval
 	case hasFailed:
@@ -1371,12 +1861,10 @@ func (s *runService) recomputeAndPersistRunState(
 			errMsg = firstErr
 		}
 	case hasCancelled:
-		// R10: 存在已取消步骤时，禁止判定 Run 为 succeeded。
 		nextStatus = consts.RunStatusCancelled
 		finishedAt = &now
 	case !hasPending:
-		// 全部步骤终结且无失败/取消，汇总顶层 outputs；若表达式渲染失败则置 Run failed（R12）。
-		topOutputs, rErr := renderTopOutputs(def, decodeJSONMap(runRow.Params), stepOutputs)
+		topOutputs, rErr := renderTopOutputs(def, runVars, decodeJSONMap(runRow.Params), stepOutputs)
 		if rErr != nil {
 			msg := rErr.Error()
 			errMsg = &msg
@@ -1403,14 +1891,12 @@ func (s *runService) recomputeAndPersistRunState(
 	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			// Run 已进入终态（如并发取消），保持终态不被覆盖（R07）。
 			return
 		}
 		logger.Error(ctx, "update run state failed", zap.Int64("run_id", runRow.ID), zap.Error(err))
 		return
 	}
 	if nextStatus.IsTerminal() {
-		// R10: Run 进入 cancelled 终态时同步清理任何残留未完成步骤，确保终态 Run 不含 pending/waiting 步骤。
 		if nextStatus == consts.RunStatusCancelled {
 			_ = dal.Get().CancelIncompleteStepRuns(ctx, runRow.ID)
 		}
@@ -1426,6 +1912,7 @@ func (s *runService) launchStep(
 	def *ir.Definition,
 	stepDef *ir.StepDef,
 	stepRow gen.WorkflowStepRun,
+	runVars ir.RunVars,
 	params map[string]any,
 	stepOutputs map[string]map[string]any,
 ) {
@@ -1450,7 +1937,7 @@ func (s *runService) launchStep(
 		exec, ok := s.executors[stepDef.Type]
 		if !ok {
 			releaseFlight()
-			s.finishStep(runRow.ID, def, stepDef, stepRow, StepExecResult{
+			s.finishStep(runRow.ID, stepDef, stepRow, StepExecResult{
 				Status:       consts.StepStatusFailed,
 				ErrorMessage: fmt.Sprintf("executor for step type %q is not registered", stepDef.Type),
 			})
@@ -1458,45 +1945,47 @@ func (s *runService) launchStep(
 		}
 
 		execCtx := &StepExecContext{
-			RunID:         runRow.ID,
-			StepRunID:     stepRow.ID,
-			Step:          stepDef,
-			Def:           def,
-			Params:        params,
-			StepOutputs:   stepOutputs,
-			WorkspaceDir:  runRow.WorkspaceDir,
-			WorkspaceMode: runRow.WorkspaceMode,
-			WorkerID:      runRow.WorkerID,
-			CLISessionID:  stepRow.CliSessionID,
-			Revision:      stepRow.Revision,
-			Attempt:       stepRow.Attempt,
-			WorkspaceMu:   &ctrl.workspaceMu,
-			DispatchTask:  s.dispatchWorkerTask,
+			RunID:              runRow.ID,
+			StepRunID:          stepRow.ID,
+			Step:               stepDef,
+			Def:                def,
+			RunVars:            runVars,
+			Params:             params,
+			StepOutputs:        stepOutputs,
+			WorkspaceDir:       runRow.NormalizedRepoPath,
+			WorkspaceMode:      runRow.WorkspaceMode,
+			BranchName:         runRow.BranchName,
+			BaseCommit:         runRow.BaseCommit,
+			ExpectedHeadCommit: runRow.HeadCommit,
+			SpecPath:           runRow.SpecPath,
+			RetryFeedback:      stepRow.RetryFeedback,
+			WorkerID:           runRow.WorkerID,
+			Revision:           stepRow.Revision,
+			Attempt:            stepRow.Attempt,
+			ArtifactRefs:       decodeArtifactRefs(runRow.ArtifactRefs),
+			DispatchTask:       s.dispatchWorkerTask,
 		}
 		res := exec.Execute(stepCtx, execCtx)
 		stepRow.Attempt = execCtx.Attempt
 
 		released := releaseFlight()
-		// 若运行期间整个 Run 已被取消，直接退出不覆盖 cancelled 状态。
 		if ctrl.ctx.Err() != nil {
 			return
 		}
-		// F03: 若仅本步骤旧修订被评审打回取消，不回写陈旧状态，并兜底触发一次调度推进新修订。
 		if stepCtx.Err() != nil {
 			if released {
 				s.scheduleAsync(runRow.ID)
 			}
 			return
 		}
-		s.finishStep(runRow.ID, def, stepDef, stepRow, res)
+		s.finishStep(runRow.ID, stepDef, stepRow, res)
 	}()
 }
 
-func (s *runService) finishStep(runID int64, def *ir.Definition, stepDef *ir.StepDef, stepRow gen.WorkflowStepRun, res StepExecResult) {
+func (s *runService) finishStep(runID int64, stepDef *ir.StepDef, stepRow gen.WorkflowStepRun, res StepExecResult) {
 	dbCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	// 再次检查 Run 是否在执行期间已被取消。
 	curRun, err := dal.Get().GetRunByID(dbCtx, runID)
 	if err != nil || consts.RunStatus(curRun.Status).IsTerminal() {
 		return
@@ -1511,14 +2000,9 @@ func (s *runService) finishStep(runID int64, def *ir.Definition, stepDef *ir.Ste
 		errMsg = &msg
 	}
 
-	finalAttempt := stepRow.Attempt
-	if finalAttempt <= 0 {
-		finalAttempt = 1
-	}
-
-	// 记录本次尝试日志与输出（含历史修订审计），失败时执行有限次重试并记录错误日志。
+	finalAttempt := maxInt32(stepRow.Attempt, 1)
 	var attFinishedAt *time.Time
-	if res.Status.IsTerminal() || res.PushBack != nil {
+	if res.Status.IsTerminal() {
 		attFinishedAt = &now
 	}
 	_ = retryDB(dbCtx, "finishStep.upsert_attempt", func(rctx context.Context) error {
@@ -1540,15 +2024,28 @@ func (s *runService) finishStep(runID int64, def *ir.Definition, stepDef *ir.Ste
 		return uErr
 	})
 
-	// 若触发了 Spec 003 B8 评审打回续聊，交由 push_back 处理器处理。
-	if res.PushBack != nil {
-		if handled := s.handlePushBack(dbCtx, curRun, def, stepDef, stepRow, &res); handled {
-			return
+	// 若在 git_worktree 模式下产生了新提交（含初始未提交 Spec 提交或步骤提交），同步更新 Run 的 head_commit / delivery_status / diff 摘要。
+	if curRun.WorkspaceMode == "git_worktree" && (res.CommitSHA != "" || res.SpecCommitted || (res.HeadCommit != "" && res.HeadCommit != curRun.HeadCommit)) {
+		newHead := res.HeadCommit
+		if newHead == "" {
+			newHead = res.CommitSHA
 		}
-		// 若打回事务重试后仍失败，刷新 errMsg 确保明确记录打回失败原因。
-		if res.ErrorMessage != "" {
-			msg := res.ErrorMessage
-			errMsg = &msg
+		if newHead != "" {
+			nextDelivery := curRun.DeliveryStatus
+			if newHead != curRun.BaseCommit && (nextDelivery == consts.DeliveryStatusNone || nextDelivery == "") {
+				nextDelivery = consts.DeliveryStatusPending
+			} else if res.CommitSHA != "" && nextDelivery != consts.DeliveryStatusDiscarded {
+				nextDelivery = consts.DeliveryStatusPending
+			}
+			_ = retryDB(dbCtx, "finishStep.update_run_git_progress", func(rctx context.Context) error {
+				return dal.Get().UpdateRunGitProgress(rctx, gen.UpdateRunGitProgressParams{
+					ID:             runID,
+					HeadCommit:     newHead,
+					DeliveryStatus: nextDelivery,
+					DiffStat:       res.DiffStat,
+					DiffPatch:      truncateStringBytes(res.DiffPatch, maxStoredDiffPatchBytes),
+				})
+			})
 		}
 	}
 
@@ -1556,7 +2053,6 @@ func (s *runService) finishStep(runID int64, def *ir.Definition, stepDef *ir.Ste
 	if res.Status.IsTerminal() {
 		stepFinishedAt = &now
 	}
-	// R07/R08: 仅当 Run 仍处于非终态且步骤 revision 未被评审打回递增时才回写步骤状态；过期分支仅留存 attempt 日志。
 	_, err = dal.Get().UpdateStepRunStateIfActive(dbCtx, gen.UpdateStepRunStateIfActiveParams{
 		RunID:        runID,
 		StepKey:      stepDef.Key,
@@ -1568,12 +2064,13 @@ func (s *runService) finishStep(runID int64, def *ir.Definition, stepDef *ir.Ste
 		ErrorMessage: errMsg,
 		StartedAt:    stepRow.StartedAt,
 		FinishedAt:   stepFinishedAt,
+		BaseCommit:   res.StepBaseCommit,
+		CommitSha:    res.CommitSHA,
 	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			logger.Info(dbCtx, "ignoring stale step completion (run terminal or revision superseded)",
 				zap.Int64("run_id", runID), zap.String("step_key", stepDef.Key), zap.Int32("revision", stepRow.Revision))
-			// F03: 若 Run 未终态（如旧修订被新修订取代），兜底触发一次调度避免新修订残留 pending。
 			if latestRun, gErr := dal.Get().GetRunByID(dbCtx, runID); gErr == nil && !consts.RunStatus(latestRun.Status).IsTerminal() {
 				s.scheduleAsync(runID)
 			}
@@ -1587,16 +2084,27 @@ func (s *runService) finishStep(runID int64, def *ir.Definition, stepDef *ir.Ste
 	s.dispatch(runID)
 }
 
-func renderTopOutputs(def *ir.Definition, params map[string]any, stepOutputs map[string]map[string]any) (map[string]any, error) {
+func renderTopOutputs(def *ir.Definition, runVars ir.RunVars, params map[string]any, stepOutputs map[string]map[string]any) (map[string]any, error) {
 	res := make(map[string]any, len(def.Outputs))
 	for k, expr := range def.Outputs {
-		rendered, err := ir.RenderTemplate(expr, params, stepOutputs)
+		rendered, err := ir.RenderTemplate(expr, runVars, params, stepOutputs)
 		if err != nil {
 			return nil, fmt.Errorf("render top output %q (%s): %w", k, expr, err)
 		}
 		res[k] = rendered
 	}
 	return res, nil
+}
+
+func runVarsFromRow(r gen.WorkflowRun) ir.RunVars {
+	branch := ""
+	if r.WorkspaceMode == "git_worktree" {
+		branch = r.BranchName
+	}
+	return ir.RunVars{
+		SpecPath: r.SpecPath,
+		Branch:   branch,
+	}
 }
 
 func toRunDetail(r gen.WorkflowRun, steps []gen.WorkflowStepRun) RunDetail {
@@ -1609,6 +2117,21 @@ func toRunDetail(r gen.WorkflowRun, steps []gen.WorkflowStepRun) RunDetail {
 		WorkflowID:         r.WorkflowID,
 		WorkflowVersion:    r.WorkflowVersion,
 		Status:             consts.RunStatus(r.Status).String(),
+		ProjectID:          r.ProjectID,
+		ProjectKey:         r.ProjectKey,
+		ProjectName:        r.ProjectName,
+		SpecPath:           r.SpecPath,
+		WorkspaceMode:      r.WorkspaceMode,
+		BranchName:         r.BranchName,
+		BaseBranch:         r.BaseBranch,
+		BaseCommit:         r.BaseCommit,
+		HeadCommit:         r.HeadCommit,
+		DeliveryStatus:     r.DeliveryStatus,
+		MergedTargetBranch: r.MergedTargetBranch,
+		MergeCommitSHA:     r.MergeCommitSha,
+		MergedAt:           r.MergedAt,
+		MergedBy:           r.MergedBy,
+		DiffStat:           r.DiffStat,
 		TriggerType:        consts.TriggerType(r.TriggerType).String(),
 		TriggeredByUserID:  r.TriggeredByUserID,
 		TriggeredBy:        r.TriggeredBy,
@@ -1624,15 +2147,26 @@ func toRunDetail(r gen.WorkflowRun, steps []gen.WorkflowStepRun) RunDetail {
 }
 
 func toStepRunDetail(st gen.WorkflowStepRun) StepRunDetail {
+	reviewFiles := make([]string, 0)
+	if len(st.ReviewFiles) > 0 {
+		_ = json.Unmarshal(st.ReviewFiles, &reviewFiles)
+	}
+	if reviewFiles == nil {
+		reviewFiles = make([]string, 0)
+	}
 	return StepRunDetail{
 		StepKey:          st.StepKey,
 		Type:             st.StepType,
 		Status:           consts.StepStatus(st.Status).String(),
 		Revision:         st.Revision,
 		Attempt:          st.Attempt,
+		BaseCommit:       st.BaseCommit,
+		CommitSHA:        st.CommitSha,
 		ExitCode:         st.ExitCode,
 		Outputs:          decodeJSONMap(st.Output),
 		ErrorMessage:     st.ErrorMessage,
+		ShowGitDiff:      st.ShowGitDiff,
+		ReviewFiles:      reviewFiles,
 		ApprovedByUserID: st.ApprovedByUserID,
 		ApprovedBy:       st.ApprovedBy,
 		ApprovalComment:  st.ApprovalComment,
@@ -1665,6 +2199,30 @@ func toStepLogsDetail(att gen.WorkflowStepAttempt) StepLogsDetail {
 		StartedAt:    &started,
 		FinishedAt:   att.FinishedAt,
 	}
+}
+
+func loadStepOutputsMap(ctx context.Context, runID int64) map[string]map[string]any {
+	steps, err := dal.Get().ListStepRunsByRunID(ctx, runID)
+	if err != nil {
+		return map[string]map[string]any{}
+	}
+	out := make(map[string]map[string]any, len(steps))
+	for _, st := range steps {
+		out[st.StepKey] = decodeJSONMap(st.Output)
+	}
+	return out
+}
+
+func decodeArtifactRefs(raw []byte) map[string]ArtifactRefEntry {
+	out := make(map[string]ArtifactRefEntry)
+	if len(raw) == 0 {
+		return out
+	}
+	_ = json.Unmarshal(raw, &out)
+	if out == nil {
+		return make(map[string]ArtifactRefEntry)
+	}
+	return out
 }
 
 func decodeJSONMap(raw []byte) map[string]any {
@@ -1722,6 +2280,13 @@ func maxInt32(a, b int32) int32 {
 	return b
 }
 
+func truncateStringBytes(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	return s[:maxBytes]
+}
+
 func detectArtifactContentType(relPath string, data []byte) string {
 	ext := strings.ToLower(filepath.Ext(relPath))
 	switch ext {
@@ -1741,20 +2306,6 @@ func detectArtifactContentType(relPath string, data []byte) string {
 		return "text/plain; charset=utf-8"
 	}
 	return http.DetectContentType(data)
-}
-
-func normalizeWorkspacePath(raw string, evalLocalSymlinks bool) string {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return ""
-	}
-	clean := filepath.Clean(trimmed)
-	if evalLocalSymlinks {
-		if resolved, err := filepath.EvalSymlinks(clean); err == nil {
-			return filepath.Clean(resolved)
-		}
-	}
-	return clean
 }
 
 func isUniqueConstraintError(err error) bool {

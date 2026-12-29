@@ -27,6 +27,7 @@ type Querier interface {
 	CompleteWorkerControlTask(ctx context.Context, arg CompleteWorkerControlTaskParams) (WorkerControlTask, error)
 	CompleteWorkerTask(ctx context.Context, arg CompleteWorkerTaskParams) (WorkerTask, error)
 	ConsumeWorkerEnrollToken(ctx context.Context, arg ConsumeWorkerEnrollTokenParams) (int64, error)
+	CountActiveInPlaceAssistantTurns(ctx context.Context, arg CountActiveInPlaceAssistantTurnsParams) (int64, error)
 	CountActiveInPlaceRuns(ctx context.Context, arg CountActiveInPlaceRunsParams) (int64, error)
 	CountActiveProjectControlTasks(ctx context.Context, projectID *int64) (int64, error)
 	CountActiveProjectRuns(ctx context.Context, projectID *int64) (int64, error)
@@ -41,7 +42,6 @@ type Querier interface {
 	CreateAssistant(ctx context.Context, arg CreateAssistantParams) (Assistant, error)
 	CreateAssistantMessage(ctx context.Context, arg CreateAssistantMessageParams) (AssistantMessage, error)
 	CreateAssistantSession(ctx context.Context, arg CreateAssistantSessionParams) (AssistantSession, error)
-	CreateChatMessage(ctx context.Context, arg CreateChatMessageParams) (WorkflowChatMessage, error)
 	CreateProject(ctx context.Context, arg CreateProjectParams) (Project, error)
 	CreateRun(ctx context.Context, arg CreateRunParams) (WorkflowRun, error)
 	CreateSeedAdminIfMissing(ctx context.Context, arg CreateSeedAdminIfMissingParams) error
@@ -70,11 +70,9 @@ type Querier interface {
 	GetAssistantSessionByID(ctx context.Context, arg GetAssistantSessionByIDParams) (AssistantSession, error)
 	GetAssistantSessionByIDForUpdate(ctx context.Context, arg GetAssistantSessionByIDForUpdateParams) (AssistantSession, error)
 	GetBuiltinWorker(ctx context.Context) (Worker, error)
-	GetLatestAssistantChatMessage(ctx context.Context, arg GetLatestAssistantChatMessageParams) (WorkflowChatMessage, error)
-	GetLatestDraftSpec(ctx context.Context, arg GetLatestDraftSpecParams) (*string, error)
 	GetLatestStepAttempt(ctx context.Context, arg GetLatestStepAttemptParams) (WorkflowStepAttempt, error)
 	GetLatestStepAttemptByRevision(ctx context.Context, arg GetLatestStepAttemptByRevisionParams) (WorkflowStepAttempt, error)
-	GetMaxChatTurn(ctx context.Context, arg GetMaxChatTurnParams) (int32, error)
+	GetLatestStepEventCoord(ctx context.Context, arg GetLatestStepEventCoordParams) (GetLatestStepEventCoordRow, error)
 	GetProjectByID(ctx context.Context, id int64) (Project, error)
 	GetProjectByIDForUpdate(ctx context.Context, id int64) (Project, error)
 	GetProjectByKey(ctx context.Context, key string) (Project, error)
@@ -98,16 +96,17 @@ type Querier interface {
 	GetWorkflowByKey(ctx context.Context, key string) (Workflow, error)
 	InsertAgentSkill(ctx context.Context, arg InsertAgentSkillParams) error
 	InsertAssistantSkill(ctx context.Context, arg InsertAssistantSkillParams) error
+	InsertStepEvent(ctx context.Context, arg InsertStepEventParams) error
 	ListActiveAdminsForUpdate(ctx context.Context) ([]int64, error)
 	ListAgentSkills(ctx context.Context, agentID int64) ([]Skill, error)
 	ListAssistantMessages(ctx context.Context, sessionID int64) ([]AssistantMessage, error)
 	ListAssistantSessions(ctx context.Context, assistantID int64) ([]AssistantSession, error)
 	ListAssistantSkills(ctx context.Context, assistantID int64) ([]Skill, error)
-	ListChatMessages(ctx context.Context, arg ListChatMessagesParams) ([]WorkflowChatMessage, error)
 	ListSkillsByAgentIDs(ctx context.Context, dollar_1 []int64) ([]ListSkillsByAgentIDsRow, error)
 	ListSkillsByAssistantIDs(ctx context.Context, dollar_1 []int64) ([]ListSkillsByAssistantIDsRow, error)
 	ListSkillsByKeys(ctx context.Context, dollar_1 []string) ([]Skill, error)
 	ListStepAttempts(ctx context.Context, arg ListStepAttemptsParams) ([]WorkflowStepAttempt, error)
+	ListStepEvents(ctx context.Context, arg ListStepEventsParams) ([]WorkflowStepEvent, error)
 	ListStepRunsByRunID(ctx context.Context, runID int64) ([]WorkflowStepRun, error)
 	ListUsers(ctx context.Context) ([]User, error)
 	ListWorkersByIDs(ctx context.Context, dollar_1 []int64) ([]Worker, error)
@@ -125,12 +124,15 @@ type Querier interface {
 	UpdateAssistantSession(ctx context.Context, arg UpdateAssistantSessionParams) (AssistantSession, error)
 	UpdateBuiltinWorkerCredential(ctx context.Context, arg UpdateBuiltinWorkerCredentialParams) (Worker, error)
 	UpdateProject(ctx context.Context, arg UpdateProjectParams) (Project, error)
+	UpdateRunArtifactRefs(ctx context.Context, arg UpdateRunArtifactRefsParams) error
+	UpdateRunBranchName(ctx context.Context, arg UpdateRunBranchNameParams) error
+	UpdateRunDeliveryStatus(ctx context.Context, arg UpdateRunDeliveryStatusParams) error
+	UpdateRunGitProgress(ctx context.Context, arg UpdateRunGitProgressParams) error
+	UpdateRunMergedDelivery(ctx context.Context, arg UpdateRunMergedDeliveryParams) (WorkflowRun, error)
 	UpdateRunState(ctx context.Context, arg UpdateRunStateParams) (WorkflowRun, error)
-	UpdateRunWorkspace(ctx context.Context, arg UpdateRunWorkspaceParams) error
 	UpdateSkill(ctx context.Context, arg UpdateSkillParams) (Skill, error)
 	UpdateStepRunApproval(ctx context.Context, arg UpdateStepRunApprovalParams) (WorkflowStepRun, error)
-	UpdateStepRunCLISessionID(ctx context.Context, arg UpdateStepRunCLISessionIDParams) error
-	UpdateStepRunState(ctx context.Context, arg UpdateStepRunStateParams) (WorkflowStepRun, error)
+	UpdateStepRunReviewContext(ctx context.Context, arg UpdateStepRunReviewContextParams) (WorkflowStepRun, error)
 	UpdateStepRunStateIfActive(ctx context.Context, arg UpdateStepRunStateIfActiveParams) (WorkflowStepRun, error)
 	UpdateUser(ctx context.Context, arg UpdateUserParams) (User, error)
 	UpdateUserPassword(ctx context.Context, arg UpdateUserPasswordParams) (User, error)

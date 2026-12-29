@@ -60,7 +60,7 @@ UPDATE workflow_step_runs
 SET
     status = 6,
     finished_at = COALESCE(finished_at, NOW())
-WHERE run_id = $1 AND status IN (1, 2, 3, 7)
+WHERE run_id = $1 AND status IN (1, 2, 3)
 `
 
 func (q *Queries) CancelIncompleteStepRuns(ctx context.Context, runID int64) error {
@@ -72,7 +72,7 @@ const compareAndSwapStepStatus = `-- name: CompareAndSwapStepStatus :one
 UPDATE workflow_step_runs
 SET status = $3
 WHERE run_id = $1 AND step_key = $2 AND status = $4
-RETURNING id, run_id, step_key, status, output, error_message, started_at, finished_at, created_at, step_type, revision, attempt, exit_code, cli_session_id, approved_by_user_id, approved_by, approval_comment
+RETURNING id, run_id, step_key, status, output, error_message, started_at, finished_at, created_at, step_type, revision, attempt, exit_code, approved_by_user_id, approved_by, approval_comment, base_commit, commit_sha, show_git_diff, review_files, retry_feedback
 `
 
 type CompareAndSwapStepStatusParams struct {
@@ -104,10 +104,14 @@ func (q *Queries) CompareAndSwapStepStatus(ctx context.Context, arg CompareAndSw
 		&i.Revision,
 		&i.Attempt,
 		&i.ExitCode,
-		&i.CliSessionID,
 		&i.ApprovedByUserID,
 		&i.ApprovedBy,
 		&i.ApprovalComment,
+		&i.BaseCommit,
+		&i.CommitSha,
+		&i.ShowGitDiff,
+		&i.ReviewFiles,
+		&i.RetryFeedback,
 	)
 	return i, err
 }
@@ -116,75 +120,21 @@ const countActiveInPlaceRuns = `-- name: CountActiveInPlaceRuns :one
 SELECT COUNT(*)::bigint AS cnt
 FROM workflow_runs
 WHERE worker_id = $1
-  AND workspace_dir = $2
+  AND normalized_repo_path = $2
   AND workspace_mode = 'in_place'
-  AND status IN (1, 2, 3, 7)
+  AND status IN (1, 2, 3)
 `
 
 type CountActiveInPlaceRunsParams struct {
-	WorkerID     *int64
-	WorkspaceDir string
+	WorkerID           *int64
+	NormalizedRepoPath string
 }
 
 func (q *Queries) CountActiveInPlaceRuns(ctx context.Context, arg CountActiveInPlaceRunsParams) (int64, error) {
-	row := q.db.QueryRow(ctx, countActiveInPlaceRuns, arg.WorkerID, arg.WorkspaceDir)
+	row := q.db.QueryRow(ctx, countActiveInPlaceRuns, arg.WorkerID, arg.NormalizedRepoPath)
 	var cnt int64
 	err := row.Scan(&cnt)
 	return cnt, err
-}
-
-const createChatMessage = `-- name: CreateChatMessage :one
-INSERT INTO workflow_chat_messages (
-    run_id,
-    step_key,
-    revision,
-    turn,
-    role,
-    content,
-    ready_to_complete,
-    draft_spec
-) VALUES (
-    $1, $2, $3, $4, $5, $6, $7, $8
-)
-RETURNING id, run_id, step_key, revision, turn, role, content, ready_to_complete, draft_spec, created_at
-`
-
-type CreateChatMessageParams struct {
-	RunID           int64
-	StepKey         string
-	Revision        int32
-	Turn            int32
-	Role            string
-	Content         string
-	ReadyToComplete bool
-	DraftSpec       *string
-}
-
-func (q *Queries) CreateChatMessage(ctx context.Context, arg CreateChatMessageParams) (WorkflowChatMessage, error) {
-	row := q.db.QueryRow(ctx, createChatMessage,
-		arg.RunID,
-		arg.StepKey,
-		arg.Revision,
-		arg.Turn,
-		arg.Role,
-		arg.Content,
-		arg.ReadyToComplete,
-		arg.DraftSpec,
-	)
-	var i WorkflowChatMessage
-	err := row.Scan(
-		&i.ID,
-		&i.RunID,
-		&i.StepKey,
-		&i.Revision,
-		&i.Turn,
-		&i.Role,
-		&i.Content,
-		&i.ReadyToComplete,
-		&i.DraftSpec,
-		&i.CreatedAt,
-	)
-	return i, err
 }
 
 const createRun = `-- name: CreateRun :one
@@ -200,11 +150,22 @@ INSERT INTO workflow_runs (
     workspace_dir,
     outputs,
     worker_id,
-    workspace_mode
+    workspace_mode,
+    project_id,
+    project_key,
+    project_name,
+    repo_path,
+    normalized_repo_path,
+    spec_path,
+    base_branch,
+    branch_name,
+    base_commit,
+    head_commit,
+    delivery_status
 ) VALUES (
-    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12
+    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23
 )
-RETURNING id, workflow_id, workflow_version, status, trigger_type, triggered_by, params, started_at, finished_at, created_at, definition_snapshot, workspace_dir, outputs, error_message, worker_id, workspace_mode, triggered_by_user_id, project_id
+RETURNING id, workflow_id, workflow_version, status, trigger_type, triggered_by, params, started_at, finished_at, created_at, definition_snapshot, workspace_dir, outputs, error_message, worker_id, workspace_mode, triggered_by_user_id, project_id, project_key, project_name, repo_path, normalized_repo_path, spec_path, base_branch, branch_name, base_commit, head_commit, delivery_status, merged_target_branch, merge_commit_sha, merged_at, merged_by, diff_stat, diff_patch, artifact_refs
 `
 
 type CreateRunParams struct {
@@ -220,6 +181,17 @@ type CreateRunParams struct {
 	Outputs            []byte
 	WorkerID           *int64
 	WorkspaceMode      string
+	ProjectID          *int64
+	ProjectKey         string
+	ProjectName        string
+	RepoPath           string
+	NormalizedRepoPath string
+	SpecPath           string
+	BaseBranch         string
+	BranchName         string
+	BaseCommit         string
+	HeadCommit         string
+	DeliveryStatus     string
 }
 
 func (q *Queries) CreateRun(ctx context.Context, arg CreateRunParams) (WorkflowRun, error) {
@@ -236,6 +208,17 @@ func (q *Queries) CreateRun(ctx context.Context, arg CreateRunParams) (WorkflowR
 		arg.Outputs,
 		arg.WorkerID,
 		arg.WorkspaceMode,
+		arg.ProjectID,
+		arg.ProjectKey,
+		arg.ProjectName,
+		arg.RepoPath,
+		arg.NormalizedRepoPath,
+		arg.SpecPath,
+		arg.BaseBranch,
+		arg.BranchName,
+		arg.BaseCommit,
+		arg.HeadCommit,
+		arg.DeliveryStatus,
 	)
 	var i WorkflowRun
 	err := row.Scan(
@@ -257,6 +240,23 @@ func (q *Queries) CreateRun(ctx context.Context, arg CreateRunParams) (WorkflowR
 		&i.WorkspaceMode,
 		&i.TriggeredByUserID,
 		&i.ProjectID,
+		&i.ProjectKey,
+		&i.ProjectName,
+		&i.RepoPath,
+		&i.NormalizedRepoPath,
+		&i.SpecPath,
+		&i.BaseBranch,
+		&i.BranchName,
+		&i.BaseCommit,
+		&i.HeadCommit,
+		&i.DeliveryStatus,
+		&i.MergedTargetBranch,
+		&i.MergeCommitSha,
+		&i.MergedAt,
+		&i.MergedBy,
+		&i.DiffStat,
+		&i.DiffPatch,
+		&i.ArtifactRefs,
 	)
 	return i, err
 }
@@ -269,21 +269,25 @@ INSERT INTO workflow_step_runs (
     output,
     step_type,
     revision,
-    attempt
+    attempt,
+    show_git_diff,
+    review_files
 ) VALUES (
-    $1, $2, $3, $4, $5, $6, $7
+    $1, $2, $3, $4, $5, $6, $7, $8, $9
 )
-RETURNING id, run_id, step_key, status, output, error_message, started_at, finished_at, created_at, step_type, revision, attempt, exit_code, cli_session_id, approved_by_user_id, approved_by, approval_comment
+RETURNING id, run_id, step_key, status, output, error_message, started_at, finished_at, created_at, step_type, revision, attempt, exit_code, approved_by_user_id, approved_by, approval_comment, base_commit, commit_sha, show_git_diff, review_files, retry_feedback
 `
 
 type CreateStepRunParams struct {
-	RunID    int64
-	StepKey  string
-	Status   int16
-	Output   []byte
-	StepType string
-	Revision int32
-	Attempt  int32
+	RunID       int64
+	StepKey     string
+	Status      int16
+	Output      []byte
+	StepType    string
+	Revision    int32
+	Attempt     int32
+	ShowGitDiff bool
+	ReviewFiles []byte
 }
 
 func (q *Queries) CreateStepRun(ctx context.Context, arg CreateStepRunParams) (WorkflowStepRun, error) {
@@ -295,6 +299,8 @@ func (q *Queries) CreateStepRun(ctx context.Context, arg CreateStepRunParams) (W
 		arg.StepType,
 		arg.Revision,
 		arg.Attempt,
+		arg.ShowGitDiff,
+		arg.ReviewFiles,
 	)
 	var i WorkflowStepRun
 	err := row.Scan(
@@ -311,65 +317,16 @@ func (q *Queries) CreateStepRun(ctx context.Context, arg CreateStepRunParams) (W
 		&i.Revision,
 		&i.Attempt,
 		&i.ExitCode,
-		&i.CliSessionID,
 		&i.ApprovedByUserID,
 		&i.ApprovedBy,
 		&i.ApprovalComment,
+		&i.BaseCommit,
+		&i.CommitSha,
+		&i.ShowGitDiff,
+		&i.ReviewFiles,
+		&i.RetryFeedback,
 	)
 	return i, err
-}
-
-const getLatestAssistantChatMessage = `-- name: GetLatestAssistantChatMessage :one
-SELECT id, run_id, step_key, revision, turn, role, content, ready_to_complete, draft_spec, created_at
-FROM workflow_chat_messages
-WHERE run_id = $1 AND step_key = $2 AND revision = $3 AND role = 'assistant'
-ORDER BY id DESC
-LIMIT 1
-`
-
-type GetLatestAssistantChatMessageParams struct {
-	RunID    int64
-	StepKey  string
-	Revision int32
-}
-
-func (q *Queries) GetLatestAssistantChatMessage(ctx context.Context, arg GetLatestAssistantChatMessageParams) (WorkflowChatMessage, error) {
-	row := q.db.QueryRow(ctx, getLatestAssistantChatMessage, arg.RunID, arg.StepKey, arg.Revision)
-	var i WorkflowChatMessage
-	err := row.Scan(
-		&i.ID,
-		&i.RunID,
-		&i.StepKey,
-		&i.Revision,
-		&i.Turn,
-		&i.Role,
-		&i.Content,
-		&i.ReadyToComplete,
-		&i.DraftSpec,
-		&i.CreatedAt,
-	)
-	return i, err
-}
-
-const getLatestDraftSpec = `-- name: GetLatestDraftSpec :one
-SELECT draft_spec
-FROM workflow_chat_messages
-WHERE run_id = $1 AND step_key = $2 AND revision = $3 AND draft_spec IS NOT NULL AND draft_spec <> ''
-ORDER BY id DESC
-LIMIT 1
-`
-
-type GetLatestDraftSpecParams struct {
-	RunID    int64
-	StepKey  string
-	Revision int32
-}
-
-func (q *Queries) GetLatestDraftSpec(ctx context.Context, arg GetLatestDraftSpecParams) (*string, error) {
-	row := q.db.QueryRow(ctx, getLatestDraftSpec, arg.RunID, arg.StepKey, arg.Revision)
-	var draft_spec *string
-	err := row.Scan(&draft_spec)
-	return draft_spec, err
 }
 
 const getLatestStepAttempt = `-- name: GetLatestStepAttempt :one
@@ -445,26 +402,33 @@ func (q *Queries) GetLatestStepAttemptByRevision(ctx context.Context, arg GetLat
 	return i, err
 }
 
-const getMaxChatTurn = `-- name: GetMaxChatTurn :one
-SELECT COALESCE(MAX(turn), 0)::int AS max_turn
-FROM workflow_chat_messages
+const getLatestStepEventCoord = `-- name: GetLatestStepEventCoord :one
+SELECT revision, attempt
+FROM workflow_step_events
 WHERE run_id = $1 AND step_key = $2
+ORDER BY revision DESC, attempt DESC, seq DESC
+LIMIT 1
 `
 
-type GetMaxChatTurnParams struct {
+type GetLatestStepEventCoordParams struct {
 	RunID   int64
 	StepKey string
 }
 
-func (q *Queries) GetMaxChatTurn(ctx context.Context, arg GetMaxChatTurnParams) (int32, error) {
-	row := q.db.QueryRow(ctx, getMaxChatTurn, arg.RunID, arg.StepKey)
-	var max_turn int32
-	err := row.Scan(&max_turn)
-	return max_turn, err
+type GetLatestStepEventCoordRow struct {
+	Revision int32
+	Attempt  int32
+}
+
+func (q *Queries) GetLatestStepEventCoord(ctx context.Context, arg GetLatestStepEventCoordParams) (GetLatestStepEventCoordRow, error) {
+	row := q.db.QueryRow(ctx, getLatestStepEventCoord, arg.RunID, arg.StepKey)
+	var i GetLatestStepEventCoordRow
+	err := row.Scan(&i.Revision, &i.Attempt)
+	return i, err
 }
 
 const getRunByID = `-- name: GetRunByID :one
-SELECT id, workflow_id, workflow_version, status, trigger_type, triggered_by, params, started_at, finished_at, created_at, definition_snapshot, workspace_dir, outputs, error_message, worker_id, workspace_mode, triggered_by_user_id, project_id
+SELECT id, workflow_id, workflow_version, status, trigger_type, triggered_by, params, started_at, finished_at, created_at, definition_snapshot, workspace_dir, outputs, error_message, worker_id, workspace_mode, triggered_by_user_id, project_id, project_key, project_name, repo_path, normalized_repo_path, spec_path, base_branch, branch_name, base_commit, head_commit, delivery_status, merged_target_branch, merge_commit_sha, merged_at, merged_by, diff_stat, diff_patch, artifact_refs
 FROM workflow_runs
 WHERE id = $1
 `
@@ -491,12 +455,29 @@ func (q *Queries) GetRunByID(ctx context.Context, id int64) (WorkflowRun, error)
 		&i.WorkspaceMode,
 		&i.TriggeredByUserID,
 		&i.ProjectID,
+		&i.ProjectKey,
+		&i.ProjectName,
+		&i.RepoPath,
+		&i.NormalizedRepoPath,
+		&i.SpecPath,
+		&i.BaseBranch,
+		&i.BranchName,
+		&i.BaseCommit,
+		&i.HeadCommit,
+		&i.DeliveryStatus,
+		&i.MergedTargetBranch,
+		&i.MergeCommitSha,
+		&i.MergedAt,
+		&i.MergedBy,
+		&i.DiffStat,
+		&i.DiffPatch,
+		&i.ArtifactRefs,
 	)
 	return i, err
 }
 
 const getRunByIDForUpdate = `-- name: GetRunByIDForUpdate :one
-SELECT id, workflow_id, workflow_version, status, trigger_type, triggered_by, params, started_at, finished_at, created_at, definition_snapshot, workspace_dir, outputs, error_message, worker_id, workspace_mode, triggered_by_user_id, project_id
+SELECT id, workflow_id, workflow_version, status, trigger_type, triggered_by, params, started_at, finished_at, created_at, definition_snapshot, workspace_dir, outputs, error_message, worker_id, workspace_mode, triggered_by_user_id, project_id, project_key, project_name, repo_path, normalized_repo_path, spec_path, base_branch, branch_name, base_commit, head_commit, delivery_status, merged_target_branch, merge_commit_sha, merged_at, merged_by, diff_stat, diff_patch, artifact_refs
 FROM workflow_runs
 WHERE id = $1
 FOR UPDATE
@@ -524,6 +505,23 @@ func (q *Queries) GetRunByIDForUpdate(ctx context.Context, id int64) (WorkflowRu
 		&i.WorkspaceMode,
 		&i.TriggeredByUserID,
 		&i.ProjectID,
+		&i.ProjectKey,
+		&i.ProjectName,
+		&i.RepoPath,
+		&i.NormalizedRepoPath,
+		&i.SpecPath,
+		&i.BaseBranch,
+		&i.BranchName,
+		&i.BaseCommit,
+		&i.HeadCommit,
+		&i.DeliveryStatus,
+		&i.MergedTargetBranch,
+		&i.MergeCommitSha,
+		&i.MergedAt,
+		&i.MergedBy,
+		&i.DiffStat,
+		&i.DiffPatch,
+		&i.ArtifactRefs,
 	)
 	return i, err
 }
@@ -570,7 +568,7 @@ func (q *Queries) GetStepAttemptByRevisionAndAttempt(ctx context.Context, arg Ge
 }
 
 const getStepRun = `-- name: GetStepRun :one
-SELECT id, run_id, step_key, status, output, error_message, started_at, finished_at, created_at, step_type, revision, attempt, exit_code, cli_session_id, approved_by_user_id, approved_by, approval_comment
+SELECT id, run_id, step_key, status, output, error_message, started_at, finished_at, created_at, step_type, revision, attempt, exit_code, approved_by_user_id, approved_by, approval_comment, base_commit, commit_sha, show_git_diff, review_files, retry_feedback
 FROM workflow_step_runs
 WHERE run_id = $1 AND step_key = $2
 `
@@ -597,55 +595,57 @@ func (q *Queries) GetStepRun(ctx context.Context, arg GetStepRunParams) (Workflo
 		&i.Revision,
 		&i.Attempt,
 		&i.ExitCode,
-		&i.CliSessionID,
 		&i.ApprovedByUserID,
 		&i.ApprovedBy,
 		&i.ApprovalComment,
+		&i.BaseCommit,
+		&i.CommitSha,
+		&i.ShowGitDiff,
+		&i.ReviewFiles,
+		&i.RetryFeedback,
 	)
 	return i, err
 }
 
-const listChatMessages = `-- name: ListChatMessages :many
-SELECT id, run_id, step_key, revision, turn, role, content, ready_to_complete, draft_spec, created_at
-FROM workflow_chat_messages
-WHERE run_id = $1 AND step_key = $2
-ORDER BY id ASC
+const insertStepEvent = `-- name: InsertStepEvent :exec
+INSERT INTO workflow_step_events (
+    task_id,
+    run_id,
+    step_key,
+    revision,
+    attempt,
+    seq,
+    event_type,
+    payload
+) VALUES (
+    $1, $2, $3, $4, $5, $6, $7, $8
+)
+ON CONFLICT (task_id, seq) DO NOTHING
 `
 
-type ListChatMessagesParams struct {
-	RunID   int64
-	StepKey string
+type InsertStepEventParams struct {
+	TaskID    int64
+	RunID     int64
+	StepKey   string
+	Revision  int32
+	Attempt   int32
+	Seq       int64
+	EventType string
+	Payload   []byte
 }
 
-func (q *Queries) ListChatMessages(ctx context.Context, arg ListChatMessagesParams) ([]WorkflowChatMessage, error) {
-	rows, err := q.db.Query(ctx, listChatMessages, arg.RunID, arg.StepKey)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	items := []WorkflowChatMessage{}
-	for rows.Next() {
-		var i WorkflowChatMessage
-		if err := rows.Scan(
-			&i.ID,
-			&i.RunID,
-			&i.StepKey,
-			&i.Revision,
-			&i.Turn,
-			&i.Role,
-			&i.Content,
-			&i.ReadyToComplete,
-			&i.DraftSpec,
-			&i.CreatedAt,
-		); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
+func (q *Queries) InsertStepEvent(ctx context.Context, arg InsertStepEventParams) error {
+	_, err := q.db.Exec(ctx, insertStepEvent,
+		arg.TaskID,
+		arg.RunID,
+		arg.StepKey,
+		arg.Revision,
+		arg.Attempt,
+		arg.Seq,
+		arg.EventType,
+		arg.Payload,
+	)
+	return err
 }
 
 const listStepAttempts = `-- name: ListStepAttempts :many
@@ -696,8 +696,64 @@ func (q *Queries) ListStepAttempts(ctx context.Context, arg ListStepAttemptsPara
 	return items, nil
 }
 
+const listStepEvents = `-- name: ListStepEvents :many
+SELECT id, task_id, run_id, step_key, revision, attempt, seq, event_type, payload, created_at
+FROM workflow_step_events
+WHERE run_id = $1
+  AND step_key = $2
+  AND revision = $3
+  AND attempt = $4
+  AND seq > $5
+ORDER BY seq ASC
+`
+
+type ListStepEventsParams struct {
+	RunID    int64
+	StepKey  string
+	Revision int32
+	Attempt  int32
+	Seq      int64
+}
+
+func (q *Queries) ListStepEvents(ctx context.Context, arg ListStepEventsParams) ([]WorkflowStepEvent, error) {
+	rows, err := q.db.Query(ctx, listStepEvents,
+		arg.RunID,
+		arg.StepKey,
+		arg.Revision,
+		arg.Attempt,
+		arg.Seq,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []WorkflowStepEvent{}
+	for rows.Next() {
+		var i WorkflowStepEvent
+		if err := rows.Scan(
+			&i.ID,
+			&i.TaskID,
+			&i.RunID,
+			&i.StepKey,
+			&i.Revision,
+			&i.Attempt,
+			&i.Seq,
+			&i.EventType,
+			&i.Payload,
+			&i.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listStepRunsByRunID = `-- name: ListStepRunsByRunID :many
-SELECT id, run_id, step_key, status, output, error_message, started_at, finished_at, created_at, step_type, revision, attempt, exit_code, cli_session_id, approved_by_user_id, approved_by, approval_comment
+SELECT id, run_id, step_key, status, output, error_message, started_at, finished_at, created_at, step_type, revision, attempt, exit_code, approved_by_user_id, approved_by, approval_comment, base_commit, commit_sha, show_git_diff, review_files, retry_feedback
 FROM workflow_step_runs
 WHERE run_id = $1
 ORDER BY id ASC
@@ -726,10 +782,14 @@ func (q *Queries) ListStepRunsByRunID(ctx context.Context, runID int64) ([]Workf
 			&i.Revision,
 			&i.Attempt,
 			&i.ExitCode,
-			&i.CliSessionID,
 			&i.ApprovedByUserID,
 			&i.ApprovedBy,
 			&i.ApprovalComment,
+			&i.BaseCommit,
+			&i.CommitSha,
+			&i.ShowGitDiff,
+			&i.ReviewFiles,
+			&i.RetryFeedback,
 		); err != nil {
 			return nil, err
 		}
@@ -778,16 +838,23 @@ SET
     exit_code = NULL,
     output = '{}'::jsonb,
     error_message = NULL,
+    base_commit = '',
+    commit_sha = '',
+    approved_by_user_id = NULL,
+    approved_by = '',
+    approval_comment = '',
+    retry_feedback = $5,
     started_at = NULL,
     finished_at = NULL
 WHERE run_id = $1 AND step_key = $2
 `
 
 type ResetStepRunForRevisionParams struct {
-	RunID    int64
-	StepKey  string
-	Status   int16
-	Revision int32
+	RunID         int64
+	StepKey       string
+	Status        int16
+	Revision      int32
+	RetryFeedback string
 }
 
 func (q *Queries) ResetStepRunForRevision(ctx context.Context, arg ResetStepRunForRevisionParams) error {
@@ -796,8 +863,155 @@ func (q *Queries) ResetStepRunForRevision(ctx context.Context, arg ResetStepRunF
 		arg.StepKey,
 		arg.Status,
 		arg.Revision,
+		arg.RetryFeedback,
 	)
 	return err
+}
+
+const updateRunArtifactRefs = `-- name: UpdateRunArtifactRefs :exec
+UPDATE workflow_runs
+SET artifact_refs = $2
+WHERE id = $1
+`
+
+type UpdateRunArtifactRefsParams struct {
+	ID           int64
+	ArtifactRefs []byte
+}
+
+func (q *Queries) UpdateRunArtifactRefs(ctx context.Context, arg UpdateRunArtifactRefsParams) error {
+	_, err := q.db.Exec(ctx, updateRunArtifactRefs, arg.ID, arg.ArtifactRefs)
+	return err
+}
+
+const updateRunBranchName = `-- name: UpdateRunBranchName :exec
+UPDATE workflow_runs
+SET branch_name = $2
+WHERE id = $1
+`
+
+type UpdateRunBranchNameParams struct {
+	ID         int64
+	BranchName string
+}
+
+func (q *Queries) UpdateRunBranchName(ctx context.Context, arg UpdateRunBranchNameParams) error {
+	_, err := q.db.Exec(ctx, updateRunBranchName, arg.ID, arg.BranchName)
+	return err
+}
+
+const updateRunDeliveryStatus = `-- name: UpdateRunDeliveryStatus :exec
+UPDATE workflow_runs
+SET delivery_status = $2
+WHERE id = $1
+`
+
+type UpdateRunDeliveryStatusParams struct {
+	ID             int64
+	DeliveryStatus string
+}
+
+func (q *Queries) UpdateRunDeliveryStatus(ctx context.Context, arg UpdateRunDeliveryStatusParams) error {
+	_, err := q.db.Exec(ctx, updateRunDeliveryStatus, arg.ID, arg.DeliveryStatus)
+	return err
+}
+
+const updateRunGitProgress = `-- name: UpdateRunGitProgress :exec
+UPDATE workflow_runs
+SET
+    head_commit = $2,
+    delivery_status = $3,
+    diff_stat = $4,
+    diff_patch = $5
+WHERE id = $1
+`
+
+type UpdateRunGitProgressParams struct {
+	ID             int64
+	HeadCommit     string
+	DeliveryStatus string
+	DiffStat       string
+	DiffPatch      string
+}
+
+func (q *Queries) UpdateRunGitProgress(ctx context.Context, arg UpdateRunGitProgressParams) error {
+	_, err := q.db.Exec(ctx, updateRunGitProgress,
+		arg.ID,
+		arg.HeadCommit,
+		arg.DeliveryStatus,
+		arg.DiffStat,
+		arg.DiffPatch,
+	)
+	return err
+}
+
+const updateRunMergedDelivery = `-- name: UpdateRunMergedDelivery :one
+UPDATE workflow_runs
+SET
+    delivery_status = 'merged',
+    merged_target_branch = $2,
+    merge_commit_sha = $3,
+    merged_at = $4,
+    merged_by = $5
+WHERE id = $1
+RETURNING id, workflow_id, workflow_version, status, trigger_type, triggered_by, params, started_at, finished_at, created_at, definition_snapshot, workspace_dir, outputs, error_message, worker_id, workspace_mode, triggered_by_user_id, project_id, project_key, project_name, repo_path, normalized_repo_path, spec_path, base_branch, branch_name, base_commit, head_commit, delivery_status, merged_target_branch, merge_commit_sha, merged_at, merged_by, diff_stat, diff_patch, artifact_refs
+`
+
+type UpdateRunMergedDeliveryParams struct {
+	ID                 int64
+	MergedTargetBranch string
+	MergeCommitSha     string
+	MergedAt           *time.Time
+	MergedBy           string
+}
+
+func (q *Queries) UpdateRunMergedDelivery(ctx context.Context, arg UpdateRunMergedDeliveryParams) (WorkflowRun, error) {
+	row := q.db.QueryRow(ctx, updateRunMergedDelivery,
+		arg.ID,
+		arg.MergedTargetBranch,
+		arg.MergeCommitSha,
+		arg.MergedAt,
+		arg.MergedBy,
+	)
+	var i WorkflowRun
+	err := row.Scan(
+		&i.ID,
+		&i.WorkflowID,
+		&i.WorkflowVersion,
+		&i.Status,
+		&i.TriggerType,
+		&i.TriggeredBy,
+		&i.Params,
+		&i.StartedAt,
+		&i.FinishedAt,
+		&i.CreatedAt,
+		&i.DefinitionSnapshot,
+		&i.WorkspaceDir,
+		&i.Outputs,
+		&i.ErrorMessage,
+		&i.WorkerID,
+		&i.WorkspaceMode,
+		&i.TriggeredByUserID,
+		&i.ProjectID,
+		&i.ProjectKey,
+		&i.ProjectName,
+		&i.RepoPath,
+		&i.NormalizedRepoPath,
+		&i.SpecPath,
+		&i.BaseBranch,
+		&i.BranchName,
+		&i.BaseCommit,
+		&i.HeadCommit,
+		&i.DeliveryStatus,
+		&i.MergedTargetBranch,
+		&i.MergeCommitSha,
+		&i.MergedAt,
+		&i.MergedBy,
+		&i.DiffStat,
+		&i.DiffPatch,
+		&i.ArtifactRefs,
+	)
+	return i, err
 }
 
 const updateRunState = `-- name: UpdateRunState :one
@@ -810,7 +1024,7 @@ SET
     finished_at = COALESCE($6, finished_at)
 WHERE id = $1
   AND status NOT IN (4, 5, 6)
-RETURNING id, workflow_id, workflow_version, status, trigger_type, triggered_by, params, started_at, finished_at, created_at, definition_snapshot, workspace_dir, outputs, error_message, worker_id, workspace_mode, triggered_by_user_id, project_id
+RETURNING id, workflow_id, workflow_version, status, trigger_type, triggered_by, params, started_at, finished_at, created_at, definition_snapshot, workspace_dir, outputs, error_message, worker_id, workspace_mode, triggered_by_user_id, project_id, project_key, project_name, repo_path, normalized_repo_path, spec_path, base_branch, branch_name, base_commit, head_commit, delivery_status, merged_target_branch, merge_commit_sha, merged_at, merged_by, diff_stat, diff_patch, artifact_refs
 `
 
 type UpdateRunStateParams struct {
@@ -851,24 +1065,25 @@ func (q *Queries) UpdateRunState(ctx context.Context, arg UpdateRunStateParams) 
 		&i.WorkspaceMode,
 		&i.TriggeredByUserID,
 		&i.ProjectID,
+		&i.ProjectKey,
+		&i.ProjectName,
+		&i.RepoPath,
+		&i.NormalizedRepoPath,
+		&i.SpecPath,
+		&i.BaseBranch,
+		&i.BranchName,
+		&i.BaseCommit,
+		&i.HeadCommit,
+		&i.DeliveryStatus,
+		&i.MergedTargetBranch,
+		&i.MergeCommitSha,
+		&i.MergedAt,
+		&i.MergedBy,
+		&i.DiffStat,
+		&i.DiffPatch,
+		&i.ArtifactRefs,
 	)
 	return i, err
-}
-
-const updateRunWorkspace = `-- name: UpdateRunWorkspace :exec
-UPDATE workflow_runs
-SET workspace_dir = $2
-WHERE id = $1
-`
-
-type UpdateRunWorkspaceParams struct {
-	ID           int64
-	WorkspaceDir string
-}
-
-func (q *Queries) UpdateRunWorkspace(ctx context.Context, arg UpdateRunWorkspaceParams) error {
-	_, err := q.db.Exec(ctx, updateRunWorkspace, arg.ID, arg.WorkspaceDir)
-	return err
 }
 
 const updateStepRunApproval = `-- name: UpdateStepRunApproval :one
@@ -886,7 +1101,7 @@ SET
     approved_by = $12,
     approval_comment = $13
 WHERE run_id = $1 AND step_key = $2
-RETURNING id, run_id, step_key, status, output, error_message, started_at, finished_at, created_at, step_type, revision, attempt, exit_code, cli_session_id, approved_by_user_id, approved_by, approval_comment
+RETURNING id, run_id, step_key, status, output, error_message, started_at, finished_at, created_at, step_type, revision, attempt, exit_code, approved_by_user_id, approved_by, approval_comment, base_commit, commit_sha, show_git_diff, review_files, retry_feedback
 `
 
 type UpdateStepRunApprovalParams struct {
@@ -936,71 +1151,62 @@ func (q *Queries) UpdateStepRunApproval(ctx context.Context, arg UpdateStepRunAp
 		&i.Revision,
 		&i.Attempt,
 		&i.ExitCode,
-		&i.CliSessionID,
 		&i.ApprovedByUserID,
 		&i.ApprovedBy,
 		&i.ApprovalComment,
+		&i.BaseCommit,
+		&i.CommitSha,
+		&i.ShowGitDiff,
+		&i.ReviewFiles,
+		&i.RetryFeedback,
 	)
 	return i, err
 }
 
-const updateStepRunCLISessionID = `-- name: UpdateStepRunCLISessionID :exec
-UPDATE workflow_step_runs
-SET cli_session_id = $3
-WHERE run_id = $1 AND step_key = $2
-`
-
-type UpdateStepRunCLISessionIDParams struct {
-	RunID        int64
-	StepKey      string
-	CliSessionID string
-}
-
-func (q *Queries) UpdateStepRunCLISessionID(ctx context.Context, arg UpdateStepRunCLISessionIDParams) error {
-	_, err := q.db.Exec(ctx, updateStepRunCLISessionID, arg.RunID, arg.StepKey, arg.CliSessionID)
-	return err
-}
-
-const updateStepRunState = `-- name: UpdateStepRunState :one
+const updateStepRunReviewContext = `-- name: UpdateStepRunReviewContext :one
 UPDATE workflow_step_runs
 SET
     status = $3,
-    revision = $4,
     attempt = $5,
-    exit_code = $6,
-    output = $7,
-    error_message = $8,
+    base_commit = $6,
+    show_git_diff = $7,
+    review_files = $8,
     started_at = $9,
-    finished_at = $10
-WHERE run_id = $1 AND step_key = $2
-RETURNING id, run_id, step_key, status, output, error_message, started_at, finished_at, created_at, step_type, revision, attempt, exit_code, cli_session_id, approved_by_user_id, approved_by, approval_comment
+    finished_at = NULL
+WHERE workflow_step_runs.run_id = $1
+  AND workflow_step_runs.step_key = $2
+  AND workflow_step_runs.revision = $4
+  AND EXISTS (
+      SELECT 1 FROM workflow_runs r
+      WHERE r.id = workflow_step_runs.run_id
+        AND r.status NOT IN (4, 5, 6)
+  )
+RETURNING workflow_step_runs.id, workflow_step_runs.run_id, workflow_step_runs.step_key, workflow_step_runs.status, workflow_step_runs.output, workflow_step_runs.error_message, workflow_step_runs.started_at, workflow_step_runs.finished_at, workflow_step_runs.created_at, workflow_step_runs.step_type, workflow_step_runs.revision, workflow_step_runs.attempt, workflow_step_runs.exit_code, workflow_step_runs.approved_by_user_id, workflow_step_runs.approved_by, workflow_step_runs.approval_comment, workflow_step_runs.base_commit, workflow_step_runs.commit_sha, workflow_step_runs.show_git_diff, workflow_step_runs.review_files, workflow_step_runs.retry_feedback
 `
 
-type UpdateStepRunStateParams struct {
-	RunID        int64
-	StepKey      string
-	Status       int16
-	Revision     int32
-	Attempt      int32
-	ExitCode     *int32
-	Output       []byte
-	ErrorMessage *string
-	StartedAt    *time.Time
-	FinishedAt   *time.Time
+type UpdateStepRunReviewContextParams struct {
+	RunID       int64
+	StepKey     string
+	Status      int16
+	Revision    int32
+	Attempt     int32
+	BaseCommit  string
+	ShowGitDiff bool
+	ReviewFiles []byte
+	StartedAt   *time.Time
 }
 
-func (q *Queries) UpdateStepRunState(ctx context.Context, arg UpdateStepRunStateParams) (WorkflowStepRun, error) {
-	row := q.db.QueryRow(ctx, updateStepRunState,
+func (q *Queries) UpdateStepRunReviewContext(ctx context.Context, arg UpdateStepRunReviewContextParams) (WorkflowStepRun, error) {
+	row := q.db.QueryRow(ctx, updateStepRunReviewContext,
 		arg.RunID,
 		arg.StepKey,
 		arg.Status,
 		arg.Revision,
 		arg.Attempt,
-		arg.ExitCode,
-		arg.Output,
-		arg.ErrorMessage,
+		arg.BaseCommit,
+		arg.ShowGitDiff,
+		arg.ReviewFiles,
 		arg.StartedAt,
-		arg.FinishedAt,
 	)
 	var i WorkflowStepRun
 	err := row.Scan(
@@ -1017,10 +1223,14 @@ func (q *Queries) UpdateStepRunState(ctx context.Context, arg UpdateStepRunState
 		&i.Revision,
 		&i.Attempt,
 		&i.ExitCode,
-		&i.CliSessionID,
 		&i.ApprovedByUserID,
 		&i.ApprovedBy,
 		&i.ApprovalComment,
+		&i.BaseCommit,
+		&i.CommitSha,
+		&i.ShowGitDiff,
+		&i.ReviewFiles,
+		&i.RetryFeedback,
 	)
 	return i, err
 }
@@ -1033,6 +1243,8 @@ SET
     exit_code = $6,
     output = $7,
     error_message = $8,
+    base_commit = CASE WHEN $11::text <> '' THEN $11::text ELSE workflow_step_runs.base_commit END,
+    commit_sha = CASE WHEN $12::text <> '' THEN $12::text ELSE workflow_step_runs.commit_sha END,
     started_at = $9,
     finished_at = $10
 WHERE workflow_step_runs.run_id = $1
@@ -1043,7 +1255,7 @@ WHERE workflow_step_runs.run_id = $1
       WHERE r.id = workflow_step_runs.run_id
         AND r.status NOT IN (4, 5, 6)
   )
-RETURNING workflow_step_runs.id, workflow_step_runs.run_id, workflow_step_runs.step_key, workflow_step_runs.status, workflow_step_runs.output, workflow_step_runs.error_message, workflow_step_runs.started_at, workflow_step_runs.finished_at, workflow_step_runs.created_at, workflow_step_runs.step_type, workflow_step_runs.revision, workflow_step_runs.attempt, workflow_step_runs.exit_code, workflow_step_runs.cli_session_id, workflow_step_runs.approved_by_user_id, workflow_step_runs.approved_by, workflow_step_runs.approval_comment
+RETURNING workflow_step_runs.id, workflow_step_runs.run_id, workflow_step_runs.step_key, workflow_step_runs.status, workflow_step_runs.output, workflow_step_runs.error_message, workflow_step_runs.started_at, workflow_step_runs.finished_at, workflow_step_runs.created_at, workflow_step_runs.step_type, workflow_step_runs.revision, workflow_step_runs.attempt, workflow_step_runs.exit_code, workflow_step_runs.approved_by_user_id, workflow_step_runs.approved_by, workflow_step_runs.approval_comment, workflow_step_runs.base_commit, workflow_step_runs.commit_sha, workflow_step_runs.show_git_diff, workflow_step_runs.review_files, workflow_step_runs.retry_feedback
 `
 
 type UpdateStepRunStateIfActiveParams struct {
@@ -1057,6 +1269,8 @@ type UpdateStepRunStateIfActiveParams struct {
 	ErrorMessage *string
 	StartedAt    *time.Time
 	FinishedAt   *time.Time
+	BaseCommit   string
+	CommitSha    string
 }
 
 func (q *Queries) UpdateStepRunStateIfActive(ctx context.Context, arg UpdateStepRunStateIfActiveParams) (WorkflowStepRun, error) {
@@ -1071,6 +1285,8 @@ func (q *Queries) UpdateStepRunStateIfActive(ctx context.Context, arg UpdateStep
 		arg.ErrorMessage,
 		arg.StartedAt,
 		arg.FinishedAt,
+		arg.BaseCommit,
+		arg.CommitSha,
 	)
 	var i WorkflowStepRun
 	err := row.Scan(
@@ -1087,10 +1303,14 @@ func (q *Queries) UpdateStepRunStateIfActive(ctx context.Context, arg UpdateStep
 		&i.Revision,
 		&i.Attempt,
 		&i.ExitCode,
-		&i.CliSessionID,
 		&i.ApprovedByUserID,
 		&i.ApprovedBy,
 		&i.ApprovalComment,
+		&i.BaseCommit,
+		&i.CommitSha,
+		&i.ShowGitDiff,
+		&i.ReviewFiles,
+		&i.RetryFeedback,
 	)
 	return i, err
 }

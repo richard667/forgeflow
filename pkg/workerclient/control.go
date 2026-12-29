@@ -202,7 +202,7 @@ func (r *Runner) reportControlCompletion(ctx context.Context, taskID int64, comp
 	return lastErr
 }
 
-// ExecuteControlTask 执行各类控制通道任务（fs_resolve_repo / fs_list_specs / fs_read_spec / fs_write_spec / git_info）。
+// ExecuteControlTask 执行各类控制通道任务（文件系统 Spec 代理与 Git 交付闭环控制任务，Spec 002 B14 / Spec 007）。
 func (r *Runner) ExecuteControlTask(ctx context.Context, task *ControlTaskPayload) ControlTaskCompletion {
 	switch task.Kind {
 	case "fs_resolve_repo":
@@ -215,6 +215,18 @@ func (r *Runner) ExecuteControlTask(ctx context.Context, task *ControlTaskPayloa
 		return r.handleFSWriteSpec(task.Payload)
 	case "git_info":
 		return r.handleGitInfo(ctx, task.Payload)
+	case "git_resolve_base":
+		return r.handleGitResolveBase(ctx, task.Payload)
+	case "git_diff":
+		return r.handleGitDiff(ctx, task.Payload)
+	case "git_push":
+		return r.handleGitPush(ctx, task.Payload)
+	case "git_merge":
+		return r.handleGitMerge(ctx, task.Payload)
+	case "git_discard":
+		return r.handleGitDiscard(ctx, task.Payload)
+	case "worktree_reset":
+		return r.handleWorktreeReset(ctx, task.Payload)
 	default:
 		return controlFail("invalid_param", fmt.Sprintf("unsupported control task kind: %q", task.Kind))
 	}
@@ -230,6 +242,21 @@ func controlSuccess(v any) ControlTaskCompletion {
 
 func controlFail(code, msg string) ControlTaskCompletion {
 	raw, _ := json.Marshal(controlErrorResult{ErrorCode: code, Message: msg})
+	return ControlTaskCompletion{
+		Status:       "failed",
+		Result:       json.RawMessage(raw),
+		ErrorMessage: msg,
+	}
+}
+
+func controlFailWithData(code, msg string, extra map[string]any) ControlTaskCompletion {
+	obj := make(map[string]any, len(extra)+2)
+	for k, v := range extra {
+		obj[k] = v
+	}
+	obj["error_code"] = code
+	obj["message"] = msg
+	raw, _ := json.Marshal(obj)
 	return ControlTaskCompletion{
 		Status:       "failed",
 		Result:       json.RawMessage(raw),

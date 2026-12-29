@@ -65,7 +65,7 @@ func AccessLog() gin.HandlerFunc {
 	}
 }
 
-// Timeout 为下游 DB/服务调用注入带截止时间的 context（对 SSE、小助手对话及工作流同步 Chat 交互放宽至 5 分钟，R22 / F09）。
+// Timeout 为下游 DB/服务调用注入带截止时间的 context（对 SSE、小助手对话及 120s Git 控制/重试接口按需放宽超时）。
 func Timeout(d time.Duration) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		effective := d
@@ -73,13 +73,17 @@ func Timeout(d time.Duration) gin.HandlerFunc {
 		isAssistantChat := c.Request.Method == http.MethodPost &&
 			strings.HasPrefix(p, "/api/v1/assistants/") &&
 			strings.HasSuffix(p, "/messages")
-		isWorkflowSyncChat := c.Request.Method == http.MethodPost &&
-			strings.HasPrefix(p, "/api/v1/runs/") &&
-			strings.Contains(p, "/steps/") &&
-			(strings.HasSuffix(p, "/messages") || strings.HasSuffix(p, "/confirm"))
-		if strings.Contains(c.GetHeader("Accept"), "text/event-stream") || isAssistantChat || isWorkflowSyncChat {
+		isGitControlOp := strings.HasPrefix(p, "/api/v1/runs/") &&
+			(strings.HasSuffix(p, "/diff") ||
+				strings.Contains(p, "/git/") ||
+				strings.HasSuffix(p, "/approve"))
+		if strings.Contains(c.GetHeader("Accept"), "text/event-stream") || isAssistantChat {
 			if effective < 5*time.Minute {
 				effective = 5 * time.Minute
+			}
+		} else if isGitControlOp {
+			if effective < 150*time.Second {
+				effective = 150 * time.Second
 			}
 		}
 		ctx, cancel := context.WithTimeout(c.Request.Context(), effective)

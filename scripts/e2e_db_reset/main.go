@@ -40,6 +40,7 @@ func main() {
 
 	tables := []string{
 		"workflow_chat_messages",
+		"workflow_step_events",
 		"workflow_step_attempts",
 		"workflow_step_runs",
 		"worker_tasks",

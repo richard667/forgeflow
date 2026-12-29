@@ -130,3 +130,11 @@ SELECT COUNT(*)::bigint AS cnt
 FROM worker_control_tasks
 WHERE project_id = $1
   AND status IN ('queued', 'running');
+
+-- name: CountActiveInPlaceAssistantTurns :one
+SELECT COUNT(*)::bigint AS cnt
+FROM worker_control_tasks
+WHERE worker_id = $1
+  AND kind = 'assistant_turn'
+  AND status IN ('queued', 'running')
+  AND payload->>'normalized_repo_path' = sqlc.arg(normalized_repo_path)::text;

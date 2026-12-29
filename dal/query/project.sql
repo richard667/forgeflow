@@ -50,7 +50,7 @@ RETURNING id, key, name, description, worker_id, repo_path, normalized_repo_path
 SELECT COUNT(*)::bigint AS cnt
 FROM workflow_runs
 WHERE project_id = $1
-  AND status IN (1, 2, 3, 7);
+  AND status IN (1, 2, 3);
 
 -- name: ClearAssistantSessionsByProjectID :exec
 UPDATE assistant_sessions

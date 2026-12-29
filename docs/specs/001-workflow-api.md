@@ -1,7 +1,7 @@
 # Spec: Workflow 模板管理、团队成员认证与健康检查 HTTP API
 
 ## Status
-Partially implemented (待按 RFC 001/004 落地)
+Implemented
 
 ## Scope
 本 spec 定义 forgeflow 的服务探针接口、面向 ≤10 人小团队的轻量多用户认证与成员管理接口（`/api/v1/auth/*`、`/api/v1/users*`），以及纯流程 Workflow 模板管理 HTTP API（`/api/v1/workflows*`）的可观察契约，包括路由、鉴权与角色边界、请求校验、乐观锁、响应壳、统一页码分页与错误码语义。

@@ -37,7 +37,7 @@ func Init() {
 	once.Do(func() {
 		userSvc := user.NewUserService()
 		workerSvc := worker.NewWorkerService()
-		runSvc := run.NewRunService()
+		runSvc := run.NewRunService(workerSvc)
 		s = &Registry{
 			Health:    health.NewHealthService(runSvc.EnsureRecovered, userSvc.EnsureSeedAdmin),
 			User:      userSvc,

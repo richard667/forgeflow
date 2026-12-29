@@ -2,9 +2,8 @@ import dagre from '@dagrejs/dagre'
 import { MarkerType, type Edge, type Node } from '@xyflow/react'
 import type {
   AgentDTO,
-  AssistantDTO,
-  ModelConfig,
-  OnRejectConfig,
+  AgentPermissionMode,
+  OnRejectRetryConfig,
   StepDef,
   StepRunDetail,
   StepType,
@@ -21,48 +20,47 @@ export interface FlowNodeData extends Record<string, unknown> {
 
 export type FlowNode = Node<FlowNodeData, 'workflowStep'>
 
-const NODE_WIDTH = 230
-const NODE_HEIGHT = 86
+const NODE_WIDTH = 240
+const NODE_HEIGHT = 96
 
 export const STEP_TYPE_META: Record<
   StepType,
   { label: string; desc: string; badgeBg: string; border: string; accent: string }
 > = {
-  chat: {
-    label: '需求对话 (chat)',
-    desc: '多轮需求澄清与 Spec 双向定稿',
-    badgeBg: 'bg-purple-100 text-purple-800',
-    border: 'border-purple-400',
-    accent: '#9333ea',
-  },
   agent: {
-    label: 'AI 智能体 (agent)',
-    desc: '独立 Spec 评审 / 并行方案设计',
-    badgeBg: 'bg-blue-100 text-blue-800',
-    border: 'border-blue-400',
-    accent: '#2563eb',
-  },
-  harness: {
-    label: 'Coding Harness',
-    desc: '外部 Claude / Codex 并行写代码与测试',
+    label: 'CLI Agent (agent)',
+    desc: '调度 Claude / Codex / OpenCode / Gemini 执行评审、方案与编码',
     badgeBg: 'bg-teal-100 text-teal-800',
     border: 'border-teal-400',
     accent: '#0d9488',
   },
   command: {
     label: '命令执行 (command)',
-    desc: '构建 / 部署 / 自动化测试脚本',
+    desc: '在目标项目工作区执行构建、单测、校验或部署命令',
     badgeBg: 'bg-amber-100 text-amber-800',
     border: 'border-amber-400',
     accent: '#d97706',
   },
   approval: {
     label: '人工审批 (approval)',
-    desc: '人工门禁暂停与放行/拒绝',
+    desc: '人工门禁暂停，支持查看 Diff/文件并放行、拒绝或打回重跑',
     badgeBg: 'bg-rose-100 text-rose-800',
     border: 'border-rose-400',
     accent: '#e11d48',
   },
+}
+
+const PERMISSION_RANK: Record<AgentPermissionMode, number> = {
+  readonly: 0,
+  write_paths: 1,
+  full_auto: 2,
+}
+
+export function permissionRank(mode?: string): number {
+  if (mode === 'readonly' || mode === 'write_paths' || mode === 'full_auto') {
+    return PERMISSION_RANK[mode]
+  }
+  return -1
 }
 
 export function allocateUniqueStepKey(base: string, existingKeys: Set<string>): string {
@@ -78,35 +76,38 @@ export function allocateUniqueStepKey(base: string, existingKeys: Set<string>): 
 
 export function createStepFromAgent(agent: AgentDTO, existingKeys: Set<string>): StepDef {
   const key = allocateUniqueStepKey(agent.key.replace(/-/g, '_'), existingKeys)
+  const isReadonly = agent.permission_mode === 'readonly'
   const outFile = `artifacts/${key}.md`
+  if (isReadonly) {
+    return {
+      key,
+      name: agent.name,
+      type: 'agent',
+      with: {
+        agent_ref: agent.key,
+        permission_mode: 'readonly',
+        prompt: '请依据工作区代码、Spec 与已绑定的 Skills/AGENTS.md 输出分析结果。',
+        input_files: [],
+        output_format: 'text',
+        output_file: outFile,
+      },
+      outputs: { doc_path: { from: 'file', path: outFile } },
+    }
+  }
   return {
     key,
     name: agent.name,
     type: 'agent',
+    timeout_sec: 900,
     with: {
       agent_ref: agent.key,
-      prompt: '请依据工作区代码与已绑定的 Skills/AGENTS.md 执行任务。',
+      permission_mode: agent.permission_mode === 'write_paths' ? 'write_paths' : undefined,
+      write_paths: agent.permission_mode === 'write_paths' ? ['src/**'] : undefined,
+      prompt: '请依据仓库 Spec 与上游方案完成代码变更并确保测试通过。',
       input_files: [],
       output_format: 'text',
-      output_file: outFile,
     },
-    outputs: { doc_path: { from: 'file', path: outFile } },
-  }
-}
-
-export function createStepFromAssistant(assistant: AssistantDTO, existingKeys: Set<string>): StepDef {
-  const key = allocateUniqueStepKey(assistant.key.replace(/-/g, '_'), existingKeys)
-  const outFile = `artifacts/${key}.md`
-  return {
-    key,
-    name: assistant.name,
-    type: 'chat',
-    with: {
-      assistant_ref: assistant.key,
-      initial_prompt: '请描述你的需求目标、边界条件与验收标准。',
-      output_file: outFile,
-    },
-    outputs: { spec_path: { from: 'file', path: outFile } },
+    outputs: { changed_files: { from: 'builtin', path: 'changed_files' } },
   }
 }
 
@@ -116,78 +117,44 @@ export function cloneStepForDuplicate(source: StepDef, existingKeys: Set<string>
   cloned.key = newKey
   delete cloned.depends_on
 
-  // 避免重复节点默认产出文件路径或并行 harness write_paths 冲突
-  if (cloned.with) {
-    if (cloned.type === 'chat' || cloned.type === 'agent') {
-      const oldOut = cloned.with.output_file
-      if (typeof oldOut === 'string' && oldOut.startsWith('artifacts/')) {
-        const nextOut = `artifacts/${newKey}.md`
-        cloned.with.output_file = nextOut
-        if (cloned.outputs) {
-          for (const [k, spec] of Object.entries(cloned.outputs)) {
-            if (spec.from === 'file' && spec.path === oldOut) {
-              cloned.outputs[k] = { ...spec, path: nextOut }
-            }
+  if (cloned.with && cloned.type === 'agent') {
+    const oldOut = cloned.with.output_file
+    if (typeof oldOut === 'string' && oldOut.startsWith('artifacts/')) {
+      const nextOut = `artifacts/${newKey}.md`
+      cloned.with.output_file = nextOut
+      if (cloned.outputs) {
+        for (const [k, spec] of Object.entries(cloned.outputs)) {
+          if (spec.from === 'file' && spec.path === oldOut) {
+            cloned.outputs[k] = { ...spec, path: nextOut }
           }
         }
       }
-    }
-    if (cloned.type === 'harness') {
-      cloned.with.write_paths = [`${newKey}/`]
     }
   }
   return cloned
 }
 
-export function createDefaultStep(type: StepType, index: number, firstModelRef?: string): StepDef {
+export function createDefaultStep(type: StepType, index: number, defaultAgent?: AgentDTO): StepDef {
   const key = `${type}_${index}`
   switch (type) {
-    case 'chat': {
-      const outFile = index === 1 ? 'artifacts/spec.md' : `artifacts/${key}.md`
+    case 'agent': {
+      const outFile = `artifacts/${key}.md`
       return {
         key,
-        name: '需求对话与 Spec 生成',
+        name: defaultAgent ? defaultAgent.name : 'CLI Agent 步骤',
         type,
+        timeout_sec: 600,
         with: {
-          model_ref: firstModelRef || '',
-          system_prompt: '你是需求与架构分析师，请通过多轮对话澄清需求并生成 Spec。',
-          initial_prompt: '请描述本次需求目标与核心验收标准。',
-          output_file: outFile,
-        },
-        outputs: { spec_path: { from: 'file', path: outFile } },
-      }
-    }
-    case 'agent':
-      return {
-        key,
-        name: 'AI 评审 / 方案设计',
-        type,
-        with: {
-          model_ref: firstModelRef || '',
-          system_prompt: '请基于输入文档输出详细方案或评审结论。',
+          agent_ref: defaultAgent?.key || '',
+          permission_mode: 'readonly',
+          prompt: '请基于 ${run.spec_path} 与项目代码执行分析或实现任务。',
           input_files: [],
           output_format: 'text',
-          output_file: `artifacts/${key}.md`,
+          output_file: outFile,
         },
-        outputs: { doc_path: { from: 'file', path: `artifacts/${key}.md` } },
+        outputs: { doc_path: { from: 'file', path: outFile } },
       }
-    case 'harness':
-      return {
-        key,
-        name: 'Harness 编码节点',
-        type,
-        timeout_sec: 900,
-        retry: { limit: 1, interval_sec: 5 },
-        with: {
-          provider: 'claude',
-          fallback: [{ provider: 'codex' }],
-          model_ref: firstModelRef || '',
-          input_files: [],
-          write_paths: [`work_${index}/`],
-          prompt: '严格依据 Spec 与开发方案实现代码。',
-        },
-        outputs: { changed_files: { from: 'builtin', path: 'changed_files' } },
-      }
+    }
     case 'command':
       return {
         key,
@@ -205,7 +172,11 @@ export function createDefaultStep(type: StepType, index: number, firstModelRef?:
         key,
         name: '人工审批门禁',
         type,
-        with: { message: '请确认上述阶段产出并审批放行。' },
+        with: {
+          message: '请审阅阶段产物与 Git Diff 后决定放行、拒绝或打回重跑。',
+          show_git_diff: true,
+          review_files: [],
+        },
       }
   }
 }
@@ -213,13 +184,13 @@ export function createDefaultStep(type: StepType, index: number, firstModelRef?:
 export function autoLayoutNodes(nodes: FlowNode[], edges: Edge[], direction: 'LR' | 'TB' = 'LR'): FlowNode[] {
   const g = new dagre.graphlib.Graph()
   g.setDefaultEdgeLabel(() => ({}))
-  g.setGraph({ rankdir: direction, ranksep: 85, nodesep: 45 })
+  g.setGraph({ rankdir: direction, ranksep: 90, nodesep: 50 })
 
   for (const n of nodes) {
     g.setNode(n.id, { width: NODE_WIDTH, height: NODE_HEIGHT })
   }
   for (const e of edges) {
-    if (e.data?.isRejectEdge) continue
+    if (e.data?.isRetryEdge) continue
     g.setEdge(e.source, e.target)
   }
   dagre.layout(g)
@@ -237,31 +208,31 @@ export function autoLayoutNodes(nodes: FlowNode[], edges: Edge[], direction: 'LR
   })
 }
 
-export function buildRejectEdges(nodes: FlowNode[]): Edge[] {
+export function buildRetryEdges(nodes: FlowNode[]): Edge[] {
   const keySet = new Set(nodes.map((n) => n.id))
-  const rejectEdges: Edge[] = []
+  const retryEdges: Edge[] = []
   for (const n of nodes) {
     const st = n.data.step
-    if (st.type !== 'agent' || !st.with) continue
-    const onReject = st.with.on_reject as OnRejectConfig | undefined
-    if (onReject?.target_step_key && keySet.has(onReject.target_step_key)) {
-      rejectEdges.push({
-        id: `reject:${st.key}->${onReject.target_step_key}`,
+    if (st.type !== 'approval' || !st.with) continue
+    const cfg = st.with.on_reject_retry as OnRejectRetryConfig | undefined
+    if (cfg?.target_step_key && keySet.has(cfg.target_step_key)) {
+      retryEdges.push({
+        id: `retry:${st.key}->${cfg.target_step_key}`,
         source: st.key,
-        target: onReject.target_step_key,
+        target: cfg.target_step_key,
         type: 'smoothstep',
         animated: true,
-        label: `打回续聊 (max ${onReject.max_revisions || 3})`,
+        label: `打回重跑 (max ${cfg.max_retries || 3})`,
         style: { stroke: '#f97316', strokeDasharray: '6 4', strokeWidth: 2 },
         labelStyle: { fill: '#c2410c', fontSize: 11, fontWeight: 600 },
         labelBgStyle: { fill: '#fff7ed', fillOpacity: 0.95 },
         markerEnd: { type: MarkerType.ArrowClosed, color: '#f97316' },
-        data: { isRejectEdge: true },
+        data: { isRetryEdge: true },
         selectable: false,
       })
     }
   }
-  return rejectEdges
+  return retryEdges
 }
 
 export function definitionToGraph(
@@ -278,7 +249,7 @@ export function definitionToGraph(
     return {
       id: step.key,
       type: 'workflowStep',
-      position: pos || { x: idx * 280, y: 120 },
+      position: pos || { x: idx * 290, y: 120 },
       data: {
         step: structuredClone(step),
         runStep: runStepMap?.[step.key],
@@ -305,7 +276,7 @@ export function definitionToGraph(
   const layoutedNodes = hasSavedLayout ? nodes : autoLayoutNodes(nodes, edges, 'LR')
   return {
     nodes: layoutedNodes,
-    edges: [...edges, ...buildRejectEdges(layoutedNodes)],
+    edges: [...edges, ...buildRetryEdges(layoutedNodes)],
   }
 }
 
@@ -314,15 +285,13 @@ export function graphToDefinition(
   edges: Edge[],
   meta: {
     schema_version?: string
-    workspace?: string
     params?: Record<string, unknown>
-    models?: Record<string, ModelConfig>
     outputs?: Record<string, string>
   },
 ): WorkflowDefinition {
   const depsByTarget: Record<string, string[]> = {}
   for (const e of edges) {
-    if (e.data?.isRejectEdge) continue
+    if (e.data?.isRetryEdge) continue
     if (!depsByTarget[e.target]) depsByTarget[e.target] = []
     if (!depsByTarget[e.target].includes(e.source)) {
       depsByTarget[e.target].push(e.source)
@@ -348,9 +317,7 @@ export function graphToDefinition(
     steps,
     ui_layout: { nodes: uiNodes },
   }
-  if (meta.workspace?.trim()) def.workspace = meta.workspace.trim()
   if (meta.params && Object.keys(meta.params).length > 0) def.params = meta.params
-  if (meta.models && Object.keys(meta.models).length > 0) def.models = meta.models
   if (meta.outputs && Object.keys(meta.outputs).length > 0) def.outputs = meta.outputs
   return def
 }
@@ -360,7 +327,7 @@ export function wouldCreateCycle(edges: Edge[], source: string, target: string):
   if (source === target) return true
   const adj: Record<string, string[]> = {}
   for (const e of edges) {
-    if (e.data?.isRejectEdge) continue
+    if (e.data?.isRetryEdge) continue
     if (!adj[e.source]) adj[e.source] = []
     adj[e.source].push(e.target)
   }
@@ -385,7 +352,7 @@ export function getAncestorsMap(nodes: FlowNode[], edges: Edge[]): Record<string
   const parents: Record<string, string[]> = {}
   for (const n of nodes) parents[n.id] = []
   for (const e of edges) {
-    if (e.data?.isRejectEdge) continue
+    if (e.data?.isRetryEdge) continue
     if (!parents[e.target]) parents[e.target] = []
     parents[e.target].push(e.source)
   }
@@ -407,154 +374,181 @@ export function getAncestorsMap(nodes: FlowNode[], edges: Edge[]): Record<string
   return cache
 }
 
-function normalizePathPrefix(p: string): string {
-  return p.trim().replace(/\/+$/, '')
+export function resolveEffectivePermissionMode(step: StepDef, agentsByKey: Map<string, AgentDTO>): AgentPermissionMode | null {
+  if (step.type !== 'agent') return null
+  const override = typeof step.with?.permission_mode === 'string' ? step.with.permission_mode : ''
+  const agentRef = typeof step.with?.agent_ref === 'string' ? step.with.agent_ref : ''
+  const base = agentsByKey.get(agentRef)?.permission_mode
+  const eff = (override || base || 'write_paths') as AgentPermissionMode
+  return eff
 }
 
-function pathsOverlap(a: string, b: string): boolean {
-  const na = normalizePathPrefix(a)
-  const nb = normalizePathPrefix(b)
-  if (!na || !nb || na === nb) return true
-  return `${na}/`.startsWith(`${nb}/`) || `${nb}/`.startsWith(`${na}/`)
-}
-
-export function detectParallelHarnessWarnings(nodes: FlowNode[], edges: Edge[]): Record<string, string> {
+// 实时校验单 Run 写线性约束、权限单调收紧与并行 readonly output_file 唯一性（RFC 003 / Spec 002 B1 / Spec 003 B1）
+export function detectWorkflowWarnings(
+  nodes: FlowNode[],
+  edges: Edge[],
+  agents: AgentDTO[],
+): Record<string, string> {
   const warnings: Record<string, string> = {}
+  const agentsByKey = new Map(agents.map((a) => [a.key, a]))
   const ancestors = getAncestorsMap(nodes, edges)
-  const harnesses = nodes.filter((n) => n.data.step.type === 'harness')
-  for (let i = 0; i < harnesses.length; i++) {
-    for (let j = i + 1; j < harnesses.length; j++) {
-      const a = harnesses[i]
-      const b = harnesses[j]
-      if (ancestors[a.id]?.has(b.id) || ancestors[b.id]?.has(a.id)) continue
-      const wpA = (a.data.step.with?.write_paths as string[] | undefined) || []
-      const wpB = (b.data.step.with?.write_paths as string[] | undefined) || []
-      if (wpA.length === 0 || wpB.length === 0) {
-        const msg = `与并行节点 ${b.id} 必须各自声明互不重叠的 write_paths`
-        warnings[a.id] = msg
-        warnings[b.id] = `与并行节点 ${a.id} 必须各自声明互不重叠的 write_paths`
+
+  for (const n of nodes) {
+    const st = n.data.step
+    if (st.type === 'agent') {
+      const ref = String(st.with?.agent_ref || '').trim()
+      if (!ref) {
+        warnings[n.id] = 'agent 节点必须绑定独立 CLI Agent (agent_ref)'
         continue
       }
-      for (const pa of wpA) {
-        for (const pb of wpB) {
-          if (pathsOverlap(pa, pb)) {
-            warnings[a.id] = `write_paths "${pa}" 与并行节点 ${b.id} 的 "${pb}" 重叠`
-            warnings[b.id] = `write_paths "${pb}" 与并行节点 ${a.id} 的 "${pa}" 重叠`
-          }
+      const ag = agentsByKey.get(ref)
+      const override = String(st.with?.permission_mode || '').trim()
+      if (ag && override && permissionRank(override) > permissionRank(ag.permission_mode)) {
+        warnings[n.id] = `step.with.permission_mode (${override}) 不可放宽超过 Agent 默认权限 (${ag.permission_mode})`
+        continue
+      }
+      const eff = resolveEffectivePermissionMode(st, agentsByKey)
+      const wp = (st.with?.write_paths as string[] | undefined) || []
+      if (eff === 'write_paths' && wp.length === 0) {
+        warnings[n.id] = 'write_paths 权限模式下必须声明至少一条正向 Glob 规则'
+      }
+    }
+  }
+
+  for (let i = 0; i < nodes.length; i++) {
+    for (let j = i + 1; j < nodes.length; j++) {
+      const a = nodes[i]
+      const b = nodes[j]
+      if (ancestors[a.id]?.has(b.id) || ancestors[b.id]?.has(a.id)) continue
+
+      const aStep = a.data.step
+      const bStep = b.data.step
+      const aWritable =
+        aStep.type === 'command' ||
+        (aStep.type === 'agent' && resolveEffectivePermissionMode(aStep, agentsByKey) !== 'readonly')
+      const bWritable =
+        bStep.type === 'command' ||
+        (bStep.type === 'agent' && resolveEffectivePermissionMode(bStep, agentsByKey) !== 'readonly')
+
+      if (aWritable || bWritable) {
+        if (!warnings[a.id]) warnings[a.id] = `写节点 (${aWritable ? a.id : b.id}) 不可与 ${b.id} 并行，请补充依赖连线保持串行`
+        if (!warnings[b.id]) warnings[b.id] = `写节点 (${bWritable ? b.id : a.id}) 不可与 ${a.id} 并行，请补充依赖连线保持串行`
+        continue
+      }
+
+      if (aStep.type === 'agent' && bStep.type === 'agent') {
+        const outA = String(aStep.with?.output_file || '').trim()
+        const outB = String(bStep.with?.output_file || '').trim()
+        if (outA && outB && outA === outB) {
+          if (!warnings[a.id]) warnings[a.id] = `与并行 readonly 节点 ${b.id} 的 output_file (${outA}) 冲突`
+          if (!warnings[b.id]) warnings[b.id] = `与并行 readonly 节点 ${a.id} 的 output_file (${outB}) 冲突`
         }
       }
     }
   }
+
   return warnings
 }
 
-export const AI_DEV_WORKFLOW_TEMPLATE: WorkflowDefinition = {
-  schema_version: 'v1',
-  params: {
-    service_name: 'demo-service',
-    deploy_env: 'staging',
-    spec_path: 'docs/specs/001-feature.md',
-  },
-  models: {
-    analyst_llm: {
-      provider: 'anthropic',
-      model: 'claude-sonnet-4-20250514',
-      api_key_env: 'ANTHROPIC_API_KEY',
-      temperature: 0.3,
+export function buildAIDevWorkflowTemplate(defaultAgentKey = ''): WorkflowDefinition {
+  return {
+    schema_version: 'v1',
+    params: {
+      test_cmd: 'go test ./...',
     },
-  },
-  steps: [
-    {
-      key: 'review_spec',
-      name: '读取并评审仓库 Spec',
-      type: 'agent',
-      with: {
-        model_ref: 'analyst_llm',
-        system_prompt:
-          '你是 Spec Reviewer，直接读取当前仓库中已落盘的 Spec 文档，严格检查完整性、可测试性与边界条件，返回 JSON：{"approved": true/false, "comments": "..."}。',
-        input_files: ['${params.spec_path}'],
-        output_format: 'json',
-        fail_on_reject: true,
+    steps: [
+      {
+        key: 'write_dev_plan',
+        name: '并行编写开发方案',
+        type: 'agent',
+        timeout_sec: 600,
+        with: {
+          agent_ref: defaultAgentKey,
+          permission_mode: 'readonly',
+          input_files: ['${run.spec_path}'],
+          output_file: 'artifacts/dev_plan.md',
+          prompt: '读取 ${run.spec_path} 与当前代码库，在只读模式下编写详细模块与接口开发方案。',
+        },
+        outputs: { plan_path: { from: 'file', path: 'artifacts/dev_plan.md' } },
       },
-      outputs: {
-        approved: { from: 'json', path: '$.approved' },
-        comments: { from: 'json', path: '$.comments' },
+      {
+        key: 'write_test_plan',
+        name: '并行编写测试方案',
+        type: 'agent',
+        timeout_sec: 600,
+        with: {
+          agent_ref: defaultAgentKey,
+          permission_mode: 'readonly',
+          input_files: ['${run.spec_path}'],
+          output_file: 'artifacts/test_plan.md',
+          prompt: '读取 ${run.spec_path} 与当前代码库，在只读模式下编写黑盒契约测试与边界验收方案。',
+        },
+        outputs: { plan_path: { from: 'file', path: 'artifacts/test_plan.md' } },
       },
+      {
+        key: 'approve_plans',
+        name: '人工审批开发与测试方案',
+        type: 'approval',
+        depends_on: ['write_dev_plan', 'write_test_plan'],
+        with: {
+          message: '请审阅 dev_plan.md 与 test_plan.md，确认方案可行后放行编码，或填写修改意见打回重跑。',
+          show_git_diff: false,
+          review_files: ['artifacts/dev_plan.md', 'artifacts/test_plan.md'],
+          on_reject_retry: {
+            target_step_key: 'write_dev_plan',
+            max_retries: 3,
+          },
+        },
+      },
+      {
+        key: 'implement_code',
+        name: '线性编写业务代码',
+        type: 'agent',
+        depends_on: ['approve_plans'],
+        timeout_sec: 900,
+        with: {
+          agent_ref: defaultAgentKey,
+          permission_mode: 'write_paths',
+          write_paths: ['cmd/**', 'handler/**', 'service/**', 'dal/**', '!**/*_test.go'],
+          fallback_cli_types: ['codex'],
+          input_files: ['${run.spec_path}', '${steps.write_dev_plan.outputs.plan_path}'],
+          prompt: '严格依据 Spec 与开发方案实现业务代码，完成后确保编译通过。',
+        },
+        outputs: { changed_files: { from: 'builtin', path: 'changed_files' } },
+      },
+      {
+        key: 'implement_tests',
+        name: '线性编写自动化测试',
+        type: 'agent',
+        depends_on: ['implement_code'],
+        timeout_sec: 900,
+        with: {
+          agent_ref: defaultAgentKey,
+          permission_mode: 'write_paths',
+          write_paths: ['conformance/**', '**/*_test.go'],
+          fallback_cli_types: ['codex'],
+          input_files: ['${run.spec_path}', '${steps.write_test_plan.outputs.plan_path}'],
+          prompt: '严格依据 Spec 与测试方案编写自动化测试与静态夹具。',
+        },
+        outputs: { test_files: { from: 'builtin', path: 'changed_files' } },
+      },
+      {
+        key: 'verify_and_test',
+        name: '执行构建与自动化测试',
+        type: 'command',
+        depends_on: ['implement_tests'],
+        timeout_sec: 600,
+        with: {
+          cmd: '${params.test_cmd}',
+        },
+        outputs: {},
+      },
+    ],
+    outputs: {
+      dev_plan: '${steps.write_dev_plan.outputs.plan_path}',
+      test_plan: '${steps.write_test_plan.outputs.plan_path}',
     },
-    {
-      key: 'write_dev_plan',
-      name: '编写开发方案',
-      type: 'agent',
-      depends_on: ['review_spec'],
-      with: {
-        model_ref: 'analyst_llm',
-        system_prompt: '你是后端架构师，基于仓库中的 Spec 编写详细模块与接口开发方案。',
-        input_files: ['${params.spec_path}'],
-        output_file: 'artifacts/dev_plan.md',
-      },
-      outputs: { plan_path: { from: 'file', path: 'artifacts/dev_plan.md' } },
-    },
-    {
-      key: 'write_test_plan',
-      name: '编写测试方案',
-      type: 'agent',
-      depends_on: ['review_spec'],
-      with: {
-        model_ref: 'analyst_llm',
-        system_prompt: '你是 QA 架构师，基于仓库中的 Spec 编写黑盒契约测试用例与验收方案。',
-        input_files: ['${params.spec_path}'],
-        output_file: 'artifacts/test_plan.md',
-      },
-      outputs: { plan_path: { from: 'file', path: 'artifacts/test_plan.md' } },
-    },
-    {
-      key: 'implement_code',
-      name: 'Harness 编写业务代码',
-      type: 'harness',
-      depends_on: ['write_dev_plan'],
-      timeout_sec: 900,
-      retry: { limit: 1, interval_sec: 5 },
-      with: {
-        provider: 'claude',
-        fallback: [{ provider: 'codex' }, { provider: 'opencode' }],
-        input_files: ['${params.spec_path}', '${steps.write_dev_plan.outputs.plan_path}'],
-        write_paths: ['cmd/', 'handler/', 'service/', 'dal/'],
-        prompt: '严格依据仓库中的 Spec 与开发方案实现业务代码并确保本地编译通过。',
-      },
-      outputs: { changed_files: { from: 'builtin', path: 'changed_files' } },
-    },
-    {
-      key: 'implement_tests',
-      name: 'Harness 编写测试代码',
-      type: 'harness',
-      depends_on: ['write_test_plan'],
-      timeout_sec: 900,
-      retry: { limit: 1, interval_sec: 5 },
-      with: {
-        provider: 'claude',
-        fallback: [{ provider: 'codex' }, { provider: 'opencode' }],
-        input_files: ['${params.spec_path}', '${steps.write_test_plan.outputs.plan_path}'],
-        write_paths: ['conformance/', 'tests/'],
-        prompt: '严格依据仓库中的 Spec 与测试方案编写自动化测试用例与静态 testdata。',
-      },
-      outputs: { test_files: { from: 'builtin', path: 'changed_files' } },
-    },
-    {
-      key: 'deploy_and_test',
-      name: '部署并执行自动化测试',
-      type: 'command',
-      depends_on: ['implement_code', 'implement_tests'],
-      timeout_sec: 600,
-      with: {
-        env: { DEPLOY_ENV: '${params.deploy_env}' },
-        cmd: './scripts/deploy.sh "$DEPLOY_ENV" && ./scripts/run_tests.sh --report artifacts/test_report.json',
-      },
-      outputs: { report_path: { from: 'file', path: 'artifacts/test_report.json' } },
-    },
-  ],
-  outputs: {
-    dev_plan: '${steps.write_dev_plan.outputs.plan_path}',
-    test_plan: '${steps.write_test_plan.outputs.plan_path}',
-    test_report: '${steps.deploy_and_test.outputs.report_path}',
-  },
+  }
 }
+
+export const AI_DEV_WORKFLOW_TEMPLATE: WorkflowDefinition = buildAIDevWorkflowTemplate('')

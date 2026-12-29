@@ -26,12 +26,13 @@ type probeData struct {
 }
 
 type workflowDTO struct {
-	ID          int64  `json:"id"`
-	Key         string `json:"key"`
-	Name        string `json:"name"`
-	Description string `json:"description"`
-	Status      string `json:"status"`
-	Version     int32  `json:"version"`
+	ID               int64  `json:"id"`
+	Key              string `json:"key"`
+	Name             string `json:"name"`
+	Description      string `json:"description"`
+	Status           string `json:"status"`
+	Version          int32  `json:"version"`
+	DefaultProjectID *int64 `json:"default_project_id"`
 }
 
 type listData struct {
@@ -660,5 +661,125 @@ func TestSpec001_B6_F16_R38_OptimisticLockExpectedVersion(t *testing.T) {
 	st, _, _ = srv.DoJSON(t, http.MethodPut, "/api/v1/workflows/999999", token, []byte(`{"name":"Ghost","status":"draft","definition":{},"expected_version":1}`))
 	if st != http.StatusNotFound {
 		t.Fatalf("[F16] missing workflow expected 404, got %d", st)
+	}
+}
+
+// TestSpec001_B3_B5_B6_E3_PureTemplateDefaultProjectAndRejectDeprecatedFields 验证纯流程模板 default_project_id、project_id 过滤，以及拒绝已废弃的模板级仓库绑定字段（RFC 001 / Spec 001 B3/B5/B6/E3）。
+func TestSpec001_B3_B5_B6_E3_PureTemplateDefaultProjectAndRejectDeprecatedFields(t *testing.T) {
+	harness.ResetDB(t, "")
+	allowedRoot := t.TempDir()
+	repoDir := filepath.Join(allowedRoot, "demo-repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatalf("mkdir repo: %v", err)
+	}
+	srv := harness.StartServerWithOptions(t, harness.ServerOptions{
+		WorkerAllowedRoots: []string{allowedRoot},
+	})
+	token := srv.Login(t, "admin", "admin123")
+
+	// Wait for builtin local worker to come online
+	var builtinWorkerID int64
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		st, _, raw := srv.DoJSON(t, http.MethodGet, "/api/v1/workers", token, nil)
+		if st == http.StatusOK {
+			var wEnv apiEnvelope[struct {
+				Items []struct {
+					ID        int64  `json:"id"`
+					IsBuiltin bool   `json:"is_builtin"`
+					Status    string `json:"status"`
+				} `json:"items"`
+			}]
+			harness.MustDecodeJSON(t, raw, &wEnv)
+			for _, w := range wEnv.Data.Items {
+				if w.IsBuiltin && w.Status == "online" {
+					builtinWorkerID = w.ID
+					break
+				}
+			}
+			if builtinWorkerID > 0 {
+				break
+			}
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if builtinWorkerID == 0 {
+		t.Fatalf("builtin local worker did not come online")
+	}
+
+	// Create a Project for default_project_id testing
+	projPayload := fmt.Sprintf(`{"key":"spec001-proj","name":"Spec 001 Repo","worker_id":%d,"repo_path":%q}`, builtinWorkerID, repoDir)
+	st, _, raw := srv.DoJSON(t, http.MethodPost, "/api/v1/projects", token, []byte(projPayload))
+	if st != http.StatusCreated {
+		t.Fatalf("create project: %d %s", st, string(raw))
+	}
+	var proj apiEnvelope[struct {
+		ID int64 `json:"id"`
+	}]
+	harness.MustDecodeJSON(t, raw, &proj)
+
+	// E3: Reject deprecated template-level fields (worker_id / workspace_path / workspace_mode) on POST and non-existent default_project_id
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"deprecated_worker_id", fmt.Sprintf(`{"name":"Legacy","worker_id":%d,"definition":{}}`, builtinWorkerID)},
+		{"deprecated_workspace_path", `{"name":"Legacy","workspace_path":"/tmp/x","definition":{}}`},
+		{"deprecated_workspace_mode", `{"name":"Legacy","workspace_mode":"in_place","definition":{}}`},
+		{"missing_default_project_id", `{"name":"GhostProj","default_project_id":999999,"definition":{}}`},
+	} {
+		t.Run("create_"+tc.name, func(t *testing.T) {
+			st, _, raw := srv.DoJSON(t, http.MethodPost, "/api/v1/workflows", token, []byte(tc.body))
+			if st != http.StatusBadRequest {
+				t.Fatalf("[E3] %s expected 400, got %d: %s", tc.name, st, string(raw))
+			}
+		})
+	}
+
+	// B3: Create workflow with valid default_project_id
+	createBody := fmt.Sprintf(`{"name":"Template With Project","default_project_id":%d,"definition":{}}`, proj.Data.ID)
+	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workflows", token, []byte(createBody))
+	if st != http.StatusCreated {
+		t.Fatalf("[B3] create workflow with default_project_id expected 201, got %d: %s", st, string(raw))
+	}
+	var created apiEnvelope[workflowDTO]
+	harness.MustDecodeJSON(t, raw, &created)
+	if created.Data.DefaultProjectID == nil || *created.Data.DefaultProjectID != proj.Data.ID {
+		t.Fatalf("[B3] expected default_project_id=%d, got %+v", proj.Data.ID, created.Data)
+	}
+
+	// Create another workflow without default_project_id
+	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workflows", token, []byte(`{"name":"Template Without Project","definition":{}}`))
+	if st != http.StatusCreated {
+		t.Fatalf("create second workflow: %d %s", st, string(raw))
+	}
+
+	// B5: Filter workflows by ?project_id=<id>
+	st, _, raw = srv.DoJSON(t, http.MethodGet, fmt.Sprintf("/api/v1/workflows?project_id=%d", proj.Data.ID), token, nil)
+	if st != http.StatusOK {
+		t.Fatalf("[B5] filter by project_id expected 200, got %d: %s", st, string(raw))
+	}
+	var filtered apiEnvelope[listData]
+	harness.MustDecodeJSON(t, raw, &filtered)
+	if filtered.Data.Total != 1 || len(filtered.Data.Items) != 1 || filtered.Data.Items[0].ID != created.Data.ID {
+		t.Fatalf("[B5] expected 1 workflow for project_id=%d, got %+v", proj.Data.ID, filtered.Data)
+	}
+
+	// E3: Reject deprecated fields on PUT as well
+	wfPath := fmt.Sprintf("/api/v1/workflows/%d", created.Data.ID)
+	st, _, raw = srv.DoJSON(t, http.MethodPut, wfPath, token, []byte(`{"name":"Legacy Upd","status":"draft","workspace_path":"/tmp/x","definition":{}}`))
+	if st != http.StatusBadRequest {
+		t.Fatalf("[E3] PUT with deprecated workspace_path expected 400, got %d: %s", st, string(raw))
+	}
+
+	// B6: Update default_project_id to null succeeds and increments version
+	st, _, raw = srv.DoJSON(t, http.MethodPut, wfPath, token, []byte(`{"name":"Unbound Template","status":"draft","default_project_id":null,"definition":{}}`))
+	if st != http.StatusOK {
+		t.Fatalf("[B6] clear default_project_id expected 200, got %d: %s", st, string(raw))
+	}
+	var cleared apiEnvelope[workflowDTO]
+	harness.MustDecodeJSON(t, raw, &cleared)
+	if cleared.Data.DefaultProjectID != nil || cleared.Data.Version != 2 {
+		t.Fatalf("[B6] expected cleared default_project_id & version=2, got %+v", cleared.Data)
 	}
 }

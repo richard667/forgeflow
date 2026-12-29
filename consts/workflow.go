@@ -40,10 +40,10 @@ func ParseWorkflowStatus(raw string) (WorkflowStatus, error) {
 	}
 }
 
-// RunStatus 定义 Workflow 执行实例状态机枚举（用于 Spec 002/003）。
+// RunStatus 定义 Workflow 执行实例状态机枚举（Spec 002 B5）。
 type RunStatus int16
 
-// RunStatus 枚举值定义（向后兼容 0001_init.sql 数值编码）。
+// RunStatus 枚举值定义（与 0001_init.sql 数值编码对齐）。
 const (
 	RunStatusPending RunStatus = iota + 1
 	RunStatusRunning
@@ -51,7 +51,6 @@ const (
 	RunStatusSucceeded
 	RunStatusFailed
 	RunStatusCancelled
-	RunStatusWaitingInput
 )
 
 // String 返回 RunStatus 对应的对外文本表示。
@@ -63,8 +62,6 @@ func (s RunStatus) String() string {
 		return "running"
 	case RunStatusWaitingApproval:
 		return "waiting_approval"
-	case RunStatusWaitingInput:
-		return "waiting_input"
 	case RunStatusSucceeded:
 		return "succeeded"
 	case RunStatusFailed:
@@ -90,8 +87,6 @@ func ParseRunStatus(raw string) (RunStatus, error) {
 		return RunStatusRunning, nil
 	case "waiting_approval":
 		return RunStatusWaitingApproval, nil
-	case "waiting_input":
-		return RunStatusWaitingInput, nil
 	case "succeeded":
 		return RunStatusSucceeded, nil
 	case "failed":
@@ -103,19 +98,18 @@ func ParseRunStatus(raw string) (RunStatus, error) {
 	}
 }
 
-// StepStatus 定义 Workflow 步骤实例状态机枚举。
+// StepStatus 定义 Workflow 步骤实例状态机枚举（Spec 002 B5）。
 type StepStatus int16
 
-// StepStatus 枚举值定义。
+// StepStatus 枚举值定义（保持历史 Skipped=8 编码兼容现有迁移数据）。
 const (
-	StepStatusPending StepStatus = iota + 1
-	StepStatusRunning
-	StepStatusWaitingApproval
-	StepStatusSucceeded
-	StepStatusFailed
-	StepStatusCancelled
-	StepStatusWaitingInput
-	StepStatusSkipped
+	StepStatusPending         StepStatus = 1
+	StepStatusRunning         StepStatus = 2
+	StepStatusWaitingApproval StepStatus = 3
+	StepStatusSucceeded       StepStatus = 4
+	StepStatusFailed          StepStatus = 5
+	StepStatusCancelled       StepStatus = 6
+	StepStatusSkipped         StepStatus = 8
 )
 
 // String 返回 StepStatus 对应的对外文本表示。
@@ -127,8 +121,6 @@ func (s StepStatus) String() string {
 		return "running"
 	case StepStatusWaitingApproval:
 		return "waiting_approval"
-	case StepStatusWaitingInput:
-		return "waiting_input"
 	case StepStatusSucceeded:
 		return "succeeded"
 	case StepStatusFailed:
@@ -147,13 +139,27 @@ func (s StepStatus) IsTerminal() bool {
 	return s == StepStatusSucceeded || s == StepStatusFailed || s == StepStatusSkipped || s == StepStatusCancelled
 }
 
-// StepType 定义工作流节点类型常量。
+// StepType 定义工作流三核心节点类型常量（RFC 003 / Spec 002 B1）。
 const (
+	StepTypeAgent    = "agent"
 	StepTypeCommand  = "command"
 	StepTypeApproval = "approval"
-	StepTypeChat     = "chat"
-	StepTypeAgent    = "agent"
-	StepTypeHarness  = "harness"
+)
+
+// ApprovalDecision 定义人工审批决策枚举（Spec 002 B11）。
+const (
+	ApprovalDecisionApprove = "approve"
+	ApprovalDecisionReject  = "reject"
+	ApprovalDecisionRetry   = "retry"
+)
+
+// DeliveryStatus 定义 git_worktree 模式下 Run 分支的交付收口状态（Spec 002 B15 / RFC 003）。
+const (
+	DeliveryStatusNone      = "none"
+	DeliveryStatusPending   = "pending"
+	DeliveryStatusPushed    = "pushed"
+	DeliveryStatusMerged    = "merged"
+	DeliveryStatusDiscarded = "discarded"
 )
 
 // TriggerType 定义 Workflow 触发方式枚举。

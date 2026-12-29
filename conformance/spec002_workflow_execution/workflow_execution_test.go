@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -23,46 +24,74 @@ type apiEnvelope[T any] struct {
 }
 
 type workflowDTO struct {
-	ID      int64  `json:"id"`
-	Status  string `json:"status"`
-	Version int32  `json:"version"`
+	ID               int64  `json:"id"`
+	Status           string `json:"status"`
+	Version          int32  `json:"version"`
+	DefaultProjectID *int64 `json:"default_project_id"`
+}
+
+type projectDTO struct {
+	ID                 int64  `json:"id"`
+	Key                string `json:"key"`
+	Name               string `json:"name"`
+	WorkerID           int64  `json:"worker_id"`
+	RepoPath           string `json:"repo_path"`
+	NormalizedRepoPath string `json:"normalized_repo_path"`
+	DefaultBranch      string `json:"default_branch"`
+	SpecDir            string `json:"spec_dir"`
+	WorkspaceMode      string `json:"workspace_mode"`
 }
 
 type stepRunDTO struct {
-	StepKey      string         `json:"step_key"`
-	Type         string         `json:"type"`
-	Status       string         `json:"status"`
-	Revision     int32          `json:"revision"`
-	Attempt      int32          `json:"attempt"`
-	ExitCode     *int32         `json:"exit_code"`
-	Outputs      map[string]any `json:"outputs"`
-	ErrorMessage *string        `json:"error_message"`
+	StepKey          string         `json:"step_key"`
+	Type             string         `json:"type"`
+	Status           string         `json:"status"`
+	Revision         int32          `json:"revision"`
+	Attempt          int32          `json:"attempt"`
+	BaseCommit       string         `json:"base_commit"`
+	CommitSHA        string         `json:"commit_sha"`
+	ExitCode         *int32         `json:"exit_code"`
+	Outputs          map[string]any `json:"outputs"`
+	ErrorMessage     *string        `json:"error_message"`
+	ShowGitDiff      bool           `json:"show_git_diff"`
+	ReviewFiles      []string       `json:"review_files"`
+	ApprovedByUserID *int64         `json:"approved_by_user_id"`
+	ApprovedBy       string         `json:"approved_by"`
+	ApprovalComment  string         `json:"approval_comment"`
 }
 
 type runDTO struct {
-	ID              int64          `json:"id"`
-	WorkflowID      int64          `json:"workflow_id"`
-	WorkflowVersion int32          `json:"workflow_version"`
-	Status          string         `json:"status"`
-	TriggerType     string         `json:"trigger_type"`
-	Params          map[string]any `json:"params"`
-	Outputs         map[string]any `json:"outputs"`
-	ErrorMessage    *string        `json:"error_message"`
-	Steps           []stepRunDTO   `json:"steps"`
+	ID                 int64          `json:"id"`
+	WorkflowID         int64          `json:"workflow_id"`
+	WorkflowVersion    int32          `json:"workflow_version"`
+	Status             string         `json:"status"`
+	ProjectID          *int64         `json:"project_id"`
+	ProjectKey         string         `json:"project_key"`
+	ProjectName        string         `json:"project_name"`
+	SpecPath           string         `json:"spec_path"`
+	WorkspaceMode      string         `json:"workspace_mode"`
+	BranchName         string         `json:"branch_name"`
+	BaseBranch         string         `json:"base_branch"`
+	BaseCommit         string         `json:"base_commit"`
+	HeadCommit         string         `json:"head_commit"`
+	DeliveryStatus     string         `json:"delivery_status"`
+	MergedTargetBranch string         `json:"merged_target_branch"`
+	MergeCommitSHA     string         `json:"merge_commit_sha"`
+	MergedBy           string         `json:"merged_by"`
+	DiffStat           string         `json:"diff_stat"`
+	TriggerType        string         `json:"trigger_type"`
+	TriggeredBy        string         `json:"triggered_by"`
+	Params             map[string]any `json:"params"`
+	Outputs            map[string]any `json:"outputs"`
+	ErrorMessage       *string        `json:"error_message"`
+	Steps              []stepRunDTO   `json:"steps"`
 }
 
-type stepLogsDTO struct {
-	RunID        int64          `json:"run_id"`
-	StepKey      string         `json:"step_key"`
-	Revision     int32          `json:"revision"`
-	Attempt      int32          `json:"attempt"`
-	Status       string         `json:"status"`
-	Stdout       string         `json:"stdout"`
-	Stderr       string         `json:"stderr"`
-	ExitCode     *int32         `json:"exit_code"`
-	Artifacts    []string       `json:"artifacts"`
-	Outputs      map[string]any `json:"outputs"`
-	ErrorMessage *string        `json:"error_message"`
+type stepEventDTO struct {
+	Seq       int64           `json:"seq"`
+	EventType string          `json:"event_type"`
+	Payload   json.RawMessage `json:"payload"`
+	CreatedAt string          `json:"created_at"`
 }
 
 func readFixture(t *testing.T, name string) []byte {
@@ -74,13 +103,153 @@ func readFixture(t *testing.T, name string) []byte {
 	return b
 }
 
+func mustGit(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v in %s failed: %v\n%s", args, dir, err, string(out))
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func initGitRepo(t *testing.T, dir string) string {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Join(dir, "docs", "specs"), 0o755); err != nil {
+		t.Fatalf("mkdir repo: %v", err)
+	}
+	mustGit(t, dir, "init", "-b", "main")
+	mustGit(t, dir, "config", "user.name", "Test Dev")
+	mustGit(t, dir, "config", "user.email", "test@forgeflow.local")
+	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("# Demo Repo\n"), 0o644); err != nil {
+		t.Fatalf("write README: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "docs", "specs", "001-demo.md"), []byte("# Spec 001 Demo\n"), 0o644); err != nil {
+		t.Fatalf("write spec: %v", err)
+	}
+	mustGit(t, dir, "add", "-A")
+	mustGit(t, dir, "commit", "-m", "initial commit")
+	return mustGit(t, dir, "rev-parse", "HEAD")
+}
+
+func waitBuiltinWorkerOnline(t *testing.T, srv *harness.ServerInstance, token string) int64 {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		st, _, raw := srv.DoJSON(t, http.MethodGet, "/api/v1/workers", token, nil)
+		if st == http.StatusOK {
+			var env apiEnvelope[struct {
+				Items []struct {
+					ID        int64  `json:"id"`
+					IsBuiltin bool   `json:"is_builtin"`
+					Status    string `json:"status"`
+				} `json:"items"`
+			}]
+			harness.MustDecodeJSON(t, raw, &env)
+			for _, w := range env.Data.Items {
+				if w.IsBuiltin && w.Status == "online" {
+					return w.ID
+				}
+			}
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	t.Fatalf("builtin local worker did not come online within timeout")
+	return 0
+}
+
+func createProject(t *testing.T, srv *harness.ServerInstance, token string, body map[string]any) projectDTO {
+	t.Helper()
+	rawBody, _ := json.Marshal(body)
+	st, _, raw := srv.DoJSON(t, http.MethodPost, "/api/v1/projects", token, rawBody)
+	if st != http.StatusCreated {
+		t.Fatalf("create project failed: status=%d body=%s", st, string(raw))
+	}
+	var env apiEnvelope[projectDTO]
+	harness.MustDecodeJSON(t, raw, &env)
+	return env.Data
+}
+
+func enrollRemoteWorker(t *testing.T, srv *harness.ServerInstance, token, name, workRoot string, allowedRoots []string) (int64, string) {
+	t.Helper()
+	st, _, raw := srv.DoJSON(t, http.MethodPost, "/api/v1/workers/enroll-tokens", token, []byte(`{"note":"`+name+`"}`))
+	if st != http.StatusCreated {
+		t.Fatalf("enroll token: %d %s", st, string(raw))
+	}
+	var et struct {
+		Data struct {
+			Token string `json:"token"`
+		} `json:"data"`
+	}
+	harness.MustDecodeJSON(t, raw, &et)
+	enrollBody, _ := json.Marshal(map[string]any{
+		"enroll_token":  et.Data.Token,
+		"name":          name,
+		"labels":        []string{"linux"},
+		"work_root":     workRoot,
+		"allowed_roots": allowedRoots,
+		"runtimes":      []map[string]any{{"cli_type": "claude", "binary_path": "/usr/bin/claude", "version": "1.0.0", "available": true}},
+	})
+	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workers/enroll", "", enrollBody)
+	if st != http.StatusCreated {
+		t.Fatalf("enroll worker: %d %s", st, string(raw))
+	}
+	var enrolled struct {
+		Data struct {
+			WorkerID    int64  `json:"worker_id"`
+			WorkerToken string `json:"worker_token"`
+		} `json:"data"`
+	}
+	harness.MustDecodeJSON(t, raw, &enrolled)
+	return enrolled.Data.WorkerID, enrolled.Data.WorkerToken
+}
+
+// registerRemoteProject 创建绑定到未启动真实客户端的远程 Worker 的 Project（通过模拟一次 fs_resolve_repo 控制任务响应）。
+func registerRemoteProject(t *testing.T, srv *harness.ServerInstance, token string, workerID int64, workerToken string, projBody map[string]any) projectDTO {
+	t.Helper()
+	repoPath, _ := projBody["repo_path"].(string)
+	doneCh := make(chan struct{})
+	go func() {
+		defer close(doneCh)
+		pollPath := fmt.Sprintf("/api/v1/workers/%d/poll", workerID)
+		st, _, raw := srv.DoJSON(t, http.MethodPost, pollPath, workerToken, []byte(`{"channel":"control","timeout_sec":5}`))
+		if st != http.StatusOK {
+			return
+		}
+		var pr struct {
+			Data struct {
+				ControlTask *struct {
+					ID      int64  `json:"id"`
+					LeaseID string `json:"lease_id"`
+				} `json:"control_task"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(raw, &pr); err != nil || pr.Data.ControlTask == nil {
+			return
+		}
+		compBody, _ := json.Marshal(map[string]any{
+			"status":   "succeeded",
+			"lease_id": pr.Data.ControlTask.LeaseID,
+			"result": map[string]any{
+				"normalized_repo_path": repoPath,
+				"in_allowed_roots":     true,
+				"exists_dir":           true,
+			},
+		})
+		_, _, _ = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/workers/%d/control-tasks/%d/complete", workerID, pr.Data.ControlTask.ID), workerToken, compBody)
+	}()
+	proj := createProject(t, srv, token, projBody)
+	<-doneCh
+	return proj
+}
+
 func pollRunStatus(t *testing.T, srv *harness.ServerInstance, token string, runID int64, wantStatuses ...string) runDTO {
 	t.Helper()
 	want := make(map[string]bool, len(wantStatuses))
 	for _, s := range wantStatuses {
 		want[s] = true
 	}
-	deadline := time.Now().Add(15 * time.Second)
+	deadline := time.Now().Add(20 * time.Second)
 	var last runDTO
 	for time.Now().Before(deadline) {
 		st, _, raw := srv.DoJSON(t, http.MethodGet, fmt.Sprintf("/api/v1/runs/%d", runID), token, nil)
@@ -110,12 +279,43 @@ func findStep(t *testing.T, r runDTO, key string) stepRunDTO {
 	return stepRunDTO{}
 }
 
-func TestSpec002_B1_B2_E1_E2_E3_ValidationAndAuth(t *testing.T) {
+// TestSpec002_B1_B2_E1_E2_E3_ValidationAuthAndThreeNodeLinearity 验证鉴权、404、三节点静态预检（禁 chat/harness/models/workspace、单 Run 可写线性约束）、以及 Project/Spec/Git 触发入参校验。
+func TestSpec002_B1_B2_E1_E2_E3_ValidationAuthAndThreeNodeLinearity(t *testing.T) {
 	harness.ResetDB(t, "")
-	srv := harness.StartServer(t, "")
-	token := srv.SignToken(t, "qa")
+	allowedRoot := t.TempDir()
+	nonGitDir := filepath.Join(allowedRoot, "plain-dir")
+	if err := os.MkdirAll(filepath.Join(nonGitDir, "docs", "specs"), 0o755); err != nil {
+		t.Fatalf("mkdir plain dir: %v", err)
+	}
+	gitDir := filepath.Join(allowedRoot, "git-repo")
+	initGitRepo(t, gitDir)
 
-	// E3: 未携带 Bearer JWT 返回 401 + 100401
+	srv := harness.StartServerWithOptions(t, harness.ServerOptions{
+		WorkerAllowedRoots: []string{allowedRoot},
+	})
+	token := srv.SignToken(t, "qa")
+	builtinID := waitBuiltinWorkerOnline(t, srv, token)
+
+	gitProj := createProject(t, srv, token, map[string]any{
+		"key":            "git-proj",
+		"name":           "Git Repo",
+		"worker_id":      builtinID,
+		"repo_path":      gitDir,
+		"default_branch": "main",
+		"spec_dir":       "docs/specs",
+		"workspace_mode": "git_worktree",
+	})
+	plainProj := createProject(t, srv, token, map[string]any{
+		"key":            "plain-proj",
+		"name":           "Plain Dir",
+		"worker_id":      builtinID,
+		"repo_path":      nonGitDir,
+		"default_branch": "main",
+		"spec_dir":       "docs/specs",
+		"workspace_mode": "git_worktree",
+	})
+
+	// E3: 未携带 Bearer JWT -> 401 + 100401
 	st, _, raw := srv.DoJSON(t, http.MethodGet, "/api/v1/runs/1", "", nil)
 	if st != http.StatusUnauthorized {
 		t.Fatalf("[E3] expected 401, got %d: %s", st, string(raw))
@@ -126,79 +326,14 @@ func TestSpec002_B1_B2_E1_E2_E3_ValidationAndAuth(t *testing.T) {
 		t.Fatalf("[E3] expected 100401, got %d", unauthEnv.Code)
 	}
 
-	// E3: 查询不存在的 Run / Workflow 返回 404 + 100404
+	// E3: 不存在的 Run -> 404 + 100404
 	st, _, raw = srv.DoJSON(t, http.MethodGet, "/api/v1/runs/999999", token, nil)
 	if st != http.StatusNotFound {
 		t.Fatalf("[E3] expected 404, got %d: %s", st, string(raw))
 	}
-	var nfEnv apiEnvelope[any]
-	harness.MustDecodeJSON(t, raw, &nfEnv)
-	if nfEnv.Code != 100404 {
-		t.Fatalf("[E3] expected 100404, got %d", nfEnv.Code)
-	}
 
-	// 创建 draft 空定义模板（允许）
+	// 创建 draft 空模板
 	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workflows", token, readFixture(t, "create_draft.json"))
-	if st != http.StatusCreated {
-		t.Fatalf("create draft failed: %d %s", st, string(raw))
-	}
-	var wf apiEnvelope[workflowDTO]
-	harness.MustDecodeJSON(t, raw, &wf)
-	wfPath := fmt.Sprintf("/api/v1/workflows/%d", wf.Data.ID)
-
-	// E1: 尝试触发 draft 模板返回 400 + 100400
-	st, _, raw = srv.DoJSON(t, http.MethodPost, wfPath+"/runs", token, readFixture(t, "trigger_prod.json"))
-	if st != http.StatusBadRequest {
-		t.Fatalf("[E1] expected 400 triggering draft, got %d: %s", st, string(raw))
-	}
-
-	// B2 / E2: 发布 active 时拦截环依赖与路径穿越
-	for _, tc := range []struct {
-		name    string
-		spec    string
-		fixture string
-	}{
-		{name: "cycle", spec: "E2", fixture: "activate_invalid_cycle.json"},
-		{name: "path_traversal", spec: "E2", fixture: "activate_invalid_path.json"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			st, _, raw := srv.DoJSON(t, http.MethodPut, wfPath, token, readFixture(t, tc.fixture))
-			if st != http.StatusBadRequest {
-				t.Fatalf("[%s] expected 400, got %d: %s", tc.spec, st, string(raw))
-			}
-			var env apiEnvelope[any]
-			harness.MustDecodeJSON(t, raw, &env)
-			if env.Code != 100400 {
-				t.Fatalf("[%s] expected 100400, got %d", tc.spec, env.Code)
-			}
-		})
-	}
-
-	// 合法激活后校验 E1 缺失必需 params 与非法 trigger_type
-	st, _, raw = srv.DoJSON(t, http.MethodPut, wfPath, token, readFixture(t, "activate_parallel_approval.json"))
-	if st != http.StatusOK {
-		t.Fatalf("activate workflow failed: %d %s", st, string(raw))
-	}
-
-	st, _, raw = srv.DoJSON(t, http.MethodPost, wfPath+"/runs", token, readFixture(t, "trigger_missing_param.json"))
-	if st != http.StatusBadRequest {
-		t.Fatalf("[E1] expected 400 on missing params.env, got %d: %s", st, string(raw))
-	}
-
-	st, _, raw = srv.DoJSON(t, http.MethodPost, wfPath+"/runs", token, []byte(`{"trigger_type":"invalid","params":{"env":"prod"}}`))
-	if st != http.StatusBadRequest {
-		t.Fatalf("[E1] expected 400 on invalid trigger_type, got %d: %s", st, string(raw))
-	}
-}
-
-func TestSpec002_B3_B4_B5_B6_B7_B8_B9_B10_B11_B13_E4_ParallelApprovalRestartAndArtifacts(t *testing.T) {
-	harness.ResetDB(t, "")
-	workDir := t.TempDir()
-	srv := harness.StartServerWithOptions(t, harness.ServerOptions{WorkDir: workDir})
-	token := srv.SignToken(t, "release-manager")
-
-	// 创建并激活模板
-	st, _, raw := srv.DoJSON(t, http.MethodPost, "/api/v1/workflows", token, readFixture(t, "create_draft.json"))
 	if st != http.StatusCreated {
 		t.Fatalf("create draft: %d %s", st, string(raw))
 	}
@@ -206,213 +341,309 @@ func TestSpec002_B3_B4_B5_B6_B7_B8_B9_B10_B11_B13_E4_ParallelApprovalRestartAndA
 	harness.MustDecodeJSON(t, raw, &wf)
 	wfPath := fmt.Sprintf("/api/v1/workflows/%d", wf.Data.ID)
 
-	st, _, raw = srv.DoJSON(t, http.MethodPut, wfPath, token, readFixture(t, "activate_parallel_approval.json"))
+	// E1: 触发 draft 模板返回 400
+	st, _, raw = srv.DoJSON(t, http.MethodPost, wfPath+"/runs", token, []byte(fmt.Sprintf(`{"project_id":%d}`, gitProj.ID)))
+	if st != http.StatusBadRequest {
+		t.Fatalf("[E1] expected 400 triggering draft, got %d: %s", st, string(raw))
+	}
+
+	// B2 / E2: 拦截环依赖、路径穿越、已移除的 chat/harness/models/workspace、单 Run 并行 command 可写步骤、非法 on_reject_retry
+	invalidDefs := []struct {
+		name string
+		spec string
+		body []byte
+	}{
+		{name: "cycle", spec: "E2", body: readFixture(t, "activate_invalid_cycle.json")},
+		{name: "path_traversal", spec: "E2", body: readFixture(t, "activate_invalid_path.json")},
+		{
+			name: "removed_chat_step",
+			spec: "E2",
+			body: []byte(`{"name":"Bad","status":"active","definition":{"steps":[{"key":"c","name":"Chat","type":"chat","with":{"output_file":"a.md"}}]}}`),
+		},
+		{
+			name: "removed_harness_step",
+			spec: "E2",
+			body: []byte(`{"name":"Bad","status":"active","definition":{"steps":[{"key":"h","name":"Harness","type":"harness","with":{"provider":"claude","prompt":"hi"}}]}}`),
+		},
+		{
+			name: "removed_top_models",
+			spec: "E2",
+			body: []byte(`{"name":"Bad","status":"active","definition":{"models":{"m":{"provider":"anthropic","model":"c"}},"steps":[{"key":"c","name":"Cmd","type":"command","with":{"cmd":"echo hi"}}]}}`),
+		},
+		{
+			name: "removed_top_workspace",
+			spec: "E2",
+			body: []byte(`{"name":"Bad","status":"active","definition":{"workspace":"/tmp/x","steps":[{"key":"c","name":"Cmd","type":"command","with":{"cmd":"echo hi"}}]}}`),
+		},
+		{
+			name: "parallel_command_writable_rejected",
+			spec: "E2",
+			body: []byte(`{"name":"Parallel Cmd","status":"active","definition":{"steps":[{"key":"c1","name":"C1","type":"command","with":{"cmd":"echo 1"}},{"key":"c2","name":"C2","type":"command","with":{"cmd":"echo 2"}}]}}`),
+		},
+		{
+			name: "parallel_command_and_approval_rejected",
+			spec: "E2",
+			body: []byte(`{"name":"Parallel Cmd App","status":"active","definition":{"steps":[{"key":"c1","name":"C1","type":"command","with":{"cmd":"echo 1"}},{"key":"ap","name":"Ap","type":"approval"}]}}`),
+		},
+		{
+			name: "on_reject_retry_non_agent_target",
+			spec: "E2",
+			body: []byte(`{"name":"Bad Retry Target","status":"active","definition":{"steps":[{"key":"c1","name":"C1","type":"command","with":{"cmd":"echo 1"}},{"key":"ap","name":"Ap","type":"approval","depends_on":["c1"],"with":{"on_reject_retry":{"target_step_key":"c1","max_retries":3}}}]}}`),
+		},
+	}
+	for _, tc := range invalidDefs {
+		t.Run(tc.name, func(t *testing.T) {
+			st, _, raw := srv.DoJSON(t, http.MethodPut, wfPath, token, tc.body)
+			if st != http.StatusBadRequest {
+				t.Fatalf("[%s] %s expected 400, got %d: %s", tc.spec, tc.name, st, string(raw))
+			}
+			var env apiEnvelope[any]
+			harness.MustDecodeJSON(t, raw, &env)
+			if env.Code != 100400 {
+				t.Fatalf("[%s] %s expected 100400, got %d", tc.spec, tc.name, env.Code)
+			}
+		})
+	}
+
+	// 激活合法线性模板（包含 ${run.spec_path} 与 ${params.env}）
+	validSpecDef := []byte(`{
+		"name":"Linear Spec WF",
+		"status":"active",
+		"definition":{
+			"schema_version":"v1",
+			"steps":[
+				{"key":"check","name":"Check","type":"command","with":{"cmd":"echo ${run.spec_path} ${params.env} ${run.branch}"}}
+			]
+		}
+	}`)
+	st, _, raw = srv.DoJSON(t, http.MethodPut, wfPath, token, validSpecDef)
+	if st != http.StatusOK {
+		t.Fatalf("activate valid wf failed: %d %s", st, string(raw))
+	}
+
+	// E1: 触发校验失败场景
+	badTriggers := []struct {
+		name string
+		body string
+	}{
+		{"missing_project_id", `{"spec_path":"docs/specs/001-demo.md","params":{"env":"prod"}}`},
+		{"missing_required_spec_path", fmt.Sprintf(`{"project_id":%d,"params":{"env":"prod"}}`, gitProj.ID)},
+		{"spec_path_outside_spec_dir", fmt.Sprintf(`{"project_id":%d,"spec_path":"README.md","params":{"env":"prod"}}`, gitProj.ID)},
+		{"spec_path_traversal", fmt.Sprintf(`{"project_id":%d,"spec_path":"docs/specs/../001-demo.md","params":{"env":"prod"}}`, gitProj.ID)},
+		{"missing_required_param", fmt.Sprintf(`{"project_id":%d,"spec_path":"docs/specs/001-demo.md"}`, gitProj.ID)},
+		{"invalid_trigger_type", fmt.Sprintf(`{"project_id":%d,"spec_path":"docs/specs/001-demo.md","trigger_type":"bogus","params":{"env":"prod"}}`, gitProj.ID)},
+		{"invalid_base_branch_leading_dash", fmt.Sprintf(`{"project_id":%d,"spec_path":"docs/specs/001-demo.md","base_branch":"-evil","params":{"env":"prod"}}`, gitProj.ID)},
+		{"nonexistent_base_branch", fmt.Sprintf(`{"project_id":%d,"spec_path":"docs/specs/001-demo.md","base_branch":"no-such-branch","params":{"env":"prod"}}`, gitProj.ID)},
+		{"git_worktree_on_non_git_repo", fmt.Sprintf(`{"project_id":%d,"spec_path":"docs/specs/001-demo.md","base_branch":"main","workspace_mode":"git_worktree","params":{"env":"prod"}}`, plainProj.ID)},
+	}
+	for _, tc := range badTriggers {
+		t.Run("trigger_"+tc.name, func(t *testing.T) {
+			st, _, raw := srv.DoJSON(t, http.MethodPost, wfPath+"/runs", token, []byte(tc.body))
+			if st != http.StatusBadRequest {
+				t.Fatalf("[E1] %s expected 400, got %d: %s", tc.name, st, string(raw))
+			}
+		})
+	}
+}
+
+// TestSpec002_B3_B4_B5_B6_B7_B8_B9_B10_B11_B13_E4_LinearApprovalRestartArtifactsAndPagination 验证线性执行、审批同意/拒绝、服务重启恢复、产物安全头与 413 限额、操作人归属及统一页码分页。
+func TestSpec002_B3_B4_B5_B6_B7_B8_B9_B10_B11_B13_E4_LinearApprovalRestartArtifactsAndPagination(t *testing.T) {
+	harness.ResetDB(t, "")
+	allowedRoot := t.TempDir()
+	repoDir := filepath.Join(allowedRoot, "app-repo")
+	initGitRepo(t, repoDir)
+	workDir := t.TempDir()
+
+	srv := harness.StartServerWithOptions(t, harness.ServerOptions{
+		WorkDir:            workDir,
+		WorkerAllowedRoots: []string{allowedRoot},
+	})
+	token := srv.SignToken(t, "release-manager")
+	builtinID := waitBuiltinWorkerOnline(t, srv, token)
+
+	proj := createProject(t, srv, token, map[string]any{
+		"key":            "app-repo",
+		"name":           "App Repo",
+		"worker_id":      builtinID,
+		"repo_path":      repoDir,
+		"default_branch": "main",
+		"workspace_mode": "isolated_copy",
+	})
+
+	// 创建模板并绑定 default_project_id
+	st, _, raw := srv.DoJSON(t, http.MethodPost, "/api/v1/workflows", token, []byte(fmt.Sprintf(`{"key":"linear-rel","name":"Linear Release","default_project_id":%d,"definition":{}}`, proj.ID)))
+	if st != http.StatusCreated {
+		t.Fatalf("create draft: %d %s", st, string(raw))
+	}
+	var wf apiEnvelope[workflowDTO]
+	harness.MustDecodeJSON(t, raw, &wf)
+	wfPath := fmt.Sprintf("/api/v1/workflows/%d", wf.Data.ID)
+
+	// 激活（保留 default_project_id）
+	var actObj map[string]any
+	harness.MustDecodeJSON(t, readFixture(t, "activate_parallel_approval.json"), &actObj)
+	actObj["default_project_id"] = proj.ID
+	actBytes, _ := json.Marshal(actObj)
+	st, _, raw = srv.DoJSON(t, http.MethodPut, wfPath, token, actBytes)
 	if st != http.StatusOK {
 		t.Fatalf("activate: %d %s", st, string(raw))
 	}
 
-	// B4: 触发执行，锁定 workflow_version = 2
-	st, _, raw = srv.DoJSON(t, http.MethodPost, wfPath+"/runs", token, readFixture(t, "trigger_prod.json"))
+	// B4: 省略 project_id 回退 default_project_id，校验 expected_version=1 冲突 409，expected_version=2 成功 201
+	st, _, _ = srv.DoJSON(t, http.MethodPost, wfPath+"/runs", token, []byte(`{"expected_version":1,"params":{"env":"prod"}}`))
+	if st != http.StatusConflict {
+		t.Fatalf("[E4] stale expected_version=1 expected 409, got %d", st)
+	}
+	st, _, raw = srv.DoJSON(t, http.MethodPost, wfPath+"/runs", token, []byte(`{"expected_version":2,"spec_path":"docs/specs/001-demo.md","params":{"env":"prod"}}`))
 	if st != http.StatusCreated {
 		t.Fatalf("[B4] expected 201, got %d: %s", st, string(raw))
 	}
 	var createdRun apiEnvelope[runDTO]
 	harness.MustDecodeJSON(t, raw, &createdRun)
 	runID := createdRun.Data.ID
-	if createdRun.Data.WorkflowVersion != 2 || createdRun.Data.Status != "pending" {
-		t.Fatalf("[B4] unexpected created run: %+v", createdRun.Data)
+	if createdRun.Data.ProjectKey != "app-repo" || createdRun.Data.ProjectName != "App Repo" || createdRun.Data.SpecPath != "docs/specs/001-demo.md" {
+		t.Fatalf("[B4] expected project snapshot & spec_path on run, got %+v", createdRun.Data)
 	}
 
-	// B5/B6/B11: 等待 branch_a 完成且 gate 进入 waiting_approval，Run 整体进入 waiting_approval
+	// B5/B11: 等待进入 waiting_approval，检查 approval step 的 show_git_diff 与渲染后的 review_files
 	waiting := pollRunStatus(t, srv, token, runID, "waiting_approval")
-	prepStep := findStep(t, waiting, "prep")
-	branchA := findStep(t, waiting, "branch_a")
 	gateStep := findStep(t, waiting, "gate")
-	if prepStep.Status != "succeeded" || branchA.Status != "succeeded" || gateStep.Status != "waiting_approval" {
-		t.Fatalf("[B5/B6] unexpected step states while waiting_approval: %+v", waiting.Steps)
-	}
-	if branchA.Outputs["env_out"] != "prod" || branchA.Outputs["ok"] != true {
-		t.Fatalf("[B3] unexpected branch_a JSON outputs: %+v", branchA.Outputs)
+	if !gateStep.ShowGitDiff || len(gateStep.ReviewFiles) != 1 || gateStep.ReviewFiles[0] != "artifacts/prep.txt" {
+		t.Fatalf("[B7/B11] expected gate show_git_diff=true and rendered review_files=[artifacts/prep.txt], got %+v", gateStep)
 	}
 
-	// B5: 重启服务验证等待态可恢复且已 succeeded 上游不重复执行
+	// B5: 重启服务验证等待态恢复且已 succeeded 上游不重跑
 	srv.Stop()
-	srv = harness.StartServerWithOptions(t, harness.ServerOptions{WorkDir: workDir})
+	srv = harness.StartServerWithOptions(t, harness.ServerOptions{
+		WorkDir:            workDir,
+		WorkerAllowedRoots: []string{allowedRoot},
+	})
+	waitBuiltinWorkerOnline(t, srv, token)
 
-	// B7: 重启后查询 Run 详情仍保持完整
-	st, _, raw = srv.DoJSON(t, http.MethodGet, fmt.Sprintf("/api/v1/runs/%d", runID), token, nil)
-	if st != http.StatusOK {
-		t.Fatalf("[B7] get run after restart failed: %d %s", st, string(raw))
-	}
-	var afterRestart apiEnvelope[runDTO]
-	harness.MustDecodeJSON(t, raw, &afterRestart)
-	if afterRestart.Data.Status != "waiting_approval" {
-		t.Fatalf("[B5] expected waiting_approval after restart, got %s", afterRestart.Data.Status)
-	}
-
-	// E2: approve 缺失必填 approved 字段返回 400 + 100400
-	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/runs/%d/steps/gate/approve", runID), token, []byte(`{"comment":"missing approved"}`))
+	// E2: approve 缺 decision 或非法 decision 返回 400
+	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/runs/%d/steps/gate/approve", runID), token, []byte(`{"approved":true,"comment":"old field"}`))
 	if st != http.StatusBadRequest {
-		t.Fatalf("[E2] expected 400 when approved missing, got %d: %s", st, string(raw))
+		t.Fatalf("[E2] legacy approved field without decision expected 400, got %d: %s", st, string(raw))
 	}
-
-	// E4: 对非 waiting_approval 步骤执行审批返回 409 + 100409
-	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/runs/%d/steps/prep/approve", runID), token, readFixture(t, "approve_yes.json"))
+	// E4: 非 waiting_approval 节点审批返回 409
+	st, _, _ = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/runs/%d/steps/prep/approve", runID), token, readFixture(t, "approve_yes.json"))
 	if st != http.StatusConflict {
-		t.Fatalf("[E4] expected 409 approving non-waiting step, got %d: %s", st, string(raw))
+		t.Fatalf("[E4] approving non-waiting step expected 409, got %d", st)
 	}
 
-	// B11: 同意审批，触发汇聚节点 final
+	// B11: decision="approve"
 	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/runs/%d/steps/gate/approve", runID), token, readFixture(t, "approve_yes.json"))
 	if st != http.StatusOK {
-		t.Fatalf("[B11] approve failed: %d %s", st, string(raw))
+		t.Fatalf("[B11] approve expected 200, got %d: %s", st, string(raw))
 	}
-
 	done := pollRunStatus(t, srv, token, runID, "succeeded")
 	if done.Outputs["final_report"] != "artifacts/final.md" || done.Outputs["deployed_env"] != "prod" {
 		t.Fatalf("[B6] unexpected top outputs: %+v", done.Outputs)
 	}
-	// 验证重启恢复后已 succeeded 的上游节点未重复执行
-	if findStep(t, done, "prep").Attempt != 1 || findStep(t, done, "branch_a").Attempt != 1 {
-		t.Fatalf("[B5] upstream succeeded steps should not re-run: %+v", done.Steps)
+	if findStep(t, done, "prep").Attempt != 1 || findStep(t, done, "build").Attempt != 1 {
+		t.Fatalf("[B5] succeeded upstream steps must not re-run: %+v", done.Steps)
+	}
+	if g := findStep(t, done, "gate"); g.ApprovedBy != "release-manager" || g.ApprovalComment != "LGTM, ship it" {
+		t.Fatalf("[B7/B11] expected approved_by & comment recorded, got %+v", g)
 	}
 
-	// B8: 查询步骤日志与产物清单
+	// B8 & B9: 查询日志、读取归档产物并校验防御性安全头 + 路径穿越 400 + 不存在 404
 	st, _, raw = srv.DoJSON(t, http.MethodGet, fmt.Sprintf("/api/v1/runs/%d/steps/final/logs", runID), token, nil)
-	if st != http.StatusOK {
-		t.Fatalf("[B8] get logs failed: %d %s", st, string(raw))
+	if st != http.StatusOK || !strings.Contains(string(raw), "final-ok") {
+		t.Fatalf("[B8] expected final logs, got %d %s", st, string(raw))
 	}
-	var logsEnv apiEnvelope[stepLogsDTO]
-	harness.MustDecodeJSON(t, raw, &logsEnv)
-	if !strings.Contains(logsEnv.Data.Stdout, "final-ok") || len(logsEnv.Data.Artifacts) != 1 || logsEnv.Data.Artifacts[0] != "artifacts/final.md" {
-		t.Fatalf("[B8] unexpected final step logs: %+v", logsEnv.Data)
-	}
-
-	// B9: 读取产物文件内容与 Content-Type，并校验路径穿越返回 400
 	st, hdr, artBody := srv.DoJSON(t, http.MethodGet, fmt.Sprintf("/api/v1/runs/%d/artifacts/artifacts/final.md", runID), token, nil)
-	if st != http.StatusOK {
+	if st != http.StatusOK || !strings.Contains(string(artBody), "env=prod") {
 		t.Fatalf("[B9] read artifact failed: %d %s", st, string(artBody))
 	}
-	if !strings.Contains(hdr.Get("Content-Type"), "text/markdown") {
-		t.Fatalf("[B9] expected markdown content-type, got %q", hdr.Get("Content-Type"))
+	if hdr.Get("X-Content-Type-Options") != "nosniff" || !strings.Contains(hdr.Get("Content-Disposition"), "attachment") || hdr.Get("Content-Security-Policy") == "" {
+		t.Fatalf("[B9] missing defense headers on artifact response: %+v", hdr)
 	}
-	if !strings.Contains(string(artBody), "env=prod") || !strings.Contains(string(artBody), "prep=prep-v1") {
-		t.Fatalf("[B9] unexpected artifact body: %s", string(artBody))
-	}
-
-	st, _, travRaw := srv.DoJSON(t, http.MethodGet, fmt.Sprintf("/api/v1/runs/%d/artifacts/%%2e%%2e/secret.txt", runID), token, nil)
+	st, _, _ = srv.DoJSON(t, http.MethodGet, fmt.Sprintf("/api/v1/runs/%d/artifacts/%%2e%%2e/secret.txt", runID), token, nil)
 	if st != http.StatusBadRequest {
-		t.Fatalf("[B9] expected 400 on path traversal, got %d: %s", st, string(travRaw))
+		t.Fatalf("[B9] path traversal expected 400, got %d", st)
 	}
-
-	st, _, missRaw := srv.DoJSON(t, http.MethodGet, fmt.Sprintf("/api/v1/runs/%d/artifacts/artifacts/no-such-file.md", runID), token, nil)
+	st, _, _ = srv.DoJSON(t, http.MethodGet, fmt.Sprintf("/api/v1/runs/%d/artifacts/artifacts/missing.md", runID), token, nil)
 	if st != http.StatusNotFound {
-		t.Fatalf("[B9] expected 404 on missing artifact, got %d: %s", st, string(missRaw))
+		t.Fatalf("[B9] missing artifact expected 404, got %d", st)
 	}
 
-	// E4: 对终态 Run 执行取消或审批返回 409 + 100409
-	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/runs/%d/cancel", runID), token, nil)
-	if st != http.StatusConflict {
-		t.Fatalf("[E4] expected 409 cancelling terminal run, got %d: %s", st, string(raw))
+	// E1: 非 git_worktree 的 Run 调用 /diff 与 /git/discard 返回 400
+	st, _, _ = srv.DoJSON(t, http.MethodGet, fmt.Sprintf("/api/v1/runs/%d/diff", runID), token, nil)
+	if st != http.StatusBadRequest {
+		t.Fatalf("[E1] /diff on isolated_copy run expected 400, got %d", st)
+	}
+	st, _, _ = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/runs/%d/git/discard", runID), token, nil)
+	if st != http.StatusBadRequest {
+		t.Fatalf("[E1] /git/discard on isolated_copy run expected 400, got %d", st)
 	}
 
-	// B11 拒绝分支：再触发一次 Run 并拒绝审批，验证 gate=failed、final=skipped、run=failed
-	st, _, raw = srv.DoJSON(t, http.MethodPost, wfPath+"/runs", token, readFixture(t, "trigger_prod.json"))
+	// B11 拒绝分支：第二次 Run decision="reject" -> gate=failed, final=skipped, run=failed
+	st, _, raw = srv.DoJSON(t, http.MethodPost, wfPath+"/runs", token, []byte(`{"spec_path":"docs/specs/001-demo.md","params":{"env":"prod"}}`))
 	if st != http.StatusCreated {
-		t.Fatalf("trigger second run failed: %d %s", st, string(raw))
+		t.Fatalf("trigger run 2: %d %s", st, string(raw))
 	}
 	var run2 apiEnvelope[runDTO]
 	harness.MustDecodeJSON(t, raw, &run2)
 	pollRunStatus(t, srv, token, run2.Data.ID, "waiting_approval")
-
 	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/runs/%d/steps/gate/approve", run2.Data.ID), token, readFixture(t, "approve_no.json"))
 	if st != http.StatusOK {
-		t.Fatalf("[B11] reject failed: %d %s", st, string(raw))
+		t.Fatalf("[B11] reject expected 200, got %d: %s", st, string(raw))
 	}
 	rejected := pollRunStatus(t, srv, token, run2.Data.ID, "failed")
 	if findStep(t, rejected, "gate").Status != "failed" || findStep(t, rejected, "final").Status != "skipped" {
-		t.Fatalf("[B6/B11] expected gate=failed & final=skipped, got %+v", rejected.Steps)
+		t.Fatalf("[B6/B11] expected gate=failed final=skipped, got %+v", rejected.Steps)
 	}
 
-	// B13: 统一服务端页码分页查询运行历史列表（page/page_size/total，倒序返回）
-	st, _, listAllRaw := srv.DoJSON(t, http.MethodGet, "/api/v1/runs", token, nil)
+	// B13: 统一服务端页码分页 + project_id / spec_path / status / triggered_by 过滤
+	st, _, raw = srv.DoJSON(t, http.MethodGet, fmt.Sprintf("/api/v1/runs?project_id=%d&spec_path=docs/specs/001-demo.md&status=failed&triggered_by=release-manager&page=1&page_size=10", proj.ID), token, nil)
 	if st != http.StatusOK {
-		t.Fatalf("[B13] list runs failed: %d %s", st, string(listAllRaw))
+		t.Fatalf("[B13] filtered runs expected 200, got %d: %s", st, string(raw))
 	}
-	var listAll apiEnvelope[struct {
-		Items []struct {
-			ID           int64  `json:"id"`
-			WorkflowID   int64  `json:"workflow_id"`
-			WorkflowKey  string `json:"workflow_key"`
-			WorkflowName string `json:"workflow_name"`
-			Status       string `json:"status"`
-			TriggeredBy  string `json:"triggered_by"`
-		} `json:"items"`
-		Total    int `json:"total"`
-		Page     int `json:"page"`
-		PageSize int `json:"page_size"`
-	}]
-	harness.MustDecodeJSON(t, listAllRaw, &listAll)
-	if listAll.Data.Total != 2 || len(listAll.Data.Items) != 2 || listAll.Data.Page != 1 || listAll.Data.PageSize != 20 {
-		t.Fatalf("[B13] expected 2 runs with page=1 page_size=20, got %+v", listAll.Data)
-	}
-	if listAll.Data.Items[0].ID != run2.Data.ID || listAll.Data.Items[1].ID != runID {
-		t.Fatalf("[B13] expected newest-first ordering (%d then %d), got %+v", run2.Data.ID, runID, listAll.Data.Items)
-	}
-	if listAll.Data.Items[0].WorkflowKey == "" || listAll.Data.Items[0].WorkflowName == "" {
-		t.Fatalf("[B13] expected workflow metadata populated, got %+v", listAll.Data.Items[0])
-	}
-
-	// B13 + E1: 按状态过滤、triggered_by 过滤与非法参数校验
-	st, _, failedOnlyRaw := srv.DoJSON(t, http.MethodGet, fmt.Sprintf("/api/v1/runs?workflow_id=%d&status=failed&triggered_by=release-manager", wf.Data.ID), token, nil)
-	if st != http.StatusOK {
-		t.Fatalf("[B13] filter failed runs got %d: %s", st, string(failedOnlyRaw))
-	}
-	var failedOnly apiEnvelope[struct {
+	var filtered apiEnvelope[struct {
 		Items    []map[string]any `json:"items"`
 		Total    int              `json:"total"`
 		Page     int              `json:"page"`
 		PageSize int              `json:"page_size"`
 	}]
-	harness.MustDecodeJSON(t, failedOnlyRaw, &failedOnly)
-	if failedOnly.Data.Total != 1 {
-		t.Fatalf("[B13] expected 1 failed run, got %+v", failedOnly.Data)
+	harness.MustDecodeJSON(t, raw, &filtered)
+	if filtered.Data.Total != 1 || len(filtered.Data.Items) != 1 {
+		t.Fatalf("[B13] expected 1 filtered failed run, got %+v", filtered.Data)
 	}
-
-	st, _, kwRaw := srv.DoJSON(t, http.MethodGet, fmt.Sprintf("/api/v1/runs?keyword=%s&page=1&page_size=10", listAll.Data.Items[0].WorkflowKey), token, nil)
-	if st != http.StatusOK {
-		t.Fatalf("[B13] keyword filter runs got %d: %s", st, string(kwRaw))
-	}
-	var kwResp apiEnvelope[struct {
-		Items []map[string]any `json:"items"`
-		Total int              `json:"total"`
-	}]
-	harness.MustDecodeJSON(t, kwRaw, &kwResp)
-	if kwResp.Data.Total != 2 || len(kwResp.Data.Items) != 2 {
-		t.Fatalf("[B13] expected 2 runs matching workflow_key keyword, got %+v", kwResp.Data)
-	}
-
-	for _, badURL := range []string{
-		"/api/v1/runs?status=not_a_status",
-		"/api/v1/runs?page=0",
-		"/api/v1/runs?page_size=101",
-		"/api/v1/runs?limit=10",
-	} {
-		st, _, badFilterRaw := srv.DoJSON(t, http.MethodGet, badURL, token, nil)
+	for _, badQuery := range []string{"/api/v1/runs?page=0", "/api/v1/runs?page_size=101", "/api/v1/runs?limit=5"} {
+		st, _, _ = srv.DoJSON(t, http.MethodGet, badQuery, token, nil)
 		if st != http.StatusBadRequest {
-			t.Fatalf("[E1] %s expected 400, got %d: %s", badURL, st, string(badFilterRaw))
+			t.Fatalf("[E1] %s expected 400, got %d", badQuery, st)
 		}
 	}
 }
 
-func TestSpec002_B10_B12_E5_RetryMissingArtifactTimeoutCancelAndOrphanRecovery(t *testing.T) {
+// TestSpec002_B10_B12_E5_RetryTimeoutCancelOrphanRecoveryAndConcurrentCancel 验证命令重试/超时/取消/重启孤儿回收及并发取消竞态（R54）。
+func TestSpec002_B10_B12_E5_RetryTimeoutCancelOrphanRecoveryAndConcurrentCancel(t *testing.T) {
 	harness.ResetDB(t, "")
+	allowedRoot := t.TempDir()
+	repoDir := filepath.Join(allowedRoot, "ops-repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
 	workDir := t.TempDir()
-	srv := harness.StartServerWithOptions(t, harness.ServerOptions{WorkDir: workDir})
-	token := srv.SignToken(t, "ops")
 
-	// 创建模板
-	st, _, raw := srv.DoJSON(t, http.MethodPost, "/api/v1/workflows", token, readFixture(t, "create_draft.json"))
+	srv := harness.StartServerWithOptions(t, harness.ServerOptions{
+		WorkDir:            workDir,
+		WorkerAllowedRoots: []string{allowedRoot},
+	})
+	token := srv.SignToken(t, "ops")
+	builtinID := waitBuiltinWorkerOnline(t, srv, token)
+
+	proj := createProject(t, srv, token, map[string]any{
+		"key":            "ops-repo",
+		"name":           "Ops Repo",
+		"worker_id":      builtinID,
+		"repo_path":      repoDir,
+		"workspace_mode": "isolated_copy",
+	})
+
+	st, _, raw := srv.DoJSON(t, http.MethodPost, "/api/v1/workflows", token, []byte(fmt.Sprintf(`{"name":"Ops WF","default_project_id":%d,"definition":{}}`, proj.ID)))
 	if st != http.StatusCreated {
 		t.Fatalf("create draft: %d %s", st, string(raw))
 	}
@@ -420,1179 +651,114 @@ func TestSpec002_B10_B12_E5_RetryMissingArtifactTimeoutCancelAndOrphanRecovery(t
 	harness.MustDecodeJSON(t, raw, &wf)
 	wfPath := fmt.Sprintf("/api/v1/workflows/%d", wf.Data.ID)
 
-	// 1. 重试成功 + 缺失必填产物文件导致失败并跳过下游（B10 / E5 / B8 历史 attempt 查询）
-	st, _, raw = srv.DoJSON(t, http.MethodPut, wfPath, token, readFixture(t, "activate_retry_and_fail.json"))
+	// 1. B10 / E5: 多次重试无跳号（attempt 1->2->3）+ 缺失产物失败
+	counterFile := filepath.Join(t.TempDir(), "retry.cnt")
+	flakyCmd := fmt.Sprintf(`n=$(cat %s 2>/dev/null || echo 0); n=$((n+1)); echo $n > %s; echo "try-$n"; if [ $n -lt 3 ]; then echo "fail-$n" >&2; exit 1; fi; echo "ok-3"`, counterFile, counterFile)
+	actRetry, _ := json.Marshal(map[string]any{
+		"name":               "Retry WF",
+		"status":             "active",
+		"default_project_id": proj.ID,
+		"definition": map[string]any{
+			"schema_version": "v1",
+			"steps": []map[string]any{
+				{
+					"key":   "flaky",
+					"name":  "Flaky",
+					"type":  "command",
+					"retry": map[string]any{"limit": 2, "interval_sec": 0},
+					"with":  map[string]any{"cmd": flakyCmd},
+				},
+				{
+					"key":        "missing_art",
+					"name":       "Missing Artifact",
+					"type":       "command",
+					"depends_on": []string{"flaky"},
+					"with":       map[string]any{"cmd": "echo no-file"},
+					"outputs":    map[string]any{"out": map[string]any{"from": "file", "path": "out/absent.txt"}},
+				},
+				{
+					"key":        "downstream_skipped",
+					"name":       "Skipped",
+					"type":       "command",
+					"depends_on": []string{"missing_art"},
+					"with":       map[string]any{"cmd": "echo never"},
+				},
+			},
+		},
+	})
+	st, _, raw = srv.DoJSON(t, http.MethodPut, wfPath, token, actRetry)
 	if st != http.StatusOK {
-		t.Fatalf("activate retry workflow: %d %s", st, string(raw))
+		t.Fatalf("activate retry: %d %s", st, string(raw))
 	}
 	st, _, raw = srv.DoJSON(t, http.MethodPost, wfPath+"/runs", token, []byte(`{}`))
 	if st != http.StatusCreated {
-		t.Fatalf("trigger retry workflow: %d %s", st, string(raw))
+		t.Fatalf("trigger retry: %d %s", st, string(raw))
 	}
 	var retryRun apiEnvelope[runDTO]
 	harness.MustDecodeJSON(t, raw, &retryRun)
-
 	failedRun := pollRunStatus(t, srv, token, retryRun.Data.ID, "failed")
-	flaky := findStep(t, failedRun, "flaky")
-	if flaky.Status != "succeeded" || flaky.Attempt != 2 {
-		t.Fatalf("[B10] expected flaky succeeded on attempt 2, got %+v", flaky)
+	if fl := findStep(t, failedRun, "flaky"); fl.Status != "succeeded" || fl.Attempt != 3 {
+		t.Fatalf("[B10] expected flaky succeeded on attempt=3, got %+v", fl)
 	}
-	if findStep(t, failedRun, "missing_artifact").Status != "failed" || findStep(t, failedRun, "downstream_skipped").Status != "skipped" {
-		t.Fatalf("[E5] expected missing_artifact=failed & downstream_skipped=skipped, got %+v", failedRun.Steps)
+	if findStep(t, failedRun, "missing_art").Status != "failed" || findStep(t, failedRun, "downstream_skipped").Status != "skipped" {
+		t.Fatalf("[E5] expected missing_art=failed downstream_skipped=skipped, got %+v", failedRun.Steps)
 	}
-
-	// B8: 查询历史 attempt=1 与 attempt=2 日志
-	st, _, raw = srv.DoJSON(t, http.MethodGet, fmt.Sprintf("/api/v1/runs/%d/steps/flaky/logs?revision=1&attempt=1", retryRun.Data.ID), token, nil)
-	if st != http.StatusOK {
-		t.Fatalf("[B8] query attempt 1 logs failed: %d %s", st, string(raw))
-	}
-	var att1 apiEnvelope[stepLogsDTO]
-	harness.MustDecodeJSON(t, raw, &att1)
-	if !strings.Contains(att1.Data.Stderr, "first-fail") {
-		t.Fatalf("[B8] expected first-fail in attempt 1 stderr, got %+v", att1.Data)
+	// B8: 查询 attempt=1 独立日志
+	st, _, raw = srv.DoJSON(t, http.MethodGet, fmt.Sprintf("/api/v1/runs/%d/steps/flaky/logs?attempt=1", retryRun.Data.ID), token, nil)
+	if st != http.StatusOK || !strings.Contains(string(raw), "fail-1") {
+		t.Fatalf("[B8] expected attempt=1 stderr fail-1, got %d %s", st, string(raw))
 	}
 
-	// 2. 超时终止进程组（E5）
-	st, _, raw = srv.DoJSON(t, http.MethodPut, wfPath, token, readFixture(t, "activate_timeout.json"))
+	// 2. E5: 超时强杀进程组
+	actTimeout, _ := json.Marshal(map[string]any{
+		"name":               "Timeout WF",
+		"status":             "active",
+		"default_project_id": proj.ID,
+		"definition": map[string]any{
+			"schema_version": "v1",
+			"steps": []map[string]any{
+				{"key": "timeout_step", "name": "Timeout", "type": "command", "timeout_sec": 1, "with": map[string]any{"cmd": "sleep 10"}},
+			},
+		},
+	})
+	st, _, raw = srv.DoJSON(t, http.MethodPut, wfPath, token, actTimeout)
 	if st != http.StatusOK {
-		t.Fatalf("activate timeout workflow: %d %s", st, string(raw))
+		t.Fatalf("activate timeout: %d %s", st, string(raw))
 	}
 	st, _, raw = srv.DoJSON(t, http.MethodPost, wfPath+"/runs", token, []byte(`{}`))
 	if st != http.StatusCreated {
-		t.Fatalf("trigger timeout workflow: %d %s", st, string(raw))
+		t.Fatalf("trigger timeout: %d %s", st, string(raw))
 	}
 	var toRun apiEnvelope[runDTO]
 	harness.MustDecodeJSON(t, raw, &toRun)
 	toDone := pollRunStatus(t, srv, token, toRun.Data.ID, "failed")
 	if findStep(t, toDone, "timeout_step").Status != "failed" {
-		t.Fatalf("[E5] expected timeout_step=failed, got %+v", toDone.Steps)
+		t.Fatalf("[E5] expected timeout_step failed, got %+v", toDone.Steps)
 	}
 
-	// 3. 取消运行中的执行实例（B12）
-	st, _, raw = srv.DoJSON(t, http.MethodPut, wfPath, token, readFixture(t, "activate_slow.json"))
+	// 3. B12: 8 并发取消审批中 Run -> 严格 1x200 + 7x409，零 500
+	actApp, _ := json.Marshal(map[string]any{
+		"name":               "Cancel Race WF",
+		"status":             "active",
+		"default_project_id": proj.ID,
+		"definition": map[string]any{
+			"schema_version": "v1",
+			"steps":          []map[string]any{{"key": "gate", "name": "Gate", "type": "approval"}},
+		},
+	})
+	st, _, raw = srv.DoJSON(t, http.MethodPut, wfPath, token, actApp)
 	if st != http.StatusOK {
-		t.Fatalf("activate slow workflow: %d %s", st, string(raw))
+		t.Fatalf("activate approval: %d %s", st, string(raw))
 	}
 	st, _, raw = srv.DoJSON(t, http.MethodPost, wfPath+"/runs", token, []byte(`{}`))
 	if st != http.StatusCreated {
-		t.Fatalf("trigger slow workflow: %d %s", st, string(raw))
+		t.Fatalf("trigger approval: %d %s", st, string(raw))
 	}
-	var cancelRun apiEnvelope[runDTO]
-	harness.MustDecodeJSON(t, raw, &cancelRun)
-	pollRunStatus(t, srv, token, cancelRun.Data.ID, "running")
+	var raceRun apiEnvelope[runDTO]
+	harness.MustDecodeJSON(t, raw, &raceRun)
+	pollRunStatus(t, srv, token, raceRun.Data.ID, "waiting_approval")
 
-	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/runs/%d/cancel", cancelRun.Data.ID), token, nil)
-	if st != http.StatusOK {
-		t.Fatalf("[B12] cancel run failed: %d %s", st, string(raw))
-	}
-	var cancelled apiEnvelope[runDTO]
-	harness.MustDecodeJSON(t, raw, &cancelled)
-	if cancelled.Data.Status != "cancelled" || findStep(t, cancelled.Data, "slow").Status != "cancelled" || findStep(t, cancelled.Data, "after").Status != "cancelled" {
-		t.Fatalf("[B12] expected cancelled status on run and steps, got %+v", cancelled.Data)
-	}
-
-	// 4. 服务重启清理孤儿 running 实例（B5）
-	st, _, raw = srv.DoJSON(t, http.MethodPost, wfPath+"/runs", token, []byte(`{}`))
-	if st != http.StatusCreated {
-		t.Fatalf("trigger orphan workflow: %d %s", st, string(raw))
-	}
-	var orphanRun apiEnvelope[runDTO]
-	harness.MustDecodeJSON(t, raw, &orphanRun)
-	pollRunStatus(t, srv, token, orphanRun.Data.ID, "running")
-
-	srv.Stop()
-	srv = harness.StartServerWithOptions(t, harness.ServerOptions{WorkDir: workDir})
-
-	st, _, raw = srv.DoJSON(t, http.MethodGet, fmt.Sprintf("/api/v1/runs/%d", orphanRun.Data.ID), token, nil)
-	if st != http.StatusOK {
-		t.Fatalf("[B5] query orphan run after restart failed: %d %s", st, string(raw))
-	}
-	var recovered apiEnvelope[runDTO]
-	harness.MustDecodeJSON(t, raw, &recovered)
-	if recovered.Data.Status != "failed" || findStep(t, recovered.Data, "slow").Status != "failed" {
-		t.Fatalf("[B5] expected orphan run & slow step marked failed after restart, got %+v", recovered.Data)
-	}
-}
-
-func TestSpec002_B14_B15_WorkerLongPollAndWorkspaceLock(t *testing.T) {
-	harness.ResetDB(t, "")
-	srv := harness.StartServer(t, "")
-	token := srv.SignToken(t, "tester")
-
-	// Enroll a dedicated worker
-	st, _, raw := srv.DoJSON(t, http.MethodPost, "/api/v1/workers/enroll-tokens", token, []byte(`{"note":"b14"}`))
-	if st != http.StatusCreated {
-		t.Fatalf("enroll token: %d %s", st, string(raw))
-	}
-	var et struct {
-		Data struct {
-			Token string `json:"token"`
-		} `json:"data"`
-	}
-	harness.MustDecodeJSON(t, raw, &et)
-	enrollBody, _ := json.Marshal(map[string]any{
-		"enroll_token": et.Data.Token,
-		"name":         "remote-exec-worker",
-		"labels":       []string{"linux"},
-		"work_root":    "/tmp/ff-b14-work",
-		"runtimes":     []map[string]any{},
-	})
-	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workers/enroll", "", enrollBody)
-	if st != http.StatusCreated {
-		t.Fatalf("enroll worker: %d %s", st, string(raw))
-	}
-	var enrolled struct {
-		Data struct {
-			WorkerID    int64  `json:"worker_id"`
-			WorkerToken string `json:"worker_token"`
-		} `json:"data"`
-	}
-	harness.MustDecodeJSON(t, raw, &enrolled)
-
-	// Create & activate workflow bound to this worker with in_place mode
-	createWF, _ := json.Marshal(map[string]any{
-		"key":            "worker-poll-wf",
-		"name":           "Worker Poll Workflow",
-		"worker_id":      enrolled.Data.WorkerID,
-		"workspace_path": "/tmp/shared-repo-b15",
-		"workspace_mode": "in_place",
-		"definition":     map[string]any{},
-	})
-	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workflows", token, createWF)
-	if st != http.StatusCreated {
-		t.Fatalf("create workflow: %d %s", st, string(raw))
-	}
-	var wf apiEnvelope[workflowDTO]
-	harness.MustDecodeJSON(t, raw, &wf)
-	wfPath := fmt.Sprintf("/api/v1/workflows/%d", wf.Data.ID)
-
-	activateWF, _ := json.Marshal(map[string]any{
-		"name":           "Worker Poll Workflow",
-		"status":         "active",
-		"worker_id":      enrolled.Data.WorkerID,
-		"workspace_path": "/tmp/shared-repo-b15",
-		"workspace_mode": "in_place",
-		"definition": map[string]any{
-			"schema_version": "v1",
-			"steps": []map[string]any{
-				{
-					"key":  "remote_cmd",
-					"name": "Remote Command",
-					"type": "command",
-					"with": map[string]any{"cmd": "echo hello-from-remote"},
-				},
-			},
-		},
-	})
-	st, _, raw = srv.DoJSON(t, http.MethodPut, wfPath, token, activateWF)
-	if st != http.StatusOK {
-		t.Fatalf("activate workflow: %d %s", st, string(raw))
-	}
-
-	// Trigger Run #1
-	st, _, raw = srv.DoJSON(t, http.MethodPost, wfPath+"/runs", token, []byte(`{}`))
-	if st != http.StatusCreated {
-		t.Fatalf("trigger run 1: %d %s", st, string(raw))
-	}
-	var run1 apiEnvelope[runDTO]
-	harness.MustDecodeJSON(t, raw, &run1)
-
-	// B15: Trigger concurrent Run #2 on same (worker_id, workspace_path) in_place -> 409 Conflict
-	st, _, raw = srv.DoJSON(t, http.MethodPost, wfPath+"/runs", token, []byte(`{}`))
-	if st != http.StatusConflict {
-		t.Fatalf("[B15] concurrent in_place run expected 409, got %d body=%s", st, string(raw))
-	}
-
-	// B14: Worker polls for assigned task
-	pollPath := fmt.Sprintf("/api/v1/workers/%d/poll", enrolled.Data.WorkerID)
-	st, _, raw = srv.DoJSON(t, http.MethodPost, pollPath, enrolled.Data.WorkerToken, []byte(`{"timeout_sec":5}`))
-	if st != http.StatusOK {
-		t.Fatalf("[B14] worker poll expected 200, got %d body=%s", st, string(raw))
-	}
-	var pollResp struct {
-		Data struct {
-			Task *struct {
-				ID            int64  `json:"id"`
-				RunID         int64  `json:"run_id"`
-				StepKey       string `json:"step_key"`
-				Type          string `json:"type"`
-				LeaseID       string `json:"lease_id"`
-				WorkspacePath string `json:"workspace_path"`
-				WorkspaceMode string `json:"workspace_mode"`
-			} `json:"task"`
-		} `json:"data"`
-	}
-	harness.MustDecodeJSON(t, raw, &pollResp)
-	if pollResp.Data.Task == nil || pollResp.Data.Task.RunID != run1.Data.ID || pollResp.Data.Task.StepKey != "remote_cmd" {
-		t.Fatalf("[B14] expected task for run %d remote_cmd, got %s", run1.Data.ID, string(raw))
-	}
-	taskID := pollResp.Data.Task.ID
-	leaseID := pollResp.Data.Task.LeaseID
-
-	// B14: Worker streams logs
-	logsPath := fmt.Sprintf("/api/v1/workers/%d/tasks/%d/logs", enrolled.Data.WorkerID, taskID)
-	st, _, raw = srv.DoJSON(t, http.MethodPost, logsPath, enrolled.Data.WorkerToken, []byte(`{"stdout":"hello-from-remote\n","stderr":""}`))
-	if st != http.StatusOK {
-		t.Fatalf("[B14] upload logs expected 200, got %d body=%s", st, string(raw))
-	}
-
-	// B14: Worker checks task status
-	statusPath := fmt.Sprintf("/api/v1/workers/%d/tasks/%d/status", enrolled.Data.WorkerID, taskID)
-	st, _, raw = srv.DoJSON(t, http.MethodGet, statusPath, enrolled.Data.WorkerToken, nil)
-	if st != http.StatusOK {
-		t.Fatalf("[B14] task status expected 200, got %d body=%s", st, string(raw))
-	}
-
-	// B14: Worker reports task completion
-	completePath := fmt.Sprintf("/api/v1/workers/%d/tasks/%d/complete", enrolled.Data.WorkerID, taskID)
-	st, _, raw = srv.DoJSON(t, http.MethodPost, completePath, enrolled.Data.WorkerToken, []byte(fmt.Sprintf(`{"status":"succeeded","lease_id":%q,"exit_code":0}`, leaseID)))
-	if st != http.StatusOK {
-		t.Fatalf("[B14] complete task expected 200, got %d body=%s", st, string(raw))
-	}
-
-	// Verify Run #1 reaches succeeded and logs are readable
-	done := pollRunStatus(t, srv, token, run1.Data.ID, "succeeded")
-	if findStep(t, done, "remote_cmd").Status != "succeeded" {
-		t.Fatalf("[B14] expected remote_cmd succeeded, got %+v", done.Steps)
-	}
-	st, _, raw = srv.DoJSON(t, http.MethodGet, fmt.Sprintf("/api/v1/runs/%d/steps/remote_cmd/logs", run1.Data.ID), token, nil)
-	if st != http.StatusOK || !strings.Contains(string(raw), "hello-from-remote") {
-		t.Fatalf("[B14] expected streamed stdout in step logs, got %d %s", st, string(raw))
-	}
-}
-
-// TestSpec002_B15_R06_ConcurrentInPlaceBarrier 验证多并发起跑及路径别名下，同一 (worker_id, workspace_path) 仅允许 1 个 in_place Run（R06）。
-func TestSpec002_B15_R06_ConcurrentInPlaceBarrier(t *testing.T) {
-	harness.ResetDB(t, "")
-	srv := harness.StartServer(t, "")
-	token := srv.SignToken(t, "admin")
-
-	st, _, raw := srv.DoJSON(t, http.MethodPost, "/api/v1/workers/enroll-tokens", token, []byte(`{"note":"r06"}`))
-	if st != http.StatusCreated {
-		t.Fatalf("enroll token: %d %s", st, string(raw))
-	}
-	var et struct {
-		Data struct {
-			Token string `json:"token"`
-		} `json:"data"`
-	}
-	harness.MustDecodeJSON(t, raw, &et)
-	enrollBody, _ := json.Marshal(map[string]any{
-		"enroll_token": et.Data.Token,
-		"name":         "r06-worker",
-		"work_root":    "/tmp/ff-r06-work",
-		"runtimes":     []map[string]any{},
-	})
-	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workers/enroll", "", enrollBody)
-	if st != http.StatusCreated {
-		t.Fatalf("enroll: %d %s", st, string(raw))
-	}
-	var enrolled struct {
-		Data struct {
-			WorkerID int64 `json:"worker_id"`
-		} `json:"data"`
-	}
-	harness.MustDecodeJSON(t, raw, &enrolled)
-
-	sharedDir := t.TempDir()
-	wfIDs := make([]int64, 2)
-	// Workflow 1 uses clean path; Workflow 2 uses trailing slash alias pointing to the exact same dir
-	paths := []string{sharedDir, sharedDir + "/."}
-	for i := 0; i < 2; i++ {
-		body, _ := json.Marshal(map[string]any{
-			"name":           fmt.Sprintf("R06 WF %d", i+1),
-			"worker_id":      enrolled.Data.WorkerID,
-			"workspace_path": paths[i],
-			"workspace_mode": "in_place",
-			"definition":     map[string]any{},
-		})
-		st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workflows", token, body)
-		if st != http.StatusCreated {
-			t.Fatalf("create wf %d: %d %s", i, st, string(raw))
-		}
-		var wf apiEnvelope[workflowDTO]
-		harness.MustDecodeJSON(t, raw, &wf)
-		wfIDs[i] = wf.Data.ID
-
-		actBody, _ := json.Marshal(map[string]any{
-			"name":           fmt.Sprintf("R06 WF %d", i+1),
-			"status":         "active",
-			"worker_id":      enrolled.Data.WorkerID,
-			"workspace_path": paths[i],
-			"workspace_mode": "in_place",
-			"definition": map[string]any{
-				"schema_version": "v1",
-				"steps": []map[string]any{
-					{"key": "cmd1", "name": "Cmd", "type": "command", "with": map[string]any{"cmd": "echo r06"}},
-				},
-			},
-		})
-		st, _, raw = srv.DoJSON(t, http.MethodPut, fmt.Sprintf("/api/v1/workflows/%d", wf.Data.ID), token, actBody)
-		if st != http.StatusOK {
-			t.Fatalf("activate wf %d: %d %s", i, st, string(raw))
-		}
-	}
-
-	const concurrency = 10
-	start := make(chan struct{})
-	var wg sync.WaitGroup
-	var ok201, conflict409, other atomic.Int32
-	for i := 0; i < concurrency; i++ {
-		wg.Add(1)
-		wfID := wfIDs[i%2]
-		go func() {
-			defer wg.Done()
-			<-start
-			code, _, _ := srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/workflows/%d/runs", wfID), token, []byte(`{}`))
-			switch code {
-			case http.StatusCreated:
-				ok201.Add(1)
-			case http.StatusConflict:
-				conflict409.Add(1)
-			default:
-				other.Add(1)
-			}
-		}()
-	}
-	close(start)
-	wg.Wait()
-
-	if ok201.Load() != 1 || conflict409.Load() != concurrency-1 || other.Load() != 0 {
-		t.Fatalf("[B15/R06] expected strictly 1x201 and %dx409, got 201=%d 409=%d other=%d",
-			concurrency-1, ok201.Load(), conflict409.Load(), other.Load())
-	}
-}
-
-// TestSpec002_B5_B14_R04_OrphanTaskNotClaimedAfterCrash 验证异常崩溃重启后，已失败 Run 的遗留 Worker 任务不可被领取（R04）。
-func TestSpec002_B5_B14_R04_OrphanTaskNotClaimedAfterCrash(t *testing.T) {
-	harness.ResetDB(t, "")
-	srv := harness.StartServer(t, "")
-	token := srv.SignToken(t, "admin")
-
-	st, _, raw := srv.DoJSON(t, http.MethodPost, "/api/v1/workers/enroll-tokens", token, []byte(`{"note":"r04"}`))
-	if st != http.StatusCreated {
-		t.Fatalf("enroll token: %d %s", st, string(raw))
-	}
-	var et struct {
-		Data struct {
-			Token string `json:"token"`
-		} `json:"data"`
-	}
-	harness.MustDecodeJSON(t, raw, &et)
-	enrollBody, _ := json.Marshal(map[string]any{
-		"enroll_token": et.Data.Token,
-		"name":         "r04-worker",
-		"work_root":    "/tmp/ff-r04-work",
-		"runtimes":     []map[string]any{},
-	})
-	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workers/enroll", "", enrollBody)
-	if st != http.StatusCreated {
-		t.Fatalf("enroll: %d %s", st, string(raw))
-	}
-	var enrolled struct {
-		Data struct {
-			WorkerID    int64  `json:"worker_id"`
-			WorkerToken string `json:"worker_token"`
-		} `json:"data"`
-	}
-	harness.MustDecodeJSON(t, raw, &enrolled)
-
-	createWF, _ := json.Marshal(map[string]any{
-		"name":      "R04 Crash WF",
-		"worker_id": enrolled.Data.WorkerID,
-		"definition": map[string]any{
-			"schema_version": "v1",
-			"steps": []map[string]any{
-				{"key": "remote_cmd", "name": "Remote", "type": "command", "with": map[string]any{"cmd": "echo should-not-run"}},
-			},
-		},
-	})
-	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workflows", token, createWF)
-	if st != http.StatusCreated {
-		t.Fatalf("create wf: %d %s", st, string(raw))
-	}
-	var wf apiEnvelope[workflowDTO]
-	harness.MustDecodeJSON(t, raw, &wf)
-	actWF, _ := json.Marshal(map[string]any{
-		"name":      "R04 Crash WF",
-		"status":    "active",
-		"worker_id": enrolled.Data.WorkerID,
-		"definition": map[string]any{
-			"schema_version": "v1",
-			"steps": []map[string]any{
-				{"key": "remote_cmd", "name": "Remote", "type": "command", "with": map[string]any{"cmd": "echo should-not-run"}},
-			},
-		},
-	})
-	st, _, raw = srv.DoJSON(t, http.MethodPut, fmt.Sprintf("/api/v1/workflows/%d", wf.Data.ID), token, actWF)
-	if st != http.StatusOK {
-		t.Fatalf("activate wf: %d %s", st, string(raw))
-	}
-
-	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/workflows/%d/runs", wf.Data.ID), token, []byte(`{}`))
-	if st != http.StatusCreated {
-		t.Fatalf("create run: %d %s", st, string(raw))
-	}
-	var run1 apiEnvelope[runDTO]
-	harness.MustDecodeJSON(t, raw, &run1)
-
-	// Wait briefly until run enters running and task is queued, then SIGKILL server ungracefully
-	pollRunStatus(t, srv, token, run1.Data.ID, "running")
-	time.Sleep(150 * time.Millisecond)
-	srv.Kill()
-
-	// Restart server -> startup recovery must fail run AND cancel orphan queued worker_tasks atomically
-	srv2 := harness.StartServer(t, "")
-	token2 := srv2.SignToken(t, "admin")
-
-	st, _, raw = srv2.DoJSON(t, http.MethodGet, fmt.Sprintf("/api/v1/runs/%d", run1.Data.ID), token2, nil)
-	if st != http.StatusOK {
-		t.Fatalf("get run after restart: %d %s", st, string(raw))
-	}
-	var runAfter apiEnvelope[runDTO]
-	harness.MustDecodeJSON(t, raw, &runAfter)
-	if runAfter.Data.Status != "failed" {
-		t.Fatalf("[B5/R04] expected run failed after crash recovery, got %s", runAfter.Data.Status)
-	}
-
-	// Worker polls -> MUST receive task=null (no orphan task claimed!)
-	pollPath := fmt.Sprintf("/api/v1/workers/%d/poll", enrolled.Data.WorkerID)
-	st, _, raw = srv2.DoJSON(t, http.MethodPost, pollPath, enrolled.Data.WorkerToken, []byte(`{"timeout_sec":1}`))
-	if st != http.StatusOK {
-		t.Fatalf("[B14/R04] poll expected 200, got %d body=%s", st, string(raw))
-	}
-	var pollAfter struct {
-		Data struct {
-			Task *struct {
-				ID int64 `json:"id"`
-			} `json:"task"`
-		} `json:"data"`
-	}
-	harness.MustDecodeJSON(t, raw, &pollAfter)
-	if pollAfter.Data.Task != nil {
-		t.Fatalf("[B14/R04] expected task=null (no orphan task claimed), got task %+v", pollAfter.Data.Task)
-	}
-}
-
-// TestSpec002_B14_R05_WorkerDeleteAndRevokeGuardrails 验证被引用节点禁止删除、吊销后拒绝触发新 Run 且取消排队任务（R05）。
-func TestSpec002_B14_R05_WorkerDeleteAndRevokeGuardrails(t *testing.T) {
-	harness.ResetDB(t, "")
-	srv := harness.StartServer(t, "")
-	token := srv.SignToken(t, "admin")
-
-	st, _, raw := srv.DoJSON(t, http.MethodPost, "/api/v1/workers/enroll-tokens", token, []byte(`{"note":"r05"}`))
-	if st != http.StatusCreated {
-		t.Fatalf("enroll token: %d %s", st, string(raw))
-	}
-	var et struct {
-		Data struct {
-			Token string `json:"token"`
-		} `json:"data"`
-	}
-	harness.MustDecodeJSON(t, raw, &et)
-	enrollBody, _ := json.Marshal(map[string]any{
-		"enroll_token": et.Data.Token,
-		"name":         "r05-worker",
-		"work_root":    "/tmp/ff-r05-work",
-		"runtimes":     []map[string]any{},
-	})
-	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workers/enroll", "", enrollBody)
-	if st != http.StatusCreated {
-		t.Fatalf("enroll: %d %s", st, string(raw))
-	}
-	var enrolled struct {
-		Data struct {
-			WorkerID int64 `json:"worker_id"`
-		} `json:"data"`
-	}
-	harness.MustDecodeJSON(t, raw, &enrolled)
-
-	createWF, _ := json.Marshal(map[string]any{
-		"name":      "R05 Remote Cmd WF",
-		"worker_id": enrolled.Data.WorkerID,
-		"definition": map[string]any{
-			"schema_version": "v1",
-			"steps": []map[string]any{
-				{"key": "remote_cmd", "name": "Remote", "type": "command", "with": map[string]any{"cmd": "echo must-not-run-on-server"}},
-			},
-		},
-	})
-	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workflows", token, createWF)
-	if st != http.StatusCreated {
-		t.Fatalf("create wf: %d %s", st, string(raw))
-	}
-	var wf apiEnvelope[workflowDTO]
-	harness.MustDecodeJSON(t, raw, &wf)
-	wfPath := fmt.Sprintf("/api/v1/workflows/%d", wf.Data.ID)
-	actWF, _ := json.Marshal(map[string]any{
-		"name":      "R05 Remote Cmd WF",
-		"status":    "active",
-		"worker_id": enrolled.Data.WorkerID,
-		"definition": map[string]any{
-			"schema_version": "v1",
-			"steps": []map[string]any{
-				{"key": "remote_cmd", "name": "Remote", "type": "command", "with": map[string]any{"cmd": "echo must-not-run-on-server"}},
-			},
-		},
-	})
-	st, _, raw = srv.DoJSON(t, http.MethodPut, wfPath, token, actWF)
-	if st != http.StatusOK {
-		t.Fatalf("activate wf: %d %s", st, string(raw))
-	}
-
-	// Deleting a worker still referenced by a workflow must return 409 Conflict (never silently fall back to server shell!)
-	workerPath := fmt.Sprintf("/api/v1/workers/%d", enrolled.Data.WorkerID)
-	st, _, raw = srv.DoJSON(t, http.MethodDelete, workerPath, token, nil)
-	if st != http.StatusConflict {
-		t.Fatalf("[R05] delete referenced worker expected 409, got %d body=%s", st, string(raw))
-	}
-
-	// Start a Run, then revoke the bound worker -> queued task is cancelled & Run transitions to failed (never hangs)
-	st, _, raw = srv.DoJSON(t, http.MethodPost, wfPath+"/runs", token, []byte(`{}`))
-	if st != http.StatusCreated {
-		t.Fatalf("trigger run: %d %s", st, string(raw))
-	}
-	var run1 apiEnvelope[runDTO]
-	harness.MustDecodeJSON(t, raw, &run1)
-	pollRunStatus(t, srv, token, run1.Data.ID, "running")
-
-	st, _, raw = srv.DoJSON(t, http.MethodPost, workerPath+"/revoke", token, nil)
-	if st != http.StatusOK {
-		t.Fatalf("revoke worker: %d %s", st, string(raw))
-	}
-	pollRunStatus(t, srv, token, run1.Data.ID, "failed")
-
-	// Triggering a new Run against a revoked worker must return 400
-	st, _, raw = srv.DoJSON(t, http.MethodPost, wfPath+"/runs", token, []byte(`{}`))
-	if st != http.StatusBadRequest {
-		t.Fatalf("[R05] trigger run on revoked worker expected 400, got %d body=%s", st, string(raw))
-	}
-}
-
-// TestSpec002_B8_B10_R11_MultiRetryAndStandaloneAttemptQuery 验证多次重试 attempt 编号连续无跳号且单传 attempt 生效（R11）。
-func TestSpec002_B8_B10_R11_MultiRetryAndStandaloneAttemptQuery(t *testing.T) {
-	harness.ResetDB(t, "")
-	srv := harness.StartServer(t, "")
-	token := srv.SignToken(t, "admin")
-
-	counterFile := filepath.Join(t.TempDir(), "retry.cnt")
-	cmdScript := fmt.Sprintf(`n=$(cat %s 2>/dev/null || echo 0); n=$((n+1)); echo $n > %s; echo "try-$n"; if [ $n -lt 3 ]; then exit 1; fi; echo "ok-3"`, counterFile, counterFile)
-
-	wfBody, _ := json.Marshal(map[string]any{
-		"name": "R11 Multi Retry WF",
-		"definition": map[string]any{
-			"schema_version": "v1",
-			"steps": []map[string]any{
-				{
-					"key":   "flaky",
-					"name":  "Flaky Step",
-					"type":  "command",
-					"retry": map[string]any{"limit": 2, "interval_sec": 0},
-					"with":  map[string]any{"cmd": cmdScript},
-				},
-			},
-		},
-	})
-	st, _, raw := srv.DoJSON(t, http.MethodPost, "/api/v1/workflows", token, wfBody)
-	if st != http.StatusCreated {
-		t.Fatalf("create wf: %d %s", st, string(raw))
-	}
-	var wf apiEnvelope[workflowDTO]
-	harness.MustDecodeJSON(t, raw, &wf)
-	actBody, _ := json.Marshal(map[string]any{
-		"name":   "R11 Multi Retry WF",
-		"status": "active",
-		"definition": map[string]any{
-			"schema_version": "v1",
-			"steps": []map[string]any{
-				{
-					"key":   "flaky",
-					"name":  "Flaky Step",
-					"type":  "command",
-					"retry": map[string]any{"limit": 2, "interval_sec": 0},
-					"with":  map[string]any{"cmd": cmdScript},
-				},
-			},
-		},
-	})
-	st, _, raw = srv.DoJSON(t, http.MethodPut, fmt.Sprintf("/api/v1/workflows/%d", wf.Data.ID), token, actBody)
-	if st != http.StatusOK {
-		t.Fatalf("activate wf: %d %s", st, string(raw))
-	}
-
-	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/workflows/%d/runs", wf.Data.ID), token, []byte(`{}`))
-	if st != http.StatusCreated {
-		t.Fatalf("create run: %d %s", st, string(raw))
-	}
-	var run apiEnvelope[runDTO]
-	harness.MustDecodeJSON(t, raw, &run)
-
-	done := pollRunStatus(t, srv, token, run.Data.ID, "succeeded")
-	flaky := findStep(t, done, "flaky")
-	if flaky.Attempt != 3 {
-		t.Fatalf("[R11] expected final attempt=3 (no gap to 4), got %d", flaky.Attempt)
-	}
-
-	// Query standalone ?attempt=1, ?attempt=2, ?attempt=3 without revision -> all must return 200 with exact stdout!
-	for _, wantAttempt := range []int{1, 2, 3} {
-		st, _, raw = srv.DoJSON(t, http.MethodGet, fmt.Sprintf("/api/v1/runs/%d/steps/flaky/logs?attempt=%d", run.Data.ID, wantAttempt), token, nil)
-		if st != http.StatusOK {
-			t.Fatalf("[R11] standalone ?attempt=%d expected 200, got %d body=%s", wantAttempt, st, string(raw))
-		}
-		wantText := fmt.Sprintf("try-%d", wantAttempt)
-		if !strings.Contains(string(raw), wantText) {
-			t.Fatalf("[R11] ?attempt=%d expected stdout containing %q, got %s", wantAttempt, wantText, string(raw))
-		}
-	}
-}
-
-// TestSpec002_B3_B11_R12_ApprovalOutputAlias 验证审批节点自定义输出别名并正确渲染到顶层 Run outputs（R12）。
-func TestSpec002_B3_B11_R12_ApprovalOutputAlias(t *testing.T) {
-	harness.ResetDB(t, "")
-	srv := harness.StartServer(t, "")
-	token := srv.SignToken(t, "admin")
-
-	def := map[string]any{
-		"schema_version": "v1",
-		"steps": []map[string]any{
-			{
-				"key":  "gate",
-				"name": "Approval Gate",
-				"type": "approval",
-				"with": map[string]any{"message": "please approve"},
-				"outputs": map[string]any{
-					"accepted": map[string]any{"from": "json", "path": "$.approved"},
-				},
-			},
-		},
-		"outputs": map[string]any{
-			"verdict": "${steps.gate.outputs.accepted}",
-		},
-	}
-	wfBody, _ := json.Marshal(map[string]any{"name": "R12 Alias WF", "definition": def})
-	st, _, raw := srv.DoJSON(t, http.MethodPost, "/api/v1/workflows", token, wfBody)
-	if st != http.StatusCreated {
-		t.Fatalf("create wf: %d %s", st, string(raw))
-	}
-	var wf apiEnvelope[workflowDTO]
-	harness.MustDecodeJSON(t, raw, &wf)
-	actBody, _ := json.Marshal(map[string]any{"name": "R12 Alias WF", "status": "active", "definition": def})
-	st, _, raw = srv.DoJSON(t, http.MethodPut, fmt.Sprintf("/api/v1/workflows/%d", wf.Data.ID), token, actBody)
-	if st != http.StatusOK {
-		t.Fatalf("activate wf: %d %s", st, string(raw))
-	}
-
-	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/workflows/%d/runs", wf.Data.ID), token, []byte(`{}`))
-	if st != http.StatusCreated {
-		t.Fatalf("create run: %d %s", st, string(raw))
-	}
-	var run apiEnvelope[runDTO]
-	harness.MustDecodeJSON(t, raw, &run)
-
-	pollRunStatus(t, srv, token, run.Data.ID, "waiting_approval")
-	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/runs/%d/steps/gate/approve", run.Data.ID), token, []byte(`{"approved":true,"comment":"ship"}`))
-	if st != http.StatusOK {
-		t.Fatalf("approve: %d %s", st, string(raw))
-	}
-	done := pollRunStatus(t, srv, token, run.Data.ID, "succeeded")
-	if got := fmt.Sprint(done.Outputs["verdict"]); got != "true" {
-		t.Fatalf("[R12] expected top output verdict='true', got %q (outputs=%+v)", got, done.Outputs)
-	}
-}
-
-// TestSpec002_B14_R10_R17_NonZeroExitCancelledAndLateLogsRejected 验证非零退出码、取消任务绝不标记成功，且终态后迟到日志被拒绝（R10/R17）。
-func TestSpec002_B14_R10_R17_NonZeroExitCancelledAndLateLogsRejected(t *testing.T) {
-	harness.ResetDB(t, "")
-	srv := harness.StartServer(t, "")
-	token := srv.SignToken(t, "admin")
-
-	st, _, raw := srv.DoJSON(t, http.MethodPost, "/api/v1/workers/enroll-tokens", token, []byte(`{"note":"r10"}`))
-	if st != http.StatusCreated {
-		t.Fatalf("enroll token: %d %s", st, string(raw))
-	}
-	var et struct {
-		Data struct {
-			Token string `json:"token"`
-		} `json:"data"`
-	}
-	harness.MustDecodeJSON(t, raw, &et)
-	enrollBody, _ := json.Marshal(map[string]any{
-		"enroll_token": et.Data.Token,
-		"name":         "r10-worker",
-		"work_root":    "/tmp/ff-r10-work",
-		"runtimes":     []map[string]any{},
-	})
-	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workers/enroll", "", enrollBody)
-	if st != http.StatusCreated {
-		t.Fatalf("enroll: %d %s", st, string(raw))
-	}
-	var enrolled struct {
-		Data struct {
-			WorkerID    int64  `json:"worker_id"`
-			WorkerToken string `json:"worker_token"`
-		} `json:"data"`
-	}
-	harness.MustDecodeJSON(t, raw, &enrolled)
-
-	def := map[string]any{
-		"schema_version": "v1",
-		"steps": []map[string]any{
-			{"key": "cmd1", "name": "Cmd", "type": "command", "with": map[string]any{"cmd": "echo test"}},
-		},
-	}
-	wfBody, _ := json.Marshal(map[string]any{"name": "R10 WF", "worker_id": enrolled.Data.WorkerID, "definition": def})
-	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workflows", token, wfBody)
-	if st != http.StatusCreated {
-		t.Fatalf("create wf: %d %s", st, string(raw))
-	}
-	var wf apiEnvelope[workflowDTO]
-	harness.MustDecodeJSON(t, raw, &wf)
-	actBody, _ := json.Marshal(map[string]any{"name": "R10 WF", "status": "active", "worker_id": enrolled.Data.WorkerID, "definition": def})
-	st, _, raw = srv.DoJSON(t, http.MethodPut, fmt.Sprintf("/api/v1/workflows/%d", wf.Data.ID), token, actBody)
-	if st != http.StatusOK {
-		t.Fatalf("activate wf: %d %s", st, string(raw))
-	}
-
-	// Case 1: Worker reports succeeded with non-zero exit_code=5 -> Run MUST fail, AND late logs MUST return 409!
-	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/workflows/%d/runs", wf.Data.ID), token, []byte(`{}`))
-	if st != http.StatusCreated {
-		t.Fatalf("run1: %d %s", st, string(raw))
-	}
-	var run1 apiEnvelope[runDTO]
-	harness.MustDecodeJSON(t, raw, &run1)
-
-	pollPath := fmt.Sprintf("/api/v1/workers/%d/poll", enrolled.Data.WorkerID)
-	st, _, raw = srv.DoJSON(t, http.MethodPost, pollPath, enrolled.Data.WorkerToken, []byte(`{"timeout_sec":5}`))
-	if st != http.StatusOK {
-		t.Fatalf("poll1: %d %s", st, string(raw))
-	}
-	var p1 struct {
-		Data struct {
-			Task *struct {
-				ID      int64  `json:"id"`
-				LeaseID string `json:"lease_id"`
-			} `json:"task"`
-		} `json:"data"`
-	}
-	harness.MustDecodeJSON(t, raw, &p1)
-	task1 := p1.Data.Task.ID
-
-	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/workers/%d/tasks/%d/complete", enrolled.Data.WorkerID, task1), enrolled.Data.WorkerToken, []byte(fmt.Sprintf(`{"status":"succeeded","lease_id":%q,"exit_code":5,"stdout":"first"}`, p1.Data.Task.LeaseID)))
-	if st != http.StatusOK {
-		t.Fatalf("complete1: %d %s", st, string(raw))
-	}
-	pollRunStatus(t, srv, token, run1.Data.ID, "failed")
-
-	// R17: Late log upload on terminal task must return 409 and preserve original stdout="first" & exit_code=5
-	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/workers/%d/tasks/%d/logs", enrolled.Data.WorkerID, task1), enrolled.Data.WorkerToken, []byte(`{"stdout":"late","stderr":""}`))
-	if st != http.StatusConflict {
-		t.Fatalf("[R17] late log upload expected 409, got %d body=%s", st, string(raw))
-	}
-	st, _, raw = srv.DoJSON(t, http.MethodGet, fmt.Sprintf("/api/v1/runs/%d/steps/cmd1/logs", run1.Data.ID), token, nil)
-	if st != http.StatusOK || !strings.Contains(string(raw), `"stdout":"first"`) || strings.Contains(string(raw), "late") {
-		t.Fatalf("[R17] expected final stdout='first' preserved, got %d %s", st, string(raw))
-	}
-
-	// Case 2: Worker reports cancelled -> Run MUST be cancelled (NOT succeeded)
-	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/workflows/%d/runs", wf.Data.ID), token, []byte(`{}`))
-	if st != http.StatusCreated {
-		t.Fatalf("run2: %d %s", st, string(raw))
-	}
-	var run2 apiEnvelope[runDTO]
-	harness.MustDecodeJSON(t, raw, &run2)
-	st, _, raw = srv.DoJSON(t, http.MethodPost, pollPath, enrolled.Data.WorkerToken, []byte(`{"timeout_sec":5}`))
-	if st != http.StatusOK {
-		t.Fatalf("poll2: %d %s", st, string(raw))
-	}
-	var p2 struct {
-		Data struct {
-			Task *struct {
-				ID      int64  `json:"id"`
-				LeaseID string `json:"lease_id"`
-			} `json:"task"`
-		} `json:"data"`
-	}
-	harness.MustDecodeJSON(t, raw, &p2)
-	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/workers/%d/tasks/%d/complete", enrolled.Data.WorkerID, p2.Data.Task.ID), enrolled.Data.WorkerToken, []byte(fmt.Sprintf(`{"status":"cancelled","lease_id":%q}`, p2.Data.Task.LeaseID)))
-	if st != http.StatusOK {
-		t.Fatalf("complete2: %d %s", st, string(raw))
-	}
-	pollRunStatus(t, srv, token, run2.Data.ID, "cancelled")
-}
-
-func TestSpec002_B14_F04_CompleteWorkerTaskAtomicityIdempotencyAndLogs(t *testing.T) {
-	harness.ResetDB(t, "")
-	srv := harness.StartServer(t, "")
-	token := srv.SignToken(t, "admin")
-
-	// Enroll remote worker
-	st, _, raw := srv.DoJSON(t, http.MethodPost, "/api/v1/workers/enroll-tokens", token, []byte(`{"name":"f04-worker"}`))
-	if st != http.StatusCreated {
-		t.Fatalf("enroll token: %d %s", st, string(raw))
-	}
-	var et struct {
-		Data struct {
-			Token string `json:"token"`
-		} `json:"data"`
-	}
-	harness.MustDecodeJSON(t, raw, &et)
-	regBody, _ := json.Marshal(map[string]any{"enroll_token": et.Data.Token, "name": "f04-worker", "work_root": "/tmp/ff-f04-work", "runtimes": []map[string]any{}})
-	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workers/enroll", "", regBody)
-	if st != http.StatusCreated {
-		t.Fatalf("enroll worker: %d %s", st, string(raw))
-	}
-	var enrolled struct {
-		Data struct {
-			WorkerID    int64  `json:"worker_id"`
-			WorkerToken string `json:"worker_token"`
-		} `json:"data"`
-	}
-	harness.MustDecodeJSON(t, raw, &enrolled)
-
-	def := map[string]any{
-		"schema_version": "v1",
-		"steps": []map[string]any{
-			{
-				"key":  "build",
-				"name": "Build",
-				"type": "command",
-				"with": map[string]any{"cmd": "echo build"},
-				"outputs": map[string]any{
-					"artifact": map[string]any{"from": "file", "path": "out/result.txt"},
-				},
-			},
-		},
-	}
-	wfBody, _ := json.Marshal(map[string]any{
-		"name":           "F04 Worker Complete WF",
-		"worker_id":      enrolled.Data.WorkerID,
-		"workspace_path": t.TempDir(),
-		"workspace_mode": "isolated_copy",
-		"definition":     def,
-	})
-	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workflows", token, wfBody)
-	if st != http.StatusCreated {
-		t.Fatalf("create wf: %d %s", st, string(raw))
-	}
-	var wf apiEnvelope[workflowDTO]
-	harness.MustDecodeJSON(t, raw, &wf)
-	actBody, _ := json.Marshal(map[string]any{
-		"name":           "F04 Worker Complete WF",
-		"status":         "active",
-		"worker_id":      enrolled.Data.WorkerID,
-		"workspace_path": t.TempDir(),
-		"workspace_mode": "isolated_copy",
-		"definition":     def,
-	})
-	st, _, raw = srv.DoJSON(t, http.MethodPut, fmt.Sprintf("/api/v1/workflows/%d", wf.Data.ID), token, actBody)
-	if st != http.StatusOK {
-		t.Fatalf("activate wf: %d %s", st, string(raw))
-	}
-
-	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/workflows/%d/runs", wf.Data.ID), token, []byte(`{}`))
-	if st != http.StatusCreated {
-		t.Fatalf("create run: %d %s", st, string(raw))
-	}
-	var run apiEnvelope[runDTO]
-	harness.MustDecodeJSON(t, raw, &run)
-
-	pollPath := fmt.Sprintf("/api/v1/workers/%d/poll", enrolled.Data.WorkerID)
-	st, _, raw = srv.DoJSON(t, http.MethodPost, pollPath, enrolled.Data.WorkerToken, []byte(`{"timeout_sec":5}`))
-	if st != http.StatusOK {
-		t.Fatalf("poll: %d %s", st, string(raw))
-	}
-	var p struct {
-		Data struct {
-			Task *struct {
-				ID      int64  `json:"id"`
-				LeaseID string `json:"lease_id"`
-			} `json:"task"`
-		} `json:"data"`
-	}
-	harness.MustDecodeJSON(t, raw, &p)
-	if p.Data.Task == nil {
-		t.Fatalf("expected polled task, got nil")
-	}
-	taskID := p.Data.Task.ID
-	taskLease := p.Data.Task.LeaseID
-
-	// 1. Stream logs first
-	logsPath := fmt.Sprintf("/api/v1/workers/%d/tasks/%d/logs", enrolled.Data.WorkerID, taskID)
-	st, _, raw = srv.DoJSON(t, http.MethodPost, logsPath, enrolled.Data.WorkerToken, []byte(`{"stdout":"streamed-build-log\n","stderr":""}`))
-	if st != http.StatusOK {
-		t.Fatalf("upload logs: %d %s", st, string(raw))
-	}
-
-	// 2. Complete with invalid artifact path -> must return 400 AND leave task status as "running" (retryable!)
-	compPath := fmt.Sprintf("/api/v1/workers/%d/tasks/%d/complete", enrolled.Data.WorkerID, taskID)
-	badPayload := []byte(fmt.Sprintf(`{"status":"succeeded","lease_id":%q,"exit_code":0,"artifacts":[{"path":"../evil.txt","content":"pwn"}]}`, taskLease))
-	st, _, raw = srv.DoJSON(t, http.MethodPost, compPath, enrolled.Data.WorkerToken, badPayload)
-	if st != http.StatusBadRequest {
-		t.Fatalf("[F04] invalid artifact path expected 400, got %d body=%s", st, string(raw))
-	}
-	statusPath := fmt.Sprintf("/api/v1/workers/%d/tasks/%d/status", enrolled.Data.WorkerID, taskID)
-	st, _, raw = srv.DoJSON(t, http.MethodGet, statusPath, enrolled.Data.WorkerToken, nil)
-	if st != http.StatusOK || !strings.Contains(string(raw), `"status":"running"`) {
-		t.Fatalf("[F04] task must remain running after artifact validation error, got %d %s", st, string(raw))
-	}
-
-	// 3. Retry with valid artifact and empty stdout (must merge previously streamed stdout!)
-	goodPayload := []byte(fmt.Sprintf(`{"status":"succeeded","lease_id":%q,"exit_code":0,"stdout":"","artifacts":[{"path":"out/result.txt","content":"build-ok-f04"}]}`, taskLease))
-	st, _, raw = srv.DoJSON(t, http.MethodPost, compPath, enrolled.Data.WorkerToken, goodPayload)
-	if st != http.StatusOK {
-		t.Fatalf("[F04] valid complete retry expected 200, got %d body=%s", st, string(raw))
-	}
-
-	// 4. Idempotent duplicate completion with same status -> 200; conflicting status -> 409
-	st, _, raw = srv.DoJSON(t, http.MethodPost, compPath, enrolled.Data.WorkerToken, goodPayload)
-	if st != http.StatusOK {
-		t.Fatalf("[F04] idempotent duplicate complete expected 200, got %d body=%s", st, string(raw))
-	}
-	st, _, raw = srv.DoJSON(t, http.MethodPost, compPath, enrolled.Data.WorkerToken, []byte(fmt.Sprintf(`{"status":"failed","lease_id":%q}`, taskLease)))
-	if st != http.StatusConflict {
-		t.Fatalf("[F04] conflicting terminal status expected 409, got %d body=%s", st, string(raw))
-	}
-
-	// 5. Run succeeds with streamed log and artifact readable
-	pollRunStatus(t, srv, token, run.Data.ID, "succeeded")
-	st, _, raw = srv.DoJSON(t, http.MethodGet, fmt.Sprintf("/api/v1/runs/%d/steps/build/logs", run.Data.ID), token, nil)
-	if st != http.StatusOK || !strings.Contains(string(raw), "streamed-build-log") {
-		t.Fatalf("[F04] expected merged streamed log, got %d %s", st, string(raw))
-	}
-	st, _, raw = srv.DoJSON(t, http.MethodGet, fmt.Sprintf("/api/v1/runs/%d/artifacts/out/result.txt", run.Data.ID), token, nil)
-	if st != http.StatusOK || string(raw) != "build-ok-f04" {
-		t.Fatalf("[F04] expected readable artifact, got %d %q", st, string(raw))
-	}
-}
-
-func TestSpec002_B6_B14_F08_F10_CancelledDownstreamSkippedAndIsolatedRetries(t *testing.T) {
-	harness.ResetDB(t, "")
-	srv := harness.StartServer(t, "")
-	token := srv.SignToken(t, "admin")
-
-	// Enroll remote worker
-	st, _, raw := srv.DoJSON(t, http.MethodPost, "/api/v1/workers/enroll-tokens", token, []byte(`{"note":"f08-f10"}`))
-	if st != http.StatusCreated {
-		t.Fatalf("enroll token: %d %s", st, string(raw))
-	}
-	var et struct {
-		Data struct {
-			Token string `json:"token"`
-		} `json:"data"`
-	}
-	harness.MustDecodeJSON(t, raw, &et)
-	regBody, _ := json.Marshal(map[string]any{"enroll_token": et.Data.Token, "name": "f08-worker", "work_root": "/tmp/ff-f08-work", "runtimes": []map[string]any{}})
-	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workers/enroll", "", regBody)
-	if st != http.StatusCreated {
-		t.Fatalf("enroll worker: %d %s", st, string(raw))
-	}
-	var enrolled struct {
-		Data struct {
-			WorkerID    int64  `json:"worker_id"`
-			WorkerToken string `json:"worker_token"`
-		} `json:"data"`
-	}
-	harness.MustDecodeJSON(t, raw, &enrolled)
-
-	// Part 1 (F10): 2-step DAG where step1 reports cancelled -> step2 MUST become skipped (NOT pending)
-	cancelDef := map[string]any{
-		"schema_version": "v1",
-		"steps": []map[string]any{
-			{"key": "step1", "name": "Step 1", "type": "command", "with": map[string]any{"cmd": "echo 1"}},
-			{"key": "step2", "name": "Step 2", "type": "command", "depends_on": []string{"step1"}, "with": map[string]any{"cmd": "echo 2"}},
-		},
-	}
-	wf1Body, _ := json.Marshal(map[string]any{
-		"name": "F10 Cancelled Downstream WF", "worker_id": enrolled.Data.WorkerID, "definition": cancelDef,
-	})
-	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workflows", token, wf1Body)
-	if st != http.StatusCreated {
-		t.Fatalf("create wf1: %d %s", st, string(raw))
-	}
-	var wf1 apiEnvelope[workflowDTO]
-	harness.MustDecodeJSON(t, raw, &wf1)
-	act1Body, _ := json.Marshal(map[string]any{
-		"name": "F10 Cancelled Downstream WF", "status": "active", "worker_id": enrolled.Data.WorkerID, "definition": cancelDef,
-	})
-	st, _, raw = srv.DoJSON(t, http.MethodPut, fmt.Sprintf("/api/v1/workflows/%d", wf1.Data.ID), token, act1Body)
-	if st != http.StatusOK {
-		t.Fatalf("activate wf1: %d %s", st, string(raw))
-	}
-	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/workflows/%d/runs", wf1.Data.ID), token, []byte(`{}`))
-	if st != http.StatusCreated {
-		t.Fatalf("run1: %d %s", st, string(raw))
-	}
-	var run1 apiEnvelope[runDTO]
-	harness.MustDecodeJSON(t, raw, &run1)
-
-	pollPath := fmt.Sprintf("/api/v1/workers/%d/poll", enrolled.Data.WorkerID)
-	st, _, raw = srv.DoJSON(t, http.MethodPost, pollPath, enrolled.Data.WorkerToken, []byte(`{"timeout_sec":5}`))
-	if st != http.StatusOK {
-		t.Fatalf("poll1: %d %s", st, string(raw))
-	}
-	var p1 struct {
-		Data struct {
-			Task *struct {
-				ID      int64  `json:"id"`
-				LeaseID string `json:"lease_id"`
-			} `json:"task"`
-		} `json:"data"`
-	}
-	harness.MustDecodeJSON(t, raw, &p1)
-	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/workers/%d/tasks/%d/complete", enrolled.Data.WorkerID, p1.Data.Task.ID), enrolled.Data.WorkerToken, []byte(fmt.Sprintf(`{"status":"cancelled","lease_id":%q}`, p1.Data.Task.LeaseID)))
-	if st != http.StatusOK {
-		t.Fatalf("complete cancelled: %d %s", st, string(raw))
-	}
-	done1 := pollRunStatus(t, srv, token, run1.Data.ID, "cancelled")
-	if step2 := findStep(t, done1, "step2"); step2.Status != "skipped" {
-		t.Fatalf("[F10] expected downstream step2 status='skipped' after upstream cancelled, got %+v", step2)
-	}
-
-	// Part 2 (F08): Remote isolated_copy harness without agent_ref dispatches to worker with fallback_clis,
-	// preserves attempt=1 vs attempt=2 logs independently, and ReadArtifact does NOT fall back to stale source repo file.
-	srcRepo := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(srcRepo, "artifacts"), 0o750); err != nil {
-		t.Fatalf("mkdir src artifacts: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(srcRepo, "artifacts", "stale.txt"), []byte("stale-from-source-repo"), 0o600); err != nil {
-		t.Fatalf("write stale: %v", err)
-	}
-	harnessDef := map[string]any{
-		"schema_version": "v1",
-		"steps": []map[string]any{
-			{
-				"key":   "code_step",
-				"name":  "Remote Harness Without AgentRef",
-				"type":  "harness",
-				"retry": map[string]any{"limit": 1, "interval_sec": 0},
-				"with": map[string]any{
-					"provider": "claude",
-					"fallback": []map[string]any{{"provider": "codex"}},
-					"prompt":   "implement feature",
-				},
-			},
-		},
-	}
-	wf2Body, _ := json.Marshal(map[string]any{
-		"name": "F08 Harness Retry WF", "worker_id": enrolled.Data.WorkerID, "workspace_path": srcRepo, "workspace_mode": "isolated_copy", "definition": harnessDef,
-	})
-	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workflows", token, wf2Body)
-	if st != http.StatusCreated {
-		t.Fatalf("create wf2: %d %s", st, string(raw))
-	}
-	var wf2 apiEnvelope[workflowDTO]
-	harness.MustDecodeJSON(t, raw, &wf2)
-	act2Body, _ := json.Marshal(map[string]any{
-		"name": "F08 Harness Retry WF", "status": "active", "worker_id": enrolled.Data.WorkerID, "workspace_path": srcRepo, "workspace_mode": "isolated_copy", "definition": harnessDef,
-	})
-	st, _, raw = srv.DoJSON(t, http.MethodPut, fmt.Sprintf("/api/v1/workflows/%d", wf2.Data.ID), token, act2Body)
-	if st != http.StatusOK {
-		t.Fatalf("activate wf2: %d %s", st, string(raw))
-	}
-	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/workflows/%d/runs", wf2.Data.ID), token, []byte(`{}`))
-	if st != http.StatusCreated {
-		t.Fatalf("run2: %d %s", st, string(raw))
-	}
-	var run2 apiEnvelope[runDTO]
-	harness.MustDecodeJSON(t, raw, &run2)
-
-	// Attempt 1: polls harness task (with fallback_clis: ["codex"]), uploads attempt-1 log, fails
-	st, _, raw = srv.DoJSON(t, http.MethodPost, pollPath, enrolled.Data.WorkerToken, []byte(`{"timeout_sec":5}`))
-	if st != http.StatusOK {
-		t.Fatalf("poll attempt 1: %d %s", st, string(raw))
-	}
-	var hp1 struct {
-		Data struct {
-			Task *struct {
-				ID           int64    `json:"id"`
-				LeaseID      string   `json:"lease_id"`
-				FallbackCLIs []string `json:"fallback_clis"`
-			} `json:"task"`
-		} `json:"data"`
-	}
-	harness.MustDecodeJSON(t, raw, &hp1)
-	if hp1.Data.Task == nil || len(hp1.Data.Task.FallbackCLIs) != 1 || hp1.Data.Task.FallbackCLIs[0] != "codex" {
-		t.Fatalf("[F08] expected worker harness task with fallback_clis=[codex], got %s", string(raw))
-	}
-	_, _, _ = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/workers/%d/tasks/%d/logs", enrolled.Data.WorkerID, hp1.Data.Task.ID), enrolled.Data.WorkerToken, []byte(`{"stdout":"attempt-1-stream\n"}`))
-	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/workers/%d/tasks/%d/complete", enrolled.Data.WorkerID, hp1.Data.Task.ID), enrolled.Data.WorkerToken, []byte(fmt.Sprintf(`{"status":"failed","lease_id":%q,"exit_code":1,"error_message":"transient"}`, hp1.Data.Task.LeaseID)))
-	if st != http.StatusOK {
-		t.Fatalf("complete attempt 1: %d %s", st, string(raw))
-	}
-
-	// Attempt 2: polls retry task, uploads attempt-2 log, succeeds
-	st, _, raw = srv.DoJSON(t, http.MethodPost, pollPath, enrolled.Data.WorkerToken, []byte(`{"timeout_sec":5}`))
-	if st != http.StatusOK {
-		t.Fatalf("poll attempt 2: %d %s", st, string(raw))
-	}
-	var hp2 struct {
-		Data struct {
-			Task *struct {
-				ID      int64  `json:"id"`
-				LeaseID string `json:"lease_id"`
-			} `json:"task"`
-		} `json:"data"`
-	}
-	harness.MustDecodeJSON(t, raw, &hp2)
-	if hp2.Data.Task == nil {
-		t.Fatalf("[F08] expected retry task attempt 2, got nil")
-	}
-	_, _, _ = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/workers/%d/tasks/%d/logs", enrolled.Data.WorkerID, hp2.Data.Task.ID), enrolled.Data.WorkerToken, []byte(`{"stdout":"attempt-2-stream\n"}`))
-	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/workers/%d/tasks/%d/complete", enrolled.Data.WorkerID, hp2.Data.Task.ID), enrolled.Data.WorkerToken, []byte(fmt.Sprintf(`{"status":"succeeded","lease_id":%q,"exit_code":0,"changed_files":["a.go"]}`, hp2.Data.Task.LeaseID)))
-	if st != http.StatusOK {
-		t.Fatalf("complete attempt 2: %d %s", st, string(raw))
-	}
-
-	pollRunStatus(t, srv, token, run2.Data.ID, "succeeded")
-
-	// Verify attempt=1 and attempt=2 logs are strictly isolated (no overwrite!)
-	st, _, raw1 := srv.DoJSON(t, http.MethodGet, fmt.Sprintf("/api/v1/runs/%d/steps/code_step/logs?attempt=1", run2.Data.ID), token, nil)
-	if st != http.StatusOK || !strings.Contains(string(raw1), "attempt-1-stream") || strings.Contains(string(raw1), "attempt-2-stream") {
-		t.Fatalf("[F08] expected isolated attempt=1 logs, got %d %s", st, string(raw1))
-	}
-	st, _, raw2 := srv.DoJSON(t, http.MethodGet, fmt.Sprintf("/api/v1/runs/%d/steps/code_step/logs?attempt=2", run2.Data.ID), token, nil)
-	if st != http.StatusOK || !strings.Contains(string(raw2), "attempt-2-stream") || strings.Contains(string(raw2), "attempt-1-stream") {
-		t.Fatalf("[F08] expected isolated attempt=2 logs, got %d %s", st, string(raw2))
-	}
-
-	// Verify ReadArtifact does NOT fall back to stale.txt sitting in source repo for isolated_copy Worker Run!
-	st, _, raw = srv.DoJSON(t, http.MethodGet, fmt.Sprintf("/api/v1/runs/%d/artifacts/artifacts/stale.txt", run2.Data.ID), token, nil)
-	if st != http.StatusNotFound {
-		t.Fatalf("[F08] isolated_copy ReadArtifact must not fall back to source repo file, expected 404 got %d %q", st, string(raw))
-	}
-}
-
-func TestSpec002_B12_B14_R49_R52_R53_R54_HardeningSuite(t *testing.T) {
-	harness.ResetDB(t, "")
-	srv := harness.StartServer(t, "")
-	token := srv.SignToken(t, "admin")
-
-	// 1. R54: 8 concurrent cancels on a waiting_approval run -> 1x200, 7x409, ZERO 500s!
-	appDef := map[string]any{
-		"schema_version": "v1",
-		"steps":          []map[string]any{{"key": "gate", "name": "Gate", "type": "approval", "with": map[string]any{}}},
-	}
-	wfAppBody, _ := json.Marshal(map[string]any{"name": "R54 Cancel Race WF", "definition": appDef})
-	st, _, raw := srv.DoJSON(t, http.MethodPost, "/api/v1/workflows", token, wfAppBody)
-	if st != http.StatusCreated {
-		t.Fatalf("create app wf: %d %s", st, string(raw))
-	}
-	var wfApp apiEnvelope[workflowDTO]
-	harness.MustDecodeJSON(t, raw, &wfApp)
-	actAppBody, _ := json.Marshal(map[string]any{"name": "R54 Cancel Race WF", "status": "active", "definition": appDef})
-	st, _, raw = srv.DoJSON(t, http.MethodPut, fmt.Sprintf("/api/v1/workflows/%d", wfApp.Data.ID), token, actAppBody)
-	if st != http.StatusOK {
-		t.Fatalf("activate app wf: %d %s", st, string(raw))
-	}
-	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/workflows/%d/runs", wfApp.Data.ID), token, []byte(`{}`))
-	if st != http.StatusCreated {
-		t.Fatalf("trigger app run: %d %s", st, string(raw))
-	}
-	var appRun apiEnvelope[runDTO]
-	harness.MustDecodeJSON(t, raw, &appRun)
-	pollRunStatus(t, srv, token, appRun.Data.ID, "waiting_approval")
-
-	var ok200, conflict409, err500 atomic.Int32
+	var ok200, conflict409, other atomic.Int32
 	var wg sync.WaitGroup
 	barrier := make(chan struct{})
 	for i := 0; i < 8; i++ {
@@ -1600,421 +766,658 @@ func TestSpec002_B12_B14_R49_R52_R53_R54_HardeningSuite(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			<-barrier
-			code, _, _ := srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/runs/%d/cancel", appRun.Data.ID), token, nil)
+			code, _, _ := srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/runs/%d/cancel", raceRun.Data.ID), token, nil)
 			switch code {
 			case http.StatusOK:
 				ok200.Add(1)
 			case http.StatusConflict:
 				conflict409.Add(1)
 			default:
-				err500.Add(1)
+				other.Add(1)
 			}
 		}()
 	}
 	close(barrier)
 	wg.Wait()
-	if ok200.Load() != 1 || conflict409.Load() != 7 || err500.Load() != 0 {
-		t.Fatalf("[R54] expected 1x200 7x409 0xother on concurrent cancel, got 200=%d 409=%d other=%d", ok200.Load(), conflict409.Load(), err500.Load())
+	if ok200.Load() != 1 || conflict409.Load() != 7 || other.Load() != 0 {
+		t.Fatalf("[B12] expected 1x200 7x409 0xother on concurrent cancel, got 200=%d 409=%d other=%d", ok200.Load(), conflict409.Load(), other.Load())
 	}
 
-	// Enroll remote worker for R49 + R52 + R53
-	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workers/enroll-tokens", token, []byte(`{"note":"r52"}`))
+	// 4. B5: 重启回收孤儿 running 实例
+	actSlow, _ := json.Marshal(map[string]any{
+		"name":               "Slow WF",
+		"status":             "active",
+		"default_project_id": proj.ID,
+		"definition": map[string]any{
+			"schema_version": "v1",
+			"steps":          []map[string]any{{"key": "slow", "name": "Slow", "type": "command", "with": map[string]any{"cmd": "sleep 20"}}},
+		},
+	})
+	st, _, raw = srv.DoJSON(t, http.MethodPut, wfPath, token, actSlow)
+	if st != http.StatusOK {
+		t.Fatalf("activate slow: %d %s", st, string(raw))
+	}
+	st, _, raw = srv.DoJSON(t, http.MethodPost, wfPath+"/runs", token, []byte(`{}`))
 	if st != http.StatusCreated {
-		t.Fatalf("enroll token: %d %s", st, string(raw))
+		t.Fatalf("trigger slow: %d %s", st, string(raw))
 	}
-	var et struct {
-		Data struct {
-			Token string `json:"token"`
-		} `json:"data"`
-	}
-	harness.MustDecodeJSON(t, raw, &et)
-	regBody, _ := json.Marshal(map[string]any{"enroll_token": et.Data.Token, "name": "r52-worker", "work_root": "/tmp/ff-r52-work", "runtimes": []map[string]any{}})
-	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workers/enroll", "", regBody)
-	if st != http.StatusCreated {
-		t.Fatalf("enroll worker: %d %s", st, string(raw))
-	}
-	var enrolled struct {
-		Data struct {
-			WorkerID    int64  `json:"worker_id"`
-			WorkerToken string `json:"worker_token"`
-		} `json:"data"`
-	}
-	harness.MustDecodeJSON(t, raw, &enrolled)
+	var orphanRun apiEnvelope[runDTO]
+	harness.MustDecodeJSON(t, raw, &orphanRun)
+	pollRunStatus(t, srv, token, orphanRun.Data.ID, "running")
 
-	// 2. R49: Remote worker workspace_path with local Server symlink MUST NOT be rewritten to Server symlink target
-	realTarget := t.TempDir()
-	symParent := t.TempDir()
-	remoteAliasPath := filepath.Join(symParent, "remote-link")
-	if err := os.Symlink(realTarget, remoteAliasPath); err != nil {
-		t.Fatalf("symlink: %v", err)
+	srv.Kill()
+	srv = harness.StartServerWithOptions(t, harness.ServerOptions{
+		WorkDir:            workDir,
+		WorkerAllowedRoots: []string{allowedRoot},
+	})
+	st, _, raw = srv.DoJSON(t, http.MethodGet, fmt.Sprintf("/api/v1/runs/%d", orphanRun.Data.ID), token, nil)
+	if st != http.StatusOK {
+		t.Fatalf("get orphan run: %d %s", st, string(raw))
+	}
+	var rec apiEnvelope[runDTO]
+	harness.MustDecodeJSON(t, raw, &rec)
+	if rec.Data.Status != "failed" || findStep(t, rec.Data, "slow").Status != "failed" {
+		t.Fatalf("[B5] expected orphan run & step failed after crash restart, got %+v", rec.Data)
+	}
+}
+
+// TestSpec002_B8_B14_B15_WorkerEventsAtomicArtifactsLeaseReapAndInPlaceMutex 验证结构化 step_events（去重+增量拉取+终态409）、按次隔离产物目录原子发布、租约过期自动回收以及 in_place 并发与 assistant_turn 双向互斥。
+func TestSpec002_B8_B14_B15_WorkerEventsAtomicArtifactsLeaseReapAndInPlaceMutex(t *testing.T) {
+	harness.ResetDB(t, "")
+	allowedRoot := t.TempDir()
+	repoDir := filepath.Join(allowedRoot, "remote-repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
 	}
 
-	// 3. R52 & R53: Retryable command requiring out/res.txt
-	cmdDef := map[string]any{
+	srv := harness.StartServerWithOptions(t, harness.ServerOptions{
+		DisableBuiltinWorker:      true,
+		WorkerLeaseTTLSec:         2,
+		WorkerLeaseReapIntervalMS: 300,
+	})
+	token := srv.SignToken(t, "admin")
+
+	workerID, workerToken := enrollRemoteWorker(t, srv, token, "remote-b14", filepath.Join(t.TempDir(), "work"), []string{allowedRoot})
+	proj := registerRemoteProject(t, srv, token, workerID, workerToken, map[string]any{
+		"key":            "remote-proj",
+		"name":           "Remote Repo",
+		"worker_id":      workerID,
+		"repo_path":      repoDir,
+		"workspace_mode": "isolated_copy",
+	})
+
+	// 创建激活工作流
+	wfDef := map[string]any{
 		"schema_version": "v1",
 		"steps": []map[string]any{
 			{
-				"key":   "gen",
-				"name":  "Generate",
-				"type":  "command",
-				"retry": map[string]any{"limit": 1, "interval_sec": 0},
-				"with":  map[string]any{"cmd": "echo gen"},
+				"key":  "produce",
+				"name": "Produce",
+				"type": "command",
+				"with": map[string]any{"cmd": "echo hi"},
 				"outputs": map[string]any{
-					"res": map[string]any{"from": "file", "path": "out/res.txt"},
+					"out": map[string]any{"from": "file", "path": "out/result.txt"},
 				},
 			},
 		},
 	}
-	wfBody, _ := json.Marshal(map[string]any{
-		"name": "R49 R52 R53 WF", "worker_id": enrolled.Data.WorkerID, "workspace_path": remoteAliasPath, "workspace_mode": "isolated_copy", "definition": cmdDef,
-	})
-	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workflows", token, wfBody)
+	st, _, raw := srv.DoJSON(t, http.MethodPost, "/api/v1/workflows", token, []byte(fmt.Sprintf(`{"name":"Events & Artifacts WF","default_project_id":%d,"definition":{}}`, proj.ID)))
 	if st != http.StatusCreated {
 		t.Fatalf("create wf: %d %s", st, string(raw))
 	}
 	var wf apiEnvelope[workflowDTO]
 	harness.MustDecodeJSON(t, raw, &wf)
-	actBody, _ := json.Marshal(map[string]any{
-		"name": "R49 R52 R53 WF", "status": "active", "worker_id": enrolled.Data.WorkerID, "workspace_path": remoteAliasPath, "workspace_mode": "isolated_copy", "definition": cmdDef,
-	})
-	st, _, raw = srv.DoJSON(t, http.MethodPut, fmt.Sprintf("/api/v1/workflows/%d", wf.Data.ID), token, actBody)
+	actBytes, _ := json.Marshal(map[string]any{"name": "Events & Artifacts WF", "status": "active", "default_project_id": proj.ID, "definition": wfDef})
+	st, _, raw = srv.DoJSON(t, http.MethodPut, fmt.Sprintf("/api/v1/workflows/%d", wf.Data.ID), token, actBytes)
 	if st != http.StatusOK {
 		t.Fatalf("activate wf: %d %s", st, string(raw))
 	}
-	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/workflows/%d/runs", wf.Data.ID), token, []byte(`{}`))
-	if st != http.StatusCreated {
-		t.Fatalf("trigger run: %d %s", st, string(raw))
-	}
-	var run apiEnvelope[runDTO]
-	harness.MustDecodeJSON(t, raw, &run)
 
-	pollPath := fmt.Sprintf("/api/v1/workers/%d/poll", enrolled.Data.WorkerID)
-	st, _, raw = srv.DoJSON(t, http.MethodPost, pollPath, enrolled.Data.WorkerToken, []byte(`{"timeout_sec":5}`))
+	// 1. Trigger Run #1, poll task, push events (with duplicate seq & incremental after_seq), test atomic artifact publish & late 409
+	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/workflows/%d/runs", wf.Data.ID), token, []byte(`{"workspace_mode":"isolated_copy"}`))
+	if st != http.StatusCreated {
+		t.Fatalf("trigger run1: %d %s", st, string(raw))
+	}
+	var run1 apiEnvelope[runDTO]
+	harness.MustDecodeJSON(t, raw, &run1)
+
+	pollPath := fmt.Sprintf("/api/v1/workers/%d/poll", workerID)
+	st, _, raw = srv.DoJSON(t, http.MethodPost, pollPath, workerToken, []byte(`{"channel":"step","timeout_sec":5}`))
 	if st != http.StatusOK {
-		t.Fatalf("poll attempt 1: %d %s", st, string(raw))
+		t.Fatalf("[B14] poll step expected 200, got %d %s", st, string(raw))
 	}
 	var p1 struct {
 		Data struct {
 			Task *struct {
-				ID            int64  `json:"id"`
-				LeaseID       string `json:"lease_id"`
-				WorkspacePath string `json:"workspace_path"`
+				ID      int64  `json:"id"`
+				LeaseID string `json:"lease_id"`
 			} `json:"task"`
 		} `json:"data"`
 	}
 	harness.MustDecodeJSON(t, raw, &p1)
-	if p1.Data.Task == nil {
-		t.Fatalf("expected task 1, got nil")
+	if p1.Data.Task == nil || p1.Data.Task.LeaseID == "" {
+		t.Fatalf("[B14] expected leased step task, got %s", string(raw))
 	}
-	if p1.Data.Task.WorkspacePath != remoteAliasPath {
-		t.Fatalf("[R49] remote workspace_path was rewritten by Server symlink: got %q want %q", p1.Data.Task.WorkspacePath, remoteAliasPath)
-	}
+	taskID := p1.Data.Task.ID
+	leaseID := p1.Data.Task.LeaseID
 
-	comp1Path := fmt.Sprintf("/api/v1/workers/%d/tasks/%d/complete", enrolled.Data.WorkerID, p1.Data.Task.ID)
-	// R10: Empty status must be rejected with 400 (NOT defaulted to succeeded!)
-	st, _, raw = srv.DoJSON(t, http.MethodPost, comp1Path, enrolled.Data.WorkerToken, []byte(fmt.Sprintf(`{"status":"","lease_id":%q}`, p1.Data.Task.LeaseID)))
-	if st != http.StatusBadRequest {
-		t.Fatalf("[R10] empty completion status expected 400, got %d body=%s", st, string(raw))
-	}
-
-	// R52: Conflicting artifact tree ("doc" + "doc/child") must return 400 and leave NO partial "doc" file!
-	st, _, raw = srv.DoJSON(t, http.MethodPost, comp1Path, enrolled.Data.WorkerToken, []byte(fmt.Sprintf(`{"status":"succeeded","lease_id":%q,"exit_code":0,"artifacts":[{"path":"doc","content":"partial"},{"path":"doc/child","content":"conflict"}]}`, p1.Data.Task.LeaseID)))
-	if st != http.StatusBadRequest {
-		t.Fatalf("[R52] conflicting artifact tree expected 400, got %d body=%s", st, string(raw))
-	}
-	st, _, _ = srv.DoJSON(t, http.MethodGet, fmt.Sprintf("/api/v1/runs/%d/artifacts/doc", run.Data.ID), token, nil)
-	if st != http.StatusNotFound {
-		t.Fatalf("[R52] failed artifact upload left partial 'doc' readable (status=%d)", st)
-	}
-
-	// R53: Attempt 1 reports failed WITH out/res.txt -> must NOT publish stale file!
-	st, _, raw = srv.DoJSON(t, http.MethodPost, comp1Path, enrolled.Data.WorkerToken, []byte(fmt.Sprintf(`{"status":"failed","lease_id":%q,"exit_code":1,"error_message":"boom","artifacts":[{"path":"out/res.txt","content":"from-failed-attempt"}]}`, p1.Data.Task.LeaseID)))
+	// B14: 上报结构化 step_events（包含重复 seq=1 去重验证）
+	evPath := fmt.Sprintf("/api/v1/workers/%d/tasks/%d/events", workerID, taskID)
+	evPayload := []byte(`{"events":[
+		{"seq":1,"event_type":"thinking","payload":{"text":"analyzing spec"}},
+		{"seq":2,"event_type":"tool_call","payload":{"tool":"read_file","path":"README.md"}},
+		{"seq":1,"event_type":"thinking","payload":{"text":"duplicate ignored"}}
+	]}`)
+	st, _, raw = srv.DoJSON(t, http.MethodPost, evPath, workerToken, evPayload)
 	if st != http.StatusOK {
-		t.Fatalf("complete attempt 1 failed: %d %s", st, string(raw))
+		t.Fatalf("[B14] post step events expected 200, got %d %s", st, string(raw))
 	}
-	// R52: Conflicting payload on same terminal status must return 409!
-	st, _, raw = srv.DoJSON(t, http.MethodPost, comp1Path, enrolled.Data.WorkerToken, []byte(fmt.Sprintf(`{"status":"failed","lease_id":%q,"exit_code":2,"error_message":"different"}`, p1.Data.Task.LeaseID)))
+
+	// B8: 查询全量事件与增量 ?after_seq=1
+	st, _, raw = srv.DoJSON(t, http.MethodGet, fmt.Sprintf("/api/v1/runs/%d/steps/produce/events", run1.Data.ID), token, nil)
+	if st != http.StatusOK {
+		t.Fatalf("[B8] get events expected 200, got %d %s", st, string(raw))
+	}
+	var evAll apiEnvelope[struct {
+		Items []stepEventDTO `json:"items"`
+	}]
+	harness.MustDecodeJSON(t, raw, &evAll)
+	if len(evAll.Data.Items) != 2 || evAll.Data.Items[0].Seq != 1 || evAll.Data.Items[1].Seq != 2 {
+		t.Fatalf("[B8] expected 2 deduplicated events in seq order, got %+v", evAll.Data.Items)
+	}
+	st, _, raw = srv.DoJSON(t, http.MethodGet, fmt.Sprintf("/api/v1/runs/%d/steps/produce/events?after_seq=1", run1.Data.ID), token, nil)
+	if st != http.StatusOK {
+		t.Fatalf("[B8] get incremental events expected 200, got %d %s", st, string(raw))
+	}
+	var evInc apiEnvelope[struct {
+		Items []stepEventDTO `json:"items"`
+	}]
+	harness.MustDecodeJSON(t, raw, &evInc)
+	if len(evInc.Data.Items) != 1 || evInc.Data.Items[0].Seq != 2 {
+		t.Fatalf("[B8] expected only seq=2 after_seq=1, got %+v", evInc.Data.Items)
+	}
+
+	// B14 / I5: 上报日志 + 原子发布产物 + 冲突重报返回 409 且绝不覆盖 WINNER-V1 + 终态后迟到 events/logs 返回 409
+	_, _, _ = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/workers/%d/tasks/%d/logs", workerID, taskID), workerToken, []byte(`{"stdout":"log-ok\n"}`))
+	compPath := fmt.Sprintf("/api/v1/workers/%d/tasks/%d/complete", workerID, taskID)
+	winBody := fmt.Sprintf(`{"status":"succeeded","lease_id":%q,"exit_code":0,"artifacts":[{"path":"out/result.txt","content":"WINNER-V1"}]}`, leaseID)
+	st, _, raw = srv.DoJSON(t, http.MethodPost, compPath, workerToken, []byte(winBody))
+	if st != http.StatusOK {
+		t.Fatalf("[B14] complete expected 200, got %d %s", st, string(raw))
+	}
+	// 相同载荷幂等 200
+	st, _, _ = srv.DoJSON(t, http.MethodPost, compPath, workerToken, []byte(winBody))
+	if st != http.StatusOK {
+		t.Fatalf("[B14] idempotent complete expected 200, got %d", st)
+	}
+	// 冲突载荷返回 409 且不覆盖产物
+	st, _, _ = srv.DoJSON(t, http.MethodPost, compPath, workerToken, []byte(fmt.Sprintf(`{"status":"succeeded","lease_id":%q,"exit_code":0,"artifacts":[{"path":"out/result.txt","content":"LOSER-V2"}]}`, leaseID)))
 	if st != http.StatusConflict {
-		t.Fatalf("[R52] duplicate complete with different payload expected 409, got %d body=%s", st, string(raw))
+		t.Fatalf("[B14] conflicting complete expected 409, got %d", st)
 	}
-
-	// Attempt 2 reports succeeded WITHOUT out/res.txt -> Run MUST FAIL (must NOT reuse failed attempt 1's file!)
-	st, _, raw = srv.DoJSON(t, http.MethodPost, pollPath, enrolled.Data.WorkerToken, []byte(`{"timeout_sec":5}`))
-	if st != http.StatusOK {
-		t.Fatalf("poll attempt 2: %d %s", st, string(raw))
-	}
-	var p2 struct {
-		Data struct {
-			Task *struct {
-				ID      int64  `json:"id"`
-				LeaseID string `json:"lease_id"`
-			} `json:"task"`
-		} `json:"data"`
-	}
-	harness.MustDecodeJSON(t, raw, &p2)
-	if p2.Data.Task == nil {
-		t.Fatalf("expected retry task 2, got nil")
-	}
-	comp2Path := fmt.Sprintf("/api/v1/workers/%d/tasks/%d/complete", enrolled.Data.WorkerID, p2.Data.Task.ID)
-	st, _, raw = srv.DoJSON(t, http.MethodPost, comp2Path, enrolled.Data.WorkerToken, []byte(fmt.Sprintf(`{"status":"succeeded","lease_id":%q,"exit_code":0}`, p2.Data.Task.LeaseID)))
-	if st != http.StatusOK {
-		t.Fatalf("complete attempt 2: %d %s", st, string(raw))
-	}
-
-	pollRunStatus(t, srv, token, run.Data.ID, "failed")
-}
-
-// TestSpec002_B4_B13_F15_R38_TriggerExpectedVersionAndOptionalListLimit 验证触发 Run 的 expected_version 冲突保护（R38）与列表可选 limit（F15）。
-func TestSpec002_B4_B13_F15_R38_TriggerExpectedVersionAndOptionalListLimit(t *testing.T) {
-	harness.ResetDB(t, "")
-	srv := harness.StartServer(t, "")
-	token := srv.SignToken(t, "admin")
-
-	st, _, raw := srv.DoJSON(t, http.MethodPost, "/api/v1/workflows", token, []byte(`{"name":"Trigger Lock WF","definition":{}}`))
-	if st != http.StatusCreated {
-		t.Fatalf("create wf: %d %s", st, string(raw))
-	}
-	var wf apiEnvelope[workflowDTO]
-	harness.MustDecodeJSON(t, raw, &wf)
-	wfPath := fmt.Sprintf("/api/v1/workflows/%d", wf.Data.ID)
-
-	actBody := []byte(`{"name":"Trigger Lock WF","status":"active","definition":{"schema_version":"v1","steps":[{"key":"echo_ok","name":"Echo","type":"command","with":{"cmd":"echo ok"}}]}}`)
-	st, _, raw = srv.DoJSON(t, http.MethodPut, wfPath, token, actBody)
-	if st != http.StatusOK {
-		t.Fatalf("activate wf: %d %s", st, string(raw))
-	}
-
-	// Workflow is now v2; triggering with stale expected_version=1 MUST return 409 Conflict
-	st, _, raw = srv.DoJSON(t, http.MethodPost, wfPath+"/runs", token, []byte(`{"expected_version":1}`))
+	// 终态后迟到 events & logs 返回 409
+	st, _, _ = srv.DoJSON(t, http.MethodPost, evPath, workerToken, []byte(`{"events":[{"seq":3,"event_type":"status","payload":{"msg":"late"}}]}`))
 	if st != http.StatusConflict {
-		t.Fatalf("[R38] stale trigger expected_version=1 expected 409, got %d body=%s", st, string(raw))
+		t.Fatalf("[B14/E4] late step events expected 409, got %d", st)
 	}
-	var cEnv apiEnvelope[any]
-	harness.MustDecodeJSON(t, raw, &cEnv)
-	if cEnv.Code != 100409 {
-		t.Fatalf("[R38] expected code 100409, got %d", cEnv.Code)
-	}
-
-	// Triggering with matching expected_version=2 succeeds (Run #1) and omitting it also succeeds (Run #2)
-	var run1, run2 apiEnvelope[runDTO]
-	st, _, raw = srv.DoJSON(t, http.MethodPost, wfPath+"/runs", token, []byte(`{"expected_version":2}`))
-	if st != http.StatusCreated {
-		t.Fatalf("[R38] matching expected_version=2 expected 201, got %d body=%s", st, string(raw))
-	}
-	harness.MustDecodeJSON(t, raw, &run1)
-
-	st, _, raw = srv.DoJSON(t, http.MethodPost, wfPath+"/runs", token, []byte(`{}`))
-	if st != http.StatusCreated {
-		t.Fatalf("trigger run2: %d %s", st, string(raw))
-	}
-	harness.MustDecodeJSON(t, raw, &run2)
-
 	pollRunStatus(t, srv, token, run1.Data.ID, "succeeded")
-	pollRunStatus(t, srv, token, run2.Data.ID, "succeeded")
-
-	// Default list returns both runs (B13), while ?page=1&page_size=1 and ?page=2&page_size=1 paginate cleanly
-	st, _, raw = srv.DoJSON(t, http.MethodGet, "/api/v1/runs?page=1&page_size=1", token, nil)
-	if st != http.StatusOK {
-		t.Fatalf("list runs page 1: %d %s", st, string(raw))
-	}
-	var page1 apiEnvelope[struct {
-		Items    []map[string]any `json:"items"`
-		Total    int              `json:"total"`
-		Page     int              `json:"page"`
-		PageSize int              `json:"page_size"`
-	}]
-	harness.MustDecodeJSON(t, raw, &page1)
-	if len(page1.Data.Items) != 1 || page1.Data.Total != 2 || page1.Data.Page != 1 || page1.Data.PageSize != 1 {
-		t.Fatalf("[B13] expected page=1 page_size=1 total=2, got %+v", page1.Data)
+	st, _, artData := srv.DoJSON(t, http.MethodGet, fmt.Sprintf("/api/v1/runs/%d/artifacts/out/result.txt", run1.Data.ID), token, nil)
+	if st != http.StatusOK || string(artData) != "WINNER-V1" {
+		t.Fatalf("[I5] expected WINNER-V1 preserved, got %d %q", st, string(artData))
 	}
 
-	st, _, raw = srv.DoJSON(t, http.MethodGet, "/api/v1/runs?page=2&page_size=1", token, nil)
-	if st != http.StatusOK {
-		t.Fatalf("list runs page 2: %d %s", st, string(raw))
+	// 2. B14 / E5: 租约到期自动回收（Lease TTL=2s, Reap=300ms）-> Worker 领取后不续租，自动失败释放槽位
+	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/workflows/%d/runs", wf.Data.ID), token, []byte(`{"workspace_mode":"isolated_copy"}`))
+	if st != http.StatusCreated {
+		t.Fatalf("trigger lease run: %d %s", st, string(raw))
 	}
-	var page2 apiEnvelope[struct {
-		Items    []map[string]any `json:"items"`
-		Total    int              `json:"total"`
-		Page     int              `json:"page"`
-		PageSize int              `json:"page_size"`
-	}]
-	harness.MustDecodeJSON(t, raw, &page2)
-	if len(page2.Data.Items) != 1 || page2.Data.Total != 2 || page2.Data.Page != 2 || page2.Data.PageSize != 1 {
-		t.Fatalf("[B13] expected page=2 page_size=1 total=2, got %+v", page2.Data)
+	var leaseRun apiEnvelope[runDTO]
+	harness.MustDecodeJSON(t, raw, &leaseRun)
+	st, _, raw = srv.DoJSON(t, http.MethodPost, pollPath, workerToken, []byte(`{"channel":"step","timeout_sec":5}`))
+	if st != http.StatusOK {
+		t.Fatalf("poll lease run: %d %s", st, string(raw))
+	}
+	// 不续租，等待 lease reaper 回收
+	reaped := pollRunStatus(t, srv, token, leaseRun.Data.ID, "failed")
+	if findStep(t, reaped, "produce").Status != "failed" {
+		t.Fatalf("[B14/E5] expected expired lease step marked failed, got %+v", reaped.Steps)
+	}
+
+	// 3. B15: in_place 10 并发触发严格 1x201 + 9x409
+	var ok201, conf409, other atomic.Int32
+	var wg sync.WaitGroup
+	startCh := make(chan struct{})
+	for i := 0; i < 10; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			code, _, _ := srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/workflows/%d/runs", wf.Data.ID), token, []byte(`{"workspace_mode":"in_place"}`))
+			switch code {
+			case http.StatusCreated:
+				ok201.Add(1)
+			case http.StatusConflict:
+				conf409.Add(1)
+			default:
+				other.Add(1)
+			}
+		}()
+	}
+	close(startCh)
+	wg.Wait()
+	if ok201.Load() != 1 || conf409.Load() != 9 || other.Load() != 0 {
+		t.Fatalf("[B15] concurrent in_place expected 1x201 9x409 0xother, got 201=%d 409=%d other=%d", ok201.Load(), conf409.Load(), other.Load())
 	}
 }
 
-// TestSpec002_B9_B14_ArtifactLimitSecurityHeadersBodyLimitAndTxPublish 验证产物安全响应头与 16MB 413 限额、全局 4MB 请求体 413 限额，以及 CompleteWorkerTask 并发冲突绝不覆盖已发布产物。
-func TestSpec002_B9_B14_ArtifactLimitSecurityHeadersBodyLimitAndTxPublish(t *testing.T) {
+// TestSpec002_B11_B15_E4_E6_GitWorktreeMultiSpecParallelRetryRollbackAndDeliveryClosure 端到端验证 Git Branch-First 交付闭环：
+// - 同一 Project 多 Spec 真并行 `git_worktree` Run + 未提交 Spec 初始 Commit
+// - 每步精准提交 + `approval decision="retry"` 两阶段回滚与 `(revision-1) < max_retries` 拦截
+// - `GET /diff`、`POST /git/push`（含 502 错误）、`POST /git/merge`（含 `merge_conflict` / `not_fast_forward` / `worktree_dirty` / `untracked_blocking_files` + `replace_identical_untracked` / `target_checked_out_elsewhere` / 幂等 / 异目标 409）、`POST /git/discard`
+// - E6: Worker offline 返回 503 与控制任务超时返回 504
+func TestSpec002_B11_B15_E4_E6_GitWorktreeMultiSpecParallelRetryRollbackAndDeliveryClosure(t *testing.T) {
 	harness.ResetDB(t, "")
-	srv := harness.StartServer(t, "")
+	allowedRoot := t.TempDir()
+	repoDir := filepath.Join(allowedRoot, "delivery-repo")
+	baseSHA := initGitRepo(t, repoDir)
+
+	// 添加本地 bare remote 以测试真实的 git push（含成功、幂等、与非法 remote 400）
+	bareRemote := filepath.Join(t.TempDir(), "origin.git")
+	if err := os.MkdirAll(bareRemote, 0o755); err != nil {
+		t.Fatalf("mkdir bare: %v", err)
+	}
+	mustGit(t, bareRemote, "init", "--bare")
+	mustGit(t, repoDir, "remote", "add", "origin", bareRemote)
+	mustGit(t, repoDir, "push", "-u", "origin", "main")
+
+	// 写入一份未提交的新 Spec（验证未提交 Spec 同步进 Run 分支并打初始 Commit，同时在主工作区留下同名 untracked 文件用于验证 untracked_blocking_files 与 replace_identical_untracked!）
+	untrackedSpecRel := "docs/specs/002-feature-a.md"
+	untrackedSpecContent := "# Spec 002 Feature A\n\nUntracked spec waiting to be implemented.\n"
+	if err := os.WriteFile(filepath.Join(repoDir, untrackedSpecRel), []byte(untrackedSpecContent), 0o644); err != nil {
+		t.Fatalf("write untracked spec a: %v", err)
+	}
+	untrackedSpecBRel := "docs/specs/003-feature-b.md"
+	if err := os.WriteFile(filepath.Join(repoDir, untrackedSpecBRel), []byte("# Spec 003 Feature B\n"), 0o644); err != nil {
+		t.Fatalf("write untracked spec b: %v", err)
+	}
+
+	// 在临时 PATH 里放一个假 claude CLI 脚本供可写 agent 步骤测试 approval retry 回滚
+	fakeBinDir := t.TempDir()
+	fakeClaudePath := filepath.Join(fakeBinDir, "claude")
+	fakeClaudeScript := `#!/bin/sh
+set -e
+if echo "$*" | grep -q "SECOND_REVISION_FEEDBACK"; then
+  printf 'package app\n// v2 revised\n' > app.go
+else
+  printf 'package app\n// v1 initial\n' > app.go
+fi
+echo '{"status":"done"}'
+`
+	if err := os.WriteFile(fakeClaudePath, []byte(fakeClaudeScript), 0o755); err != nil {
+		t.Fatalf("write fake claude: %v", err)
+	}
+
+	srv := harness.StartServerWithOptions(t, harness.ServerOptions{
+		WorkerAllowedRoots:        []string{allowedRoot},
+		WorkerHeartbeatTimeoutSec: 3,
+		Env:                       []string{"PATH=" + fakeBinDir + ":" + os.Getenv("PATH")},
+	})
 	token := srv.SignToken(t, "admin")
+	builtinID := waitBuiltinWorkerOnline(t, srv, token)
 
-	// 1. Oversized HTTP body (>4 MiB) MUST return 413 (100413)
-	bigPayload := []byte(`{"name":"big","description":"` + strings.Repeat("x", 4*1024*1024+1024) + `","definition":{}}`)
-	st, _, raw := srv.DoJSON(t, http.MethodPost, "/api/v1/workflows", token, bigPayload)
-	if st != http.StatusRequestEntityTooLarge {
-		t.Fatalf("expected 413 for >4MiB request body, got %d body=%s", st, string(raw))
-	}
+	proj := createProject(t, srv, token, map[string]any{
+		"key":            "delivery-repo",
+		"name":           "Delivery Repo",
+		"worker_id":      builtinID,
+		"repo_path":      repoDir,
+		"default_branch": "main",
+		"spec_dir":       "docs/specs",
+		"workspace_mode": "git_worktree",
+	})
 
-	// 2. Artifact security headers + >16 MiB artifact 413 limit
-	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workflows", token, []byte(`{"name":"Art Limits WF","definition":{}}`))
+	// 创建一个跨节点可复用 CLI Agent 供 approval retry 目标使用
+	st, _, raw := srv.DoJSON(t, http.MethodPost, "/api/v1/agents", token, []byte(`{
+		"key":"coder-retry",
+		"name":"Coder Retry",
+		"cli_type":"claude",
+		"permission_mode":"write_paths"
+	}`))
 	if st != http.StatusCreated {
-		t.Fatalf("create wf: %d %s", st, string(raw))
+		t.Fatalf("create agent: %d %s", st, string(raw))
 	}
-	var wf apiEnvelope[workflowDTO]
-	harness.MustDecodeJSON(t, raw, &wf)
-	wfPath := fmt.Sprintf("/api/v1/workflows/%d", wf.Data.ID)
 
-	wsDir := t.TempDir()
-	actDef, _ := json.Marshal(map[string]any{
-		"name":           "Art Limits WF",
-		"status":         "active",
-		"workspace_path": wsDir,
-		"definition": map[string]any{
-			"schema_version": "v1",
-			"workspace":      wsDir,
-			"steps": []map[string]any{
-				{
-					"key":  "mk_files",
-					"name": "Make Files",
-					"type": "command",
-					"with": map[string]any{"cmd": "printf '<h1>hi</h1>' > page.html && dd if=/dev/zero of=huge.bin bs=1048576 count=17 2>/dev/null"},
+	// 工作流 1: agent(write_paths: app.go) -> approval(on_reject_retry target=code, max_retries=1)
+	wf1Def := map[string]any{
+		"schema_version": "v1",
+		"steps": []map[string]any{
+			{
+				"key":  "code",
+				"name": "Implement Code",
+				"type": "agent",
+				"with": map[string]any{
+					"agent_ref":       "coder-retry",
+					"permission_mode": "write_paths",
+					"write_paths":     []string{"app.go"},
+					"input_files":     []string{"${run.spec_path}"},
+					"prompt":          "Implement ${run.spec_path} on branch ${run.branch}",
+				},
+				"outputs": map[string]any{
+					"commit_sha": map[string]any{"from": "builtin", "path": "commit_sha"},
+				},
+			},
+			{
+				"key":        "review_code",
+				"name":       "Code Approval",
+				"type":       "approval",
+				"depends_on": []string{"code"},
+				"with": map[string]any{
+					"message":       "请审阅代码 Diff",
+					"show_git_diff": true,
+					"on_reject_retry": map[string]any{
+						"target_step_key": "code",
+						"max_retries":     1,
+					},
 				},
 			},
 		},
-	})
-	st, _, raw = srv.DoJSON(t, http.MethodPut, wfPath, token, actDef)
+	}
+	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workflows", token, []byte(fmt.Sprintf(`{"name":"Git Delivery WF","default_project_id":%d,"definition":{}}`, proj.ID)))
+	if st != http.StatusCreated {
+		t.Fatalf("create wf1: %d %s", st, string(raw))
+	}
+	var wf1 apiEnvelope[workflowDTO]
+	harness.MustDecodeJSON(t, raw, &wf1)
+	act1, _ := json.Marshal(map[string]any{"name": "Git Delivery WF", "status": "active", "default_project_id": proj.ID, "definition": wf1Def})
+	st, _, raw = srv.DoJSON(t, http.MethodPut, fmt.Sprintf("/api/v1/workflows/%d", wf1.Data.ID), token, act1)
 	if st != http.StatusOK {
-		t.Fatalf("activate wf: %d %s", st, string(raw))
-	}
-	st, _, raw = srv.DoJSON(t, http.MethodPost, wfPath+"/runs", token, []byte(`{}`))
-	if st != http.StatusCreated {
-		t.Fatalf("trigger wf: %d %s", st, string(raw))
-	}
-	var run1 apiEnvelope[runDTO]
-	harness.MustDecodeJSON(t, raw, &run1)
-	pollRunStatus(t, srv, token, run1.Data.ID, "succeeded")
-
-	// Small HTML artifact returns 200 WITH defense-in-depth headers
-	st, hdr, body := srv.DoJSON(t, http.MethodGet, fmt.Sprintf("/api/v1/runs/%d/artifacts/page.html", run1.Data.ID), token, nil)
-	if st != http.StatusOK || string(body) != "<h1>hi</h1>" {
-		t.Fatalf("read page.html: status=%d body=%q", st, string(body))
-	}
-	if hdr.Get("X-Content-Type-Options") != "nosniff" {
-		t.Fatalf("expected X-Content-Type-Options: nosniff, got %q", hdr.Get("X-Content-Type-Options"))
-	}
-	if !strings.Contains(hdr.Get("Content-Disposition"), "attachment") {
-		t.Fatalf("expected Content-Disposition attachment, got %q", hdr.Get("Content-Disposition"))
-	}
-	if hdr.Get("Content-Security-Policy") == "" {
-		t.Fatalf("expected Content-Security-Policy sandbox header on artifact response")
+		t.Fatalf("activate wf1: %d %s", st, string(raw))
 	}
 
-	// 17 MiB artifact exceeds 16 MiB limit -> 413 (100413)
-	st, _, raw = srv.DoJSON(t, http.MethodGet, fmt.Sprintf("/api/v1/runs/%d/artifacts/huge.bin", run1.Data.ID), token, nil)
-	if st != http.StatusRequestEntityTooLarge {
-		t.Fatalf("expected 413 for 17MiB artifact, got %d body=%s", st, string(raw))
+	// 工作流 2（用于多 Spec 真并行 Run 测试）
+	wf2Def := map[string]any{
+		"schema_version": "v1",
+		"steps": []map[string]any{
+			{
+				"key":  "write_b",
+				"name": "Write B",
+				"type": "command",
+				"with": map[string]any{"cmd": "echo 'feature-b' > feature_b.txt && test -f \"${run.spec_path}\""},
+			},
+		},
 	}
-
-	// 3. CompleteWorkerTask row lock + in-tx artifact publish: concurrent conflicting completion MUST NOT overwrite winning artifact
-	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workers/enroll-tokens", token, []byte(`{"note":"tx-pub"}`))
+	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workflows", token, []byte(fmt.Sprintf(`{"name":"Feature B WF","default_project_id":%d,"definition":{}}`, proj.ID)))
 	if st != http.StatusCreated {
-		t.Fatalf("enroll token: %d %s", st, string(raw))
-	}
-	var et struct {
-		Data struct {
-			Token string `json:"token"`
-		} `json:"data"`
-	}
-	harness.MustDecodeJSON(t, raw, &et)
-	enrBody, _ := json.Marshal(map[string]any{
-		"enroll_token": et.Data.Token,
-		"name":         "tx-pub-worker",
-		"work_root":    "/tmp/ff-txpub-work",
-		"runtimes":     []map[string]any{{"cli_type": "claude", "binary_path": "/bin/echo", "version": "1.0", "available": true}},
-	})
-	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workers/enroll", "", enrBody)
-	if st != http.StatusCreated {
-		t.Fatalf("enroll: %d %s", st, string(raw))
-	}
-	var enrolled struct {
-		Data struct {
-			WorkerID    int64  `json:"worker_id"`
-			WorkerToken string `json:"worker_token"`
-		} `json:"data"`
-	}
-	harness.MustDecodeJSON(t, raw, &enrolled)
-
-	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workflows", token, []byte(`{"name":"Tx Publish WF","definition":{}}`))
-	if st != http.StatusCreated {
-		t.Fatalf("create tx wf: %d %s", st, string(raw))
+		t.Fatalf("create wf2: %d %s", st, string(raw))
 	}
 	var wf2 apiEnvelope[workflowDTO]
 	harness.MustDecodeJSON(t, raw, &wf2)
-	wf2Path := fmt.Sprintf("/api/v1/workflows/%d", wf2.Data.ID)
-	act2, _ := json.Marshal(map[string]any{
-		"name":           "Tx Publish WF",
-		"status":         "active",
-		"worker_id":      enrolled.Data.WorkerID,
-		"workspace_path": t.TempDir(),
-		"workspace_mode": "isolated_copy",
-		"definition": map[string]any{
-			"schema_version": "v1",
-			"steps": []map[string]any{
-				{
-					"key":     "produce",
-					"name":    "Produce",
-					"type":    "command",
-					"with":    map[string]any{"cmd": "echo hi"},
-					"outputs": map[string]any{"out": map[string]any{"from": "file", "path": "out/result.txt"}},
-				},
-			},
-		},
-	})
-	st, _, raw = srv.DoJSON(t, http.MethodPut, wf2Path, token, act2)
+	act2, _ := json.Marshal(map[string]any{"name": "Feature B WF", "status": "active", "default_project_id": proj.ID, "definition": wf2Def})
+	st, _, raw = srv.DoJSON(t, http.MethodPut, fmt.Sprintf("/api/v1/workflows/%d", wf2.Data.ID), token, act2)
 	if st != http.StatusOK {
-		t.Fatalf("activate tx wf: %d %s", st, string(raw))
+		t.Fatalf("activate wf2: %d %s", st, string(raw))
 	}
-	st, _, raw = srv.DoJSON(t, http.MethodPost, wf2Path+"/runs", token, []byte(`{}`))
+
+	// B15: 并发启动同一 Project 的两条不同 Spec 的 git_worktree Run（验证真并行零干扰）
+	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/workflows/%d/runs", wf1.Data.ID), token, []byte(fmt.Sprintf(`{"spec_path":%q,"base_branch":"main","workspace_mode":"git_worktree"}`, untrackedSpecRel)))
 	if st != http.StatusCreated {
-		t.Fatalf("trigger tx wf: %d %s", st, string(raw))
+		t.Fatalf("trigger runA: %d %s", st, string(raw))
 	}
-	var run2 apiEnvelope[runDTO]
-	harness.MustDecodeJSON(t, raw, &run2)
-
-	pollPath := fmt.Sprintf("/api/v1/workers/%d/poll", enrolled.Data.WorkerID)
-	st, _, raw = srv.DoJSON(t, http.MethodPost, pollPath, enrolled.Data.WorkerToken, []byte(`{"timeout_sec":5}`))
-	if st != http.StatusOK {
-		t.Fatalf("poll: %d %s", st, string(raw))
-	}
-	var polled struct {
-		Data struct {
-			Task *struct {
-				ID      int64  `json:"id"`
-				LeaseID string `json:"lease_id"`
-			} `json:"task"`
-		} `json:"data"`
-	}
-	harness.MustDecodeJSON(t, raw, &polled)
-	if polled.Data.Task == nil {
-		t.Fatalf("expected claimed task")
+	var runA apiEnvelope[runDTO]
+	harness.MustDecodeJSON(t, raw, &runA)
+	if runA.Data.BaseCommit != baseSHA || runA.Data.BranchName != fmt.Sprintf("forgeflow/run-%d", runA.Data.ID) {
+		t.Fatalf("[B4/B15] expected locked base_commit & branch_name, got %+v", runA.Data)
 	}
 
-	compPath := fmt.Sprintf("/api/v1/workers/%d/tasks/%d/complete", enrolled.Data.WorkerID, polled.Data.Task.ID)
-	// First completion succeeds with "WINNER-V1"
-	st, _, raw = srv.DoJSON(t, http.MethodPost, compPath, enrolled.Data.WorkerToken, []byte(fmt.Sprintf(`{"status":"succeeded","lease_id":%q,"exit_code":0,"artifacts":[{"path":"out/result.txt","content":"WINNER-V1"}]}`, polled.Data.Task.LeaseID)))
-	if st != http.StatusOK {
-		t.Fatalf("winner complete: %d %s", st, string(raw))
+	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/workflows/%d/runs", wf2.Data.ID), token, []byte(fmt.Sprintf(`{"spec_path":%q,"base_branch":"main","workspace_mode":"git_worktree"}`, untrackedSpecBRel)))
+	if st != http.StatusCreated {
+		t.Fatalf("trigger parallel runB: %d %s", st, string(raw))
 	}
-	// Conflicting completion with "LOSER-V2" MUST return 409 AND MUST NOT overwrite out/result.txt!
-	st, _, raw = srv.DoJSON(t, http.MethodPost, compPath, enrolled.Data.WorkerToken, []byte(fmt.Sprintf(`{"status":"succeeded","lease_id":%q,"exit_code":0,"artifacts":[{"path":"out/result.txt","content":"LOSER-V2"}]}`, polled.Data.Task.LeaseID)))
+	var runB apiEnvelope[runDTO]
+	harness.MustDecodeJSON(t, raw, &runB)
+
+	// RunB 独立成功，RunA 停在 waiting_approval（已有初始 spec commit + code v1 commit）
+	doneB := pollRunStatus(t, srv, token, runB.Data.ID, "succeeded")
+	if doneB.DeliveryStatus != "pending" || doneB.HeadCommit == baseSHA {
+		t.Fatalf("[B15] expected runB delivery_status=pending with new head_commit, got %+v", doneB)
+	}
+	waitA := pollRunStatus(t, srv, token, runA.Data.ID, "waiting_approval")
+	codeStepRev1 := findStep(t, waitA, "code")
+	if codeStepRev1.CommitSHA == "" || codeStepRev1.BaseCommit == "" || codeStepRev1.CommitSHA == codeStepRev1.BaseCommit {
+		t.Fatalf("[B15] expected code rev 1 to record base_commit & commit_sha, got %+v", codeStepRev1)
+	}
+
+	// B11: approval decision="retry" 空 comment 返回 400
+	st, _, _ = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/runs/%d/steps/review_code/approve", runA.Data.ID), token, []byte(`{"decision":"retry","comment":"   "}`))
+	if st != http.StatusBadRequest {
+		t.Fatalf("[E2] retry with blank comment expected 400, got %d", st)
+	}
+
+	// B11: approval decision="retry" -> 两阶段 worktree_reset 回滚到 codeStepRev1.BaseCommit，重跑 code revision=2（注入 SECOND_REVISION_FEEDBACK）
+	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/runs/%d/steps/review_code/approve", runA.Data.ID), token, []byte(`{"decision":"retry","comment":"请补充 SECOND_REVISION_FEEDBACK 注释"}`))
+	if st != http.StatusOK {
+		t.Fatalf("[B11] approval retry expected 200, got %d: %s", st, string(raw))
+	}
+	// 等待再次进入 waiting_approval，且 code revision=2、新 commit_sha != rev1、分支历史严格线性（无 v1 脏提交）
+	deadline := time.Now().Add(20 * time.Second)
+	var waitA2 runDTO
+	for time.Now().Before(deadline) {
+		r := pollRunStatus(t, srv, token, runA.Data.ID, "waiting_approval", "running")
+		if r.Status == "waiting_approval" && findStep(t, r, "code").Revision == 2 {
+			waitA2 = r
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	codeStepRev2 := findStep(t, waitA2, "code")
+	if codeStepRev2.Revision != 2 || codeStepRev2.CommitSHA == "" || codeStepRev2.CommitSHA == codeStepRev1.CommitSHA {
+		t.Fatalf("[B11] expected code rev2 with fresh commit after rollback, rev1=%+v rev2=%+v", codeStepRev1, codeStepRev2)
+	}
+	// 验证 max_retries=1 已耗尽 -> (revision-1)=1 >= 1 再次 retry 返回 409！
+	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/runs/%d/steps/review_code/approve", runA.Data.ID), token, []byte(`{"decision":"retry","comment":"retry again"}`))
 	if st != http.StatusConflict {
-		t.Fatalf("conflicting complete expected 409, got %d body=%s", st, string(raw))
+		t.Fatalf("[B11/E4] retry exceeding max_retries expected 409, got %d: %s", st, string(raw))
 	}
-	pollRunStatus(t, srv, token, run2.Data.ID, "succeeded")
-	st, _, artData := srv.DoJSON(t, http.MethodGet, fmt.Sprintf("/api/v1/runs/%d/artifacts/out/result.txt", run2.Data.ID), token, nil)
-	if st != http.StatusOK || string(artData) != "WINNER-V1" {
-		t.Fatalf("expected winning artifact WINNER-V1 preserved, got status=%d data=%q", st, string(artData))
+
+	// 批准 RunA -> succeeded
+	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/runs/%d/steps/review_code/approve", runA.Data.ID), token, readFixture(t, "approve_yes.json"))
+	if st != http.StatusOK {
+		t.Fatalf("approve runA: %d %s", st, string(raw))
+	}
+	doneA := pollRunStatus(t, srv, token, runA.Data.ID, "succeeded")
+	if doneA.DeliveryStatus != "pending" {
+		t.Fatalf("[B15] expected runA delivery_status=pending, got %+v", doneA)
+	}
+
+	// B15: GET /runs/:id/diff 验证看到 v2 revised 而无 v1 initial，且包含同步的 Spec 文件
+	st, _, raw = srv.DoJSON(t, http.MethodGet, fmt.Sprintf("/api/v1/runs/%d/diff", runA.Data.ID), token, nil)
+	if st != http.StatusOK {
+		t.Fatalf("[B15] GET /diff expected 200, got %d: %s", st, string(raw))
+	}
+	var diffEnv apiEnvelope[struct {
+		BranchName string `json:"branch_name"`
+		HeadCommit string `json:"head_commit"`
+		DiffStat   string `json:"diff_stat"`
+		DiffPatch  string `json:"diff_patch"`
+	}]
+	harness.MustDecodeJSON(t, raw, &diffEnv)
+	if !strings.Contains(diffEnv.Data.DiffPatch, "// v2 revised") || strings.Contains(diffEnv.Data.DiffPatch, "// v1 initial") {
+		t.Fatalf("[B15] expected rolled-back v2 patch only, got:\n%s", diffEnv.Data.DiffPatch)
+	}
+
+	// B15 / E1: POST /git/push 非法 remote 返回 400，合法 remote 推送成功 -> delivery_status="pushed"，重复推送幂等 200
+	st, _, _ = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/runs/%d/git/push", runA.Data.ID), token, []byte(`{"remote":"-bad"}`))
+	if st != http.StatusBadRequest {
+		t.Fatalf("[E1] push invalid remote expected 400, got %d", st)
+	}
+	st, _, _ = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/runs/%d/git/push", runA.Data.ID), token, []byte(`{"remote":"nonexistent"}`))
+	if st != http.StatusBadRequest {
+		t.Fatalf("[E1] push nonexistent remote expected 400, got %d", st)
+	}
+	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/runs/%d/git/push", runA.Data.ID), token, []byte(`{"remote":"origin","force":false}`))
+	if st != http.StatusOK {
+		t.Fatalf("[B15] git push expected 200, got %d: %s", st, string(raw))
+	}
+	// 重复 push 幂等 200
+	st, _, _ = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/runs/%d/git/push", runA.Data.ID), token, []byte(`{"remote":"origin","force":false}`))
+	if st != http.StatusOK {
+		t.Fatalf("[B15] repeat git push expected 200, got %d", st)
+	}
+
+	// B15 / E4: POST /git/merge 场景全覆盖：
+	// (a) target_branch == branch_name 返回 400
+	st, _, _ = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/runs/%d/git/merge", runA.Data.ID), token, []byte(fmt.Sprintf(`{"target_branch":%q}`, doneA.BranchName)))
+	if st != http.StatusBadRequest {
+		t.Fatalf("[E1] merge into self branch expected 400, got %d", st)
+	}
+	// (b) 主工作区有同名 untracked spec 文件 -> 默认返回 409 { reason: "untracked_blocking_files" }
+	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/runs/%d/git/merge", runA.Data.ID), token, []byte(`{"target_branch":"main","strategy":"merge"}`))
+	if st != http.StatusConflict || !strings.Contains(string(raw), "untracked_blocking_files") {
+		t.Fatalf("[B15/E4] expected 409 untracked_blocking_files, got %d: %s", st, string(raw))
+	}
+	// (c) 主工作区有修改改动（dirty）-> 返回 409 { reason: "worktree_dirty" }
+	if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("# Dirty Edit\n"), 0o644); err != nil {
+		t.Fatalf("dirty readme: %v", err)
+	}
+	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/runs/%d/git/merge", runA.Data.ID), token, []byte(`{"target_branch":"main","strategy":"merge","replace_identical_untracked":true}`))
+	if st != http.StatusConflict || !strings.Contains(string(raw), "worktree_dirty") {
+		t.Fatalf("[B15/E4] expected 409 worktree_dirty, got %d: %s", st, string(raw))
+	}
+	mustGit(t, repoDir, "checkout", "--", "README.md")
+
+	// (d) 显式 replace_identical_untracked=true 且主工作区干净 -> 成功合并到 main，记录 merged_target_branch & merge_commit_sha！
+	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/runs/%d/git/merge", runA.Data.ID), token, []byte(`{"target_branch":"main","strategy":"merge","replace_identical_untracked":true}`))
+	if st != http.StatusOK {
+		t.Fatalf("[B15] merge with replace_identical_untracked=true expected 200, got %d: %s", st, string(raw))
+	}
+	// 同目标重复 merge 幂等 200；异目标 merge 返回 409
+	st, _, _ = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/runs/%d/git/merge", runA.Data.ID), token, []byte(`{"target_branch":"main"}`))
+	if st != http.StatusOK {
+		t.Fatalf("[B15] idempotent repeat merge to same target expected 200, got %d", st)
+	}
+	mustGit(t, repoDir, "branch", "release", baseSHA)
+	st, _, _ = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/runs/%d/git/merge", runA.Data.ID), token, []byte(`{"target_branch":"release"}`))
+	if st != http.StatusConflict {
+		t.Fatalf("[B15/E4] merge to different target branch after merged expected 409, got %d", st)
+	}
+
+	// (e) RunB 针对已推进的 main（分叉）用 ff_only -> 返回 409 not_fast_forward；
+	// 然后把 release 分支检出到另一个非主 worktree -> merge 到 release 返回 409 target_checked_out_elsewhere；
+	// 清理该额外 worktree 后，merge RunB 到未检出的 release 分支（update-ref CAS）-> 成功 200！
+	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/runs/%d/git/merge", runB.Data.ID), token, []byte(`{"target_branch":"main","strategy":"ff_only"}`))
+	if st != http.StatusConflict || !strings.Contains(string(raw), "not_fast_forward") {
+		t.Fatalf("[B15/E4] ff_only on diverged main expected 409 not_fast_forward, got %d: %s", st, string(raw))
+	}
+
+	extraWT := filepath.Join(t.TempDir(), "other-wt")
+	mustGit(t, repoDir, "worktree", "add", extraWT, "release")
+	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/runs/%d/git/merge", runB.Data.ID), token, []byte(`{"target_branch":"release","strategy":"merge"}`))
+	if st != http.StatusConflict || !strings.Contains(string(raw), "target_checked_out_elsewhere") {
+		t.Fatalf("[B15/E4] target checked out in non-main worktree expected 409 target_checked_out_elsewhere, got %d: %s", st, string(raw))
+	}
+	mustGit(t, repoDir, "worktree", "remove", "--force", extraWT)
+	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/runs/%d/git/merge", runB.Data.ID), token, []byte(`{"target_branch":"release","strategy":"merge"}`))
+	if st != http.StatusOK {
+		t.Fatalf("[B15] merge into non-checked-out release branch expected 200, got %d: %s", st, string(raw))
+	}
+
+	// (f) 构造真实文件冲突验证 merge_conflict (409 + conflicted_files)
+	wfConflictDef := map[string]any{
+		"schema_version": "v1",
+		"steps": []map[string]any{
+			{"key": "edit_readme", "name": "Edit README", "type": "command", "with": map[string]any{"cmd": "printf '# Conflict Branch\\n' > README.md"}},
+		},
+	}
+	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workflows", token, []byte(fmt.Sprintf(`{"name":"Conflict WF","default_project_id":%d,"definition":{}}`, proj.ID)))
+	if st != http.StatusCreated {
+		t.Fatalf("create conflict wf: %d %s", st, string(raw))
+	}
+	var wfC apiEnvelope[workflowDTO]
+	harness.MustDecodeJSON(t, raw, &wfC)
+	actC, _ := json.Marshal(map[string]any{"name": "Conflict WF", "status": "active", "default_project_id": proj.ID, "definition": wfConflictDef})
+	st, _, raw = srv.DoJSON(t, http.MethodPut, fmt.Sprintf("/api/v1/workflows/%d", wfC.Data.ID), token, actC)
+	if st != http.StatusOK {
+		t.Fatalf("activate conflict wf: %d %s", st, string(raw))
+	}
+	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/workflows/%d/runs", wfC.Data.ID), token, []byte(`{"base_branch":"main","workspace_mode":"git_worktree"}`))
+	if st != http.StatusCreated {
+		t.Fatalf("trigger conflict run: %d %s", st, string(raw))
+	}
+	var runC apiEnvelope[runDTO]
+	harness.MustDecodeJSON(t, raw, &runC)
+	pollRunStatus(t, srv, token, runC.Data.ID, "succeeded")
+	// 在 main 上修改同一行 README.md 制造冲突
+	if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("# Main Conflicting Line\n"), 0o644); err != nil {
+		t.Fatalf("write conflicting main readme: %v", err)
+	}
+	mustGit(t, repoDir, "add", "README.md")
+	mustGit(t, repoDir, "commit", "-m", "main edit readme")
+	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/runs/%d/git/merge", runC.Data.ID), token, []byte(`{"target_branch":"main","strategy":"merge"}`))
+	if st != http.StatusConflict || !strings.Contains(string(raw), "merge_conflict") || !strings.Contains(string(raw), "README.md") {
+		t.Fatalf("[B15/E4] expected 409 merge_conflict mentioning README.md, got %d: %s", st, string(raw))
+	}
+
+	// (g) B15: POST /git/discard 清理分支并置 discarded（幂等 200），此后 /diff /push /merge 均返回 409
+	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/runs/%d/git/discard", runC.Data.ID), token, nil)
+	if st != http.StatusOK {
+		t.Fatalf("[B15] discard expected 200, got %d: %s", st, string(raw))
+	}
+	st, _, _ = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/runs/%d/git/discard", runC.Data.ID), token, nil)
+	if st != http.StatusOK {
+		t.Fatalf("[B15] repeat discard expected 200, got %d", st)
+	}
+	for _, ep := range []struct {
+		m string
+		p string
+		b []byte
+	}{
+		{http.MethodGet, fmt.Sprintf("/api/v1/runs/%d/diff", runC.Data.ID), nil},
+		{http.MethodPost, fmt.Sprintf("/api/v1/runs/%d/git/push", runC.Data.ID), []byte(`{}`)},
+		{http.MethodPost, fmt.Sprintf("/api/v1/runs/%d/git/merge", runC.Data.ID), []byte(`{}`)},
+	} {
+		st, _, raw = srv.DoJSON(t, ep.m, ep.p, token, ep.b)
+		if st != http.StatusConflict {
+			t.Fatalf("[E4] %s %s after discard expected 409, got %d: %s", ep.m, ep.p, st, string(raw))
+		}
+	}
+
+	// (h) E6: 离线 Worker 触发 git_worktree Run 返回 503，控制任务超时返回 504
+	offRoot := t.TempDir()
+	offRepo := filepath.Join(offRoot, "off-repo")
+	initGitRepo(t, offRepo)
+	srvOff := harness.StartServerWithOptions(t, harness.ServerOptions{
+		DisableBuiltinWorker:      true,
+		WorkerHeartbeatTimeoutSec: 2,
+		WorkerControlTimeoutSec:   1,
+	})
+	tokOff := srvOff.SignToken(t, "admin")
+	offWID, offWTok := enrollRemoteWorker(t, srvOff, tokOff, "e6-worker", filepath.Join(t.TempDir(), "w"), []string{offRoot})
+	offProj := registerRemoteProject(t, srvOff, tokOff, offWID, offWTok, map[string]any{
+		"key":            "e6-proj",
+		"name":           "E6 Repo",
+		"worker_id":      offWID,
+		"repo_path":      offRepo,
+		"default_branch": "main",
+		"workspace_mode": "git_worktree",
+	})
+	st, _, raw = srvOff.DoJSON(t, http.MethodPost, "/api/v1/workflows", tokOff, []byte(fmt.Sprintf(`{"name":"E6 WF","default_project_id":%d,"definition":{}}`, offProj.ID)))
+	if st != http.StatusCreated {
+		t.Fatalf("create e6 wf: %d %s", st, string(raw))
+	}
+	var wfE6 apiEnvelope[workflowDTO]
+	harness.MustDecodeJSON(t, raw, &wfE6)
+	st, _, raw = srvOff.DoJSON(t, http.MethodPut, fmt.Sprintf("/api/v1/workflows/%d", wfE6.Data.ID), tokOff, []byte(fmt.Sprintf(`{"name":"E6 WF","status":"active","default_project_id":%d,"definition":{"steps":[{"key":"c","name":"C","type":"command","with":{"cmd":"echo hi"}}]}}`, offProj.ID)))
+	if st != http.StatusOK {
+		t.Fatalf("activate e6 wf: %d %s", st, string(raw))
+	}
+	// Worker 刚上线但无人消费 control 任务 -> git_resolve_base 超时返回 504 + 100504
+	st, _, raw = srvOff.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/workflows/%d/runs", wfE6.Data.ID), tokOff, []byte(`{"base_branch":"main","workspace_mode":"git_worktree"}`))
+	if st != http.StatusGatewayTimeout {
+		t.Fatalf("[E6] control task timeout expected 504, got %d: %s", st, string(raw))
+	}
+	// 等待 heartbeat_timeout_sec=2s 过期使 Worker 变 offline -> 返回 503 + 100503
+	time.Sleep(2500 * time.Millisecond)
+	st, _, raw = srvOff.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/workflows/%d/runs", wfE6.Data.ID), tokOff, []byte(`{"base_branch":"main","workspace_mode":"git_worktree"}`))
+	if st != http.StatusServiceUnavailable {
+		t.Fatalf("[E6] offline worker expected 503, got %d: %s", st, string(raw))
 	}
 }

@@ -18,12 +18,10 @@ import {
   CheckCircle2,
   CheckSquare,
   Code2,
-  Cpu,
+  FolderGit2,
   LayoutGrid,
-  MessageSquare,
   Play,
   Save,
-  Server,
   Settings2,
   Sparkles,
   Terminal,
@@ -34,28 +32,18 @@ import { api, ApiError } from '../api/client'
 import { GlobalSettingsModal } from '../components/GlobalSettingsModal'
 import { StatusBadge } from '../components/StatusBadge'
 import { StepInspector } from '../components/StepInspector'
+import { TriggerRunModal } from '../components/TriggerRunModal'
 import { WorkflowStepNode } from '../components/WorkflowStepNode'
-import type {
-  AgentDTO,
-  AssistantDTO,
-  ModelConfig,
-  StepDef,
-  StepType,
-  WorkerDTO,
-  WorkflowDTO,
-  WorkflowStatus,
-  WorkspaceMode,
-} from '../types/workflow'
+import type { AgentDTO, ProjectDTO, StepDef, StepType, WorkflowDTO, WorkflowStatus } from '../types/workflow'
 import {
-  AI_DEV_WORKFLOW_TEMPLATE,
   autoLayoutNodes,
-  buildRejectEdges,
+  buildAIDevWorkflowTemplate,
+  buildRetryEdges,
   cloneStepForDuplicate,
   createDefaultStep,
   createStepFromAgent,
-  createStepFromAssistant,
   definitionToGraph,
-  detectParallelHarnessWarnings,
+  detectWorkflowWarnings,
   graphToDefinition,
   STEP_TYPE_META,
   wouldCreateCycle,
@@ -64,10 +52,8 @@ import {
 
 const nodeTypes = { workflowStep: WorkflowStepNode }
 
-const PALETTE: Array<{ type: StepType; icon: typeof MessageSquare }> = [
-  { type: 'chat', icon: MessageSquare },
+const PALETTE: Array<{ type: StepType; icon: typeof Bot }> = [
   { type: 'agent', icon: Bot },
-  { type: 'harness', icon: Cpu },
   { type: 'command', icon: Terminal },
   { type: 'approval', icon: CheckSquare },
 ]
@@ -83,16 +69,11 @@ function EditorCanvas() {
   const [wfDesc, setWfDesc] = useState('')
   const [wfStatus, setWfStatus] = useState<WorkflowStatus>('draft')
 
-  const [workspace, setWorkspace] = useState('')
-  const [workerId, setWorkerId] = useState<number | null>(null)
-  const [workspacePath, setWorkspacePath] = useState('')
-  const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>('isolated_copy')
-  const [models, setModels] = useState<Record<string, ModelConfig>>({})
+  const [defaultProjectId, setDefaultProjectId] = useState<number | null>(null)
   const [params, setParams] = useState<Record<string, unknown>>({})
   const [topOutputs, setTopOutputs] = useState<Record<string, string>>({})
   const [customAgents, setCustomAgents] = useState<AgentDTO[]>([])
-  const [assistants, setAssistants] = useState<AssistantDTO[]>([])
-  const [workers, setWorkers] = useState<WorkerDTO[]>([])
+  const [projects, setProjects] = useState<ProjectDTO[]>([])
 
   const [nodes, setNodes, onNodesChange] = useNodesState<FlowNode>([])
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>([])
@@ -106,7 +87,6 @@ function EditorCanvas() {
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [jsonModalOpen, setJsonModalOpen] = useState(false)
   const [runModalOpen, setRunModalOpen] = useState(false)
-  const [runParamsText, setRunParamsText] = useState('{}')
 
   useEffect(() => {
     if (!id) return
@@ -115,29 +95,22 @@ function EditorCanvas() {
     Promise.all([
       api.getWorkflow(Number(id)),
       api.listAllAgents().catch(() => ({ items: [], total: 0 })),
-      api.listAllAssistants().catch(() => ({ items: [], total: 0 })),
-      api.listAllWorkers().catch(() => ({ items: [], total: 0 })),
+      api.listProjects().catch(() => ({ items: [], total: 0 })),
     ])
-      .then(([wf, agentRes, assistantRes, workerRes]) => {
+      .then(([wf, agentRes, projRes]) => {
         if (!active) return
         setCustomAgents(agentRes.items || [])
-        setAssistants(assistantRes.items || [])
-        setWorkers(workerRes.items || [])
+        setProjects(projRes.items || [])
         setWorkflow(wf)
         setWfName(wf.name)
         setWfDesc(wf.description || '')
         setWfStatus(wf.status)
-        setWorkerId(wf.worker_id ?? null)
-        setWorkspacePath(wf.workspace_path || wf.definition?.workspace || '')
-        setWorkspaceMode(wf.workspace_mode || 'isolated_copy')
-        setWorkspace(wf.definition?.workspace || '')
-        setModels(wf.definition?.models || {})
+        setDefaultProjectId(wf.default_project_id ?? null)
         setParams(wf.definition?.params || {})
         setTopOutputs(wf.definition?.outputs || {})
         const g = definitionToGraph(wf.definition)
         setNodes(g.nodes)
         setEdges(g.edges)
-        setRunParamsText(JSON.stringify(wf.definition?.params || {}, null, 2))
         setTimeout(() => void fitView({ padding: 0.2 }), 50)
       })
       .catch((err) => {
@@ -152,7 +125,7 @@ function EditorCanvas() {
     }
   }, [id, setNodes, setEdges, fitView])
 
-  const warnings = useMemo(() => detectParallelHarnessWarnings(nodes, edges), [nodes, edges])
+  const warnings = useMemo(() => detectWorkflowWarnings(nodes, edges, customAgents), [nodes, edges, customAgents])
 
   const decoratedNodes = useMemo(
     () =>
@@ -173,9 +146,9 @@ function EditorCanvas() {
     [decoratedNodes, selectedId],
   )
 
-  const syncRejectEdges = useCallback(
+  const syncRetryEdges = useCallback(
     (nextNodes: FlowNode[]) => {
-      setEdges((eds) => [...eds.filter((e) => !e.data?.isRejectEdge), ...buildRejectEdges(nextNodes)])
+      setEdges((eds) => [...eds.filter((e) => !e.data?.isRetryEdge), ...buildRetryEdges(nextNodes)])
     },
     [setEdges],
   )
@@ -208,29 +181,11 @@ function EditorCanvas() {
     (type: StepType, position: { x: number; y: number }) => {
       const existingKeys = new Set(nodes.map((n) => n.id))
       let idx = nodes.length + 1
-      let step = createDefaultStep(type, idx, Object.keys(models)[0])
+      let step = createDefaultStep(type, idx, customAgents[0])
       while (existingKeys.has(step.key)) {
         idx++
-        step = createDefaultStep(type, idx, Object.keys(models)[0])
+        step = createDefaultStep(type, idx, customAgents[0])
       }
-      const newNode: FlowNode = {
-        id: step.key,
-        type: 'workflowStep',
-        position,
-        data: { step },
-      }
-      const nextNodes = [...nodes, newNode]
-      setNodes(nextNodes)
-      setSelectedId(newNode.id)
-      setNotice(null)
-    },
-    [nodes, models, setNodes],
-  )
-
-  const addCustomAgentAtPosition = useCallback(
-    (agent: AgentDTO, position: { x: number; y: number }) => {
-      const existingKeys = new Set(nodes.map((n) => n.id))
-      const step = createStepFromAgent(agent, existingKeys)
       const newNode: FlowNode = {
         id: step.key,
         type: 'workflowStep',
@@ -241,13 +196,13 @@ function EditorCanvas() {
       setSelectedId(newNode.id)
       setNotice(null)
     },
-    [nodes, setNodes],
+    [nodes, customAgents, setNodes],
   )
 
-  const addAssistantAtPosition = useCallback(
-    (assistant: AssistantDTO, position: { x: number; y: number }) => {
+  const addCustomAgentAtPosition = useCallback(
+    (agent: AgentDTO, position: { x: number; y: number }) => {
       const existingKeys = new Set(nodes.map((n) => n.id))
-      const step = createStepFromAssistant(assistant, existingKeys)
+      const step = createStepFromAgent(agent, existingKeys)
       const newNode: FlowNode = {
         id: step.key,
         type: 'workflowStep',
@@ -270,7 +225,7 @@ function EditorCanvas() {
       const newNode: FlowNode = {
         id: clonedStep.key,
         type: 'workflowStep',
-        position: { x: source.position.x + 50, y: source.position.y + 110 },
+        position: { x: source.position.x + 50, y: source.position.y + 115 },
         data: { step: clonedStep },
       }
       setNodes((prev) => [...prev, newNode])
@@ -290,11 +245,6 @@ function EditorCanvas() {
     e.dataTransfer.effectAllowed = 'move'
   }
 
-  const onDragStartAssistant = (e: DragEvent, assistantKey: string) => {
-    e.dataTransfer.setData('application/forgeflow-assistant', assistantKey)
-    e.dataTransfer.effectAllowed = 'move'
-  }
-
   const onDragOver = useCallback((e: DragEvent) => {
     e.preventDefault()
     e.dataTransfer.dropEffect = 'move'
@@ -310,17 +260,11 @@ function EditorCanvas() {
         if (agent) addCustomAgentAtPosition(agent, pos)
         return
       }
-      const asstKey = e.dataTransfer.getData('application/forgeflow-assistant')
-      if (asstKey) {
-        const asst = assistants.find((a) => a.key === asstKey)
-        if (asst) addAssistantAtPosition(asst, pos)
-        return
-      }
       const type = e.dataTransfer.getData('application/forgeflow-step') as StepType
       if (!type || !STEP_TYPE_META[type]) return
       addNodeAtPosition(type, pos)
     },
-    [screenToFlowPosition, addNodeAtPosition, customAgents, addCustomAgentAtPosition, assistants, addAssistantAtPosition],
+    [screenToFlowPosition, addNodeAtPosition, customAgents, addCustomAgentAtPosition],
   )
 
   const handleUpdateStep = useCallback(
@@ -336,22 +280,22 @@ function EditorCanvas() {
       if (nextStep.key !== oldKey) {
         setEdges((eds) =>
           eds
-            .filter((e) => !e.data?.isRejectEdge)
+            .filter((e) => !e.data?.isRetryEdge)
             .map((e) => ({
               ...e,
               id: `${e.source === oldKey ? nextStep.key : e.source}->${e.target === oldKey ? nextStep.key : e.target}`,
               source: e.source === oldKey ? nextStep.key : e.source,
               target: e.target === oldKey ? nextStep.key : e.target,
             }))
-            .concat(buildRejectEdges(nextNodes)),
+            .concat(buildRetryEdges(nextNodes)),
         )
         setSelectedId(nextStep.key)
       } else {
-        syncRejectEdges(nextNodes)
+        syncRetryEdges(nextNodes)
       }
       setErrorStepKey(null)
     },
-    [nodes, setNodes, setEdges, syncRejectEdges],
+    [nodes, setNodes, setEdges, syncRetryEdges],
   )
 
   const handleDeleteNode = useCallback(
@@ -360,8 +304,8 @@ function EditorCanvas() {
       setNodes(nextNodes)
       setEdges((eds) =>
         eds
-          .filter((e) => !e.data?.isRejectEdge && e.source !== key && e.target !== key)
-          .concat(buildRejectEdges(nextNodes)),
+          .filter((e) => !e.data?.isRetryEdge && e.source !== key && e.target !== key)
+          .concat(buildRetryEdges(nextNodes)),
       )
       if (selectedId === key) setSelectedId(null)
     },
@@ -375,14 +319,20 @@ function EditorCanvas() {
   }
 
   const handleLoadAITemplate = () => {
-    setModels(structuredClone(AI_DEV_WORKFLOW_TEMPLATE.models || {}))
-    setParams(structuredClone(AI_DEV_WORKFLOW_TEMPLATE.params || {}))
-    setTopOutputs(structuredClone(AI_DEV_WORKFLOW_TEMPLATE.outputs || {}))
-    const g = definitionToGraph(AI_DEV_WORKFLOW_TEMPLATE)
+    const writableAgent = customAgents.find((a) => a.permission_mode !== 'readonly') || customAgents[0]
+    const tpl = buildAIDevWorkflowTemplate(writableAgent?.key || '')
+    setParams(structuredClone(tpl.params || {}))
+    setTopOutputs(structuredClone(tpl.outputs || {}))
+    const g = definitionToGraph(tpl)
     setNodes(g.nodes)
     setEdges(g.edges)
     setSelectedId(null)
-    setNotice({ type: 'ok', text: '已载入完整 6 节点 AI 研发交付流模板（直接读取仓库 Spec，可继续拖拽修改）' })
+    setNotice({
+      type: 'ok',
+      text: writableAgent
+        ? `已载入 6 节点 AI 研发交付流模板（自动绑定 CLI Agent: ${writableAgent.name}）`
+        : '已载入 6 节点 AI 研发交付流模板（请先创建并绑定一个 CLI Agent 后再发布）',
+    })
     setTimeout(() => void fitView({ padding: 0.15 }), 50)
   }
 
@@ -390,12 +340,10 @@ function EditorCanvas() {
     () =>
       graphToDefinition(nodes, edges, {
         schema_version: 'v1',
-        workspace,
         params,
-        models,
         outputs: topOutputs,
       }),
-    [nodes, edges, workspace, params, models, topOutputs],
+    [nodes, edges, params, topOutputs],
   )
 
   const handleSave = async (targetStatus: WorkflowStatus) => {
@@ -409,14 +357,12 @@ function EditorCanvas() {
         description: wfDesc.trim(),
         status: targetStatus,
         definition: currentDefinition,
-        worker_id: workerId,
-        workspace_path: workspacePath.trim(),
-        workspace_mode: workspaceMode,
+        default_project_id: defaultProjectId,
         expected_version: workflow.version,
       })
       setWorkflow(updated)
       setWfStatus(updated.status)
-      setRunParamsText(JSON.stringify(updated.definition?.params || {}, null, 2))
+      setDefaultProjectId(updated.default_project_id ?? null)
       setNotice({
         type: 'ok',
         text: targetStatus === 'active' ? `已发布上线（v${updated.version}）` : `草稿已保存（v${updated.version}）`,
@@ -429,7 +375,6 @@ function EditorCanvas() {
             ? err.message
             : '保存失败'
       setNotice({ type: 'err', text: msg })
-      // 若后端报错指出 steps[i]，自动定位并高亮对应节点
       const m = msg.match(/definition\.steps\[(\d+)\]/)
       if (m) {
         const idx = Number(m[1])
@@ -443,33 +388,11 @@ function EditorCanvas() {
     }
   }
 
-  const handleTriggerRun = async () => {
-    if (!workflow) return
-    try {
-      const parsedParams = runParamsText.trim() ? (JSON.parse(runParamsText) as Record<string, unknown>) : {}
-      const run = await api.createRun(workflow.id, {
-        trigger_type: 'manual',
-        params: parsedParams,
-        expected_version: workflow.version,
-      })
-      setRunModalOpen(false)
-      navigate(`/runs/${run.id}`)
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 409) {
-        setRunModalOpen(false)
-        setNotice({
-          type: 'err',
-          text: `工作流版本已变更（${err.message}），请刷新页面确认最新版本号后再触发。`,
-        })
-        return
-      }
-      setNotice({ type: 'err', text: err instanceof Error ? err.message : '触发运行失败' })
-    }
-  }
-
   if (loading) {
     return <div className="flex h-full items-center justify-center text-sm text-slate-500">正在加载工作流画布...</div>
   }
+
+  const defaultProj = defaultProjectId ? projects.find((p) => p.id === defaultProjectId) : undefined
 
   return (
     <div className="flex h-full flex-col">
@@ -515,8 +438,8 @@ function EditorCanvas() {
             onClick={() => setSettingsOpen(true)}
             className="inline-flex items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50/70 px-2.5 py-1.5 text-xs font-medium text-indigo-700 hover:bg-indigo-100"
           >
-            <Server className="h-3.5 w-3.5" />
-            {workerId ? `节点: ${workers.find((w) => w.id === workerId)?.name || `#${workerId}`}` : '未绑定执行节点'}
+            <FolderGit2 className="h-3.5 w-3.5" />
+            {defaultProj ? `默认项目: ${defaultProj.name}` : '未设默认项目'}
           </button>
           <button
             type="button"
@@ -579,7 +502,7 @@ function EditorCanvas() {
 
       {/* 三栏主编辑区 */}
       <div className="flex min-h-0 flex-1">
-        {/* 左侧拖拽节点库（自定义 Agent + 基础节点，均支持重复拖入） */}
+        {/* 左侧拖拽节点库（独立 CLI Agents + 3 种基础节点） */}
         <aside className="flex w-64 shrink-0 flex-col overflow-y-auto border-r border-slate-200 bg-white p-3.5">
           <div className="mb-4">
             <div className="mb-2 flex items-center justify-between">
@@ -605,7 +528,10 @@ function EditorCanvas() {
                     draggable
                     onDragStart={(e) => onDragStartAgent(e, a.key)}
                     onClick={() =>
-                      addCustomAgentAtPosition(a, { x: 120 + nodes.length * 40, y: 100 + (nodes.length % 3) * 110 })
+                      addCustomAgentAtPosition(a, {
+                        x: 80 + (nodes.length % 3) * 280,
+                        y: 80 + Math.floor(nodes.length / 3) * 145,
+                      })
                     }
                     className="cursor-grab rounded-xl border border-teal-200 bg-teal-50/40 p-2.5 transition hover:border-teal-400 hover:bg-teal-50 active:cursor-grabbing"
                   >
@@ -619,53 +545,7 @@ function EditorCanvas() {
                       </span>
                     </div>
                     <div className="mt-1 truncate text-[10px] text-slate-500">
-                      {a.pinned_worker_id ? `限定节点: ${a.pinned_worker_name || `#${a.pinned_worker_id}`}` : '跨节点复用'} · {a.skill_keys?.length || 0} Skills
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-
-          <div className="mb-4 border-t border-slate-100 pt-3">
-            <div className="mb-2 flex items-center justify-between">
-              <h2 className="text-xs font-bold uppercase tracking-wide text-purple-700">平台 AI 小助手</h2>
-              <Link to="/assistants" className="text-[11px] font-medium text-purple-700 hover:underline">
-                管理
-              </Link>
-            </div>
-            {assistants.length === 0 ? (
-              <div className="rounded-lg border border-dashed border-slate-300 bg-slate-50 p-2.5 text-center text-[11px] text-slate-500">
-                暂无 AI 小助手
-                <div className="mt-1">
-                  <Link to="/assistants" className="font-medium text-purple-700 hover:underline">
-                    前往 AI 小助手创建 →
-                  </Link>
-                </div>
-              </div>
-            ) : (
-              <div className="space-y-2">
-                {assistants.map((asst) => (
-                  <div
-                    key={asst.key}
-                    draggable
-                    onDragStart={(e) => onDragStartAssistant(e, asst.key)}
-                    onClick={() =>
-                      addAssistantAtPosition(asst, { x: 120 + nodes.length * 40, y: 120 + (nodes.length % 3) * 110 })
-                    }
-                    className="cursor-grab rounded-xl border border-purple-200 bg-purple-50/40 p-2.5 transition hover:border-purple-400 hover:bg-purple-50 active:cursor-grabbing"
-                  >
-                    <div className="flex items-center justify-between gap-1.5">
-                      <div className="flex min-w-0 items-center gap-1.5">
-                        <Sparkles className="h-3.5 w-3.5 shrink-0 text-purple-600" />
-                        <span className="truncate text-xs font-semibold text-slate-900">{asst.name}</span>
-                      </div>
-                      <span className="shrink-0 rounded bg-white px-1.5 py-0.5 font-mono text-[10px] text-purple-700">
-                        chat
-                      </span>
-                    </div>
-                    <div className="mt-1 truncate font-mono text-[10px] text-slate-500">
-                      {asst.provider}/{asst.model}
+                      {a.permission_mode} · {a.pinned_worker_id ? a.pinned_worker_name || `#${a.pinned_worker_id}` : '跨节点复用'}
                     </div>
                   </div>
                 ))}
@@ -674,8 +554,8 @@ function EditorCanvas() {
           </div>
 
           <div className="mb-2 border-t border-slate-100 pt-3">
-            <h2 className="text-xs font-bold uppercase tracking-wide text-slate-500">基础流程节点</h2>
-            <p className="mt-0.5 text-[11px] text-slate-400">同类/同名节点与 Agent 均可重复拖入任意多次</p>
+            <h2 className="text-xs font-bold uppercase tracking-wide text-slate-500">基础流程节点（3 类）</h2>
+            <p className="mt-0.5 text-[11px] text-slate-400">写步骤保持线性；只读 Agent 可自由并行</p>
           </div>
           <div className="space-y-2">
             {PALETTE.map(({ type, icon: Icon }) => {
@@ -685,7 +565,12 @@ function EditorCanvas() {
                   key={type}
                   draggable
                   onDragStart={(e) => onDragStart(e, type)}
-                  onClick={() => addNodeAtPosition(type, { x: 120 + nodes.length * 40, y: 120 + (nodes.length % 3) * 110 })}
+                  onClick={() =>
+                    addNodeAtPosition(type, {
+                      x: 80 + (nodes.length % 3) * 280,
+                      y: 80 + Math.floor(nodes.length / 3) * 145,
+                    })
+                  }
                   className="cursor-grab rounded-xl border border-slate-200 bg-slate-50/80 p-2.5 transition hover:border-indigo-300 hover:bg-indigo-50/40 active:cursor-grabbing"
                 >
                   <div className="flex items-center gap-2">
@@ -728,9 +613,7 @@ function EditorCanvas() {
             node={selectedNode}
             allNodes={decoratedNodes}
             edges={edges}
-            models={models}
             agents={customAgents}
-            assistants={assistants}
             paramKeys={Object.keys(params)}
             warningText={warnings[selectedNode.id]}
             onUpdateStep={handleUpdateStep}
@@ -740,7 +623,7 @@ function EditorCanvas() {
         ) : (
           <aside className="flex w-72 shrink-0 flex-col items-center justify-center border-l border-slate-200 bg-white p-6 text-center text-xs text-slate-400">
             <p className="font-medium text-slate-500">未选中节点</p>
-            <p className="mt-1">点击画布中的节点可编辑提示词、模型、输入输出与打回规则；或从左侧拖拽新节点至画布。</p>
+            <p className="mt-1">点击画布中的节点可编辑 CLI Agent、权限收紧、Glob 白名单、审批打回与输出；或从左侧拖拽新节点。</p>
           </aside>
         )}
       </div>
@@ -749,21 +632,13 @@ function EditorCanvas() {
       <GlobalSettingsModal
         key={settingsOpen ? 'open' : 'closed'}
         open={settingsOpen}
-        workerId={workerId}
-        workspacePath={workspacePath}
-        workspaceMode={workspaceMode}
-        workers={workers}
-        workspace={workspace}
-        models={models}
+        defaultProjectId={defaultProjectId}
+        projects={projects}
         params={params}
         outputs={topOutputs}
         onClose={() => setSettingsOpen(false)}
         onSave={(next) => {
-          setWorkerId(next.workerId)
-          setWorkspacePath(next.workspacePath)
-          setWorkspaceMode(next.workspaceMode)
-          setWorkspace(next.workspace)
-          setModels(next.models)
+          setDefaultProjectId(next.defaultProjectId)
           setParams(next.params)
           setTopOutputs(next.outputs)
         }}
@@ -790,42 +665,17 @@ function EditorCanvas() {
         </div>
       )}
 
-      {/* 触发运行弹窗 */}
-      {runModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4">
-          <div className="w-full max-w-md rounded-2xl bg-white p-6 shadow-xl">
-            <h3 className="text-base font-bold text-slate-900">触发执行实例</h3>
-            {workflow && (
-              <div className="mt-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-800">
-                本次将按已发布版本 <span className="font-mono font-semibold">v{workflow.version}</span> 运行；若画布刚有修改，请先点击「发布上线」保存后再触发。
-              </div>
-            )}
-            <p className="mt-2 text-xs text-slate-500">输入 JSON 格式运行参数（将覆盖 definition.params 同名默认值）</p>
-            <textarea
-              rows={6}
-              value={runParamsText}
-              onChange={(e) => setRunParamsText(e.target.value)}
-              className="mt-3 w-full rounded-lg border border-slate-300 p-2.5 font-mono text-xs focus:border-indigo-500 focus:outline-none"
-            />
-            <div className="mt-4 flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setRunModalOpen(false)}
-                className="rounded-lg border border-slate-200 px-4 py-2 text-xs text-slate-600"
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                onClick={() => void handleTriggerRun()}
-                className="rounded-lg bg-emerald-600 px-4 py-2 text-xs font-medium text-white hover:bg-emerald-700"
-              >
-                立即触发
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      {/* Project-bound 触发运行弹窗 */}
+      <TriggerRunModal
+        open={runModalOpen}
+        workflow={workflow}
+        projects={projects}
+        onClose={() => setRunModalOpen(false)}
+        onTriggered={(runId) => {
+          setRunModalOpen(false)
+          navigate(`/runs/${runId}`)
+        }}
+      />
     </div>
   )
 }

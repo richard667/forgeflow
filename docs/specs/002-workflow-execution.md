@@ -1,7 +1,7 @@
 # Spec: 研发流程执行实例、三节点状态机、事件流与 Git 交付闭环
 
 ## Status
-Partially implemented (待按 RFC 001/003/004 落地)
+Implemented
 
 ## Scope
 本 spec 定义 forgeflow 的 `workflows.definition` 基础格式（收敛为 `agent` / `command` / `approval` 三核心节点）、执行实例（`Run`）与节点实例（`StepRun`）状态机、单 Run 可写线性 + 跨 Run 真并行调度、`command` 节点、`approval` 人工审批与带 Git 回滚的定向打回重试、日志/结构化事件/产物查询、统一页码分页、Worker 双通道（`step`/`control`）与任务 Lease 租约协议，以及基于临时集成 Worktree 的 **Git 命名分支交付闭环**（`diff` / `push` / `merge` / `discard`）。

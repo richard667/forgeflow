@@ -1,26 +1,29 @@
 import type {
   AgentDTO,
   AgentUpsertPayload,
+  ApprovalDecision,
   AssistantDTO,
   AssistantMessageDTO,
   AssistantSessionDTO,
   AssistantSpecListDTO,
   AssistantUpsertPayload,
   AuthUserDTO,
-  ChatConfirmDetail,
-  ChatMessageDetail,
-  ChatReplyDetail,
+  DiscardRunResult,
   EnrollTokenDTO,
+  MergeRunResult,
   PaginatedResult,
   ProjectDTO,
   ProjectGitInfoDTO,
   ProjectSpecListDTO,
   ProjectUpsertPayload,
   ProjectWriteSpecResultDTO,
+  PushRunResult,
   RunDetail,
+  RunDiffResult,
   RunSummary,
   SkillDTO,
   SkillUpsertPayload,
+  StepEventsResult,
   StepLogsDetail,
   StepRunDetail,
   ToolCallDTO,
@@ -49,10 +52,12 @@ interface ApiEnvelope<T> {
 export class ApiError extends Error {
   status: number
   code: number
-  constructor(status: number, code: number, message: string) {
+  data?: unknown
+  constructor(status: number, code: number, message: string, data?: unknown) {
     super(message)
     this.status = status
     this.code = code
+    this.data = data
   }
 }
 
@@ -119,7 +124,12 @@ async function request<T>(path: string, init: RequestInit = {}, skipAuthRedirect
         window.location.href = '/login'
       }
     }
-    throw new ApiError(resp.status, parsed?.code ?? resp.status, parsed?.message ?? (text || resp.statusText))
+    throw new ApiError(
+      resp.status,
+      parsed?.code ?? resp.status,
+      parsed?.message ?? (text || resp.statusText),
+      parsed?.data,
+    )
   }
 
   if (!parsed) {
@@ -179,23 +189,25 @@ export const api = {
     })
   },
 
-  // === Workflows（统一服务端页码分页） ===
+  // === Workflows（纯流程模板，统一服务端页码分页） ===
   async listWorkflows(filters?: {
     status?: string
     keyword?: string
+    project_id?: number
     page?: number
     page_size?: number
   }): Promise<PaginatedResult<WorkflowDTO>> {
     const qs = new URLSearchParams()
     if (filters?.status) qs.set('status', filters.status)
     if (filters?.keyword) qs.set('keyword', filters.keyword)
+    if (filters?.project_id) qs.set('project_id', String(filters.project_id))
     if (filters?.page) qs.set('page', String(filters.page))
     if (filters?.page_size) qs.set('page_size', String(filters.page_size))
     const suffix = qs.toString() ? `?${qs.toString()}` : ''
     return request<PaginatedResult<WorkflowDTO>>(`/api/v1/workflows${suffix}`)
   },
 
-  async listAllWorkflows(filters?: { status?: string; keyword?: string }): Promise<WorkflowDTO[]> {
+  async listAllWorkflows(filters?: { status?: string; keyword?: string; project_id?: number }): Promise<WorkflowDTO[]> {
     const all: WorkflowDTO[] = []
     let page = 1
     const pageSize = 100
@@ -219,9 +231,7 @@ export const api = {
     name: string
     description: string
     definition: WorkflowDefinition | Record<string, unknown>
-    worker_id?: number | null
-    workspace_path?: string
-    workspace_mode?: WorkspaceMode
+    default_project_id?: number | null
   }): Promise<WorkflowDTO> {
     return request<WorkflowDTO>('/api/v1/workflows', {
       method: 'POST',
@@ -236,9 +246,7 @@ export const api = {
       description: string
       status: WorkflowStatus
       definition: WorkflowDefinition
-      worker_id?: number | null
-      workspace_path?: string
-      workspace_mode?: WorkspaceMode
+      default_project_id?: number | null
       expected_version?: number
     },
   ): Promise<WorkflowDTO> {
@@ -248,19 +256,39 @@ export const api = {
     })
   },
 
-  // === Runs ===
+  // === Runs（Project-bound + Step Events + Git 交付闭环） ===
   async createRun(
     workflowId: number,
-    body: { trigger_type?: string; params?: Record<string, unknown>; expected_version?: number },
+    body: {
+      project_id?: number | null
+      spec_path?: string
+      base_branch?: string
+      workspace_mode?: WorkspaceMode
+      trigger_type?: string
+      params?: Record<string, unknown>
+      expected_version?: number
+    },
   ): Promise<RunDetail> {
+    const payload: Record<string, unknown> = {
+      trigger_type: body.trigger_type || 'manual',
+    }
+    if (body.project_id) payload.project_id = body.project_id
+    if (body.spec_path?.trim()) payload.spec_path = body.spec_path.trim()
+    if (body.base_branch?.trim()) payload.base_branch = body.base_branch.trim()
+    if (body.workspace_mode) payload.workspace_mode = body.workspace_mode
+    if (body.params && Object.keys(body.params).length > 0) payload.params = body.params
+    if (body.expected_version !== undefined) payload.expected_version = body.expected_version
+
     return request<RunDetail>(`/api/v1/workflows/${workflowId}/runs`, {
       method: 'POST',
-      body: JSON.stringify(body),
+      body: JSON.stringify(payload),
     })
   },
 
   async listRuns(filters?: {
     workflow_id?: number
+    project_id?: number
+    spec_path?: string
     status?: string
     triggered_by?: string
     keyword?: string
@@ -269,6 +297,8 @@ export const api = {
   }): Promise<PaginatedResult<RunSummary>> {
     const qs = new URLSearchParams()
     if (filters?.workflow_id) qs.set('workflow_id', String(filters.workflow_id))
+    if (filters?.project_id) qs.set('project_id', String(filters.project_id))
+    if (filters?.spec_path) qs.set('spec_path', filters.spec_path)
     if (filters?.status) qs.set('status', filters.status)
     if (filters?.triggered_by) qs.set('triggered_by', filters.triggered_by)
     if (filters?.keyword) qs.set('keyword', filters.keyword)
@@ -278,7 +308,7 @@ export const api = {
     return request<PaginatedResult<RunSummary>>(`/api/v1/runs${suffix}`)
   },
 
-  async listAllRuns(filters?: { workflow_id?: number; status?: string }): Promise<PaginatedResult<RunSummary>> {
+  async listAllRuns(filters?: { workflow_id?: number; project_id?: number; status?: string }): Promise<PaginatedResult<RunSummary>> {
     return this.listRuns({ ...filters, page: 1, page_size: 100 })
   },
 
@@ -292,6 +322,19 @@ export const api = {
     if (attempt) qs.set('attempt', String(attempt))
     const suffix = qs.toString() ? `?${qs.toString()}` : ''
     return request<StepLogsDetail>(`/api/v1/runs/${runId}/steps/${encodeURIComponent(stepKey)}/logs${suffix}`)
+  },
+
+  async getStepEvents(
+    runId: number,
+    stepKey: string,
+    opts?: { revision?: number; attempt?: number; after_seq?: number },
+  ): Promise<StepEventsResult> {
+    const qs = new URLSearchParams()
+    if (opts?.revision) qs.set('revision', String(opts.revision))
+    if (opts?.attempt) qs.set('attempt', String(opts.attempt))
+    if (opts?.after_seq && opts.after_seq > 0) qs.set('after_seq', String(opts.after_seq))
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    return request<StepEventsResult>(`/api/v1/runs/${runId}/steps/${encodeURIComponent(stepKey)}/events${suffix}`)
   },
 
   async readArtifact(runId: number, relPath: string): Promise<{ contentType: string; text: string }> {
@@ -323,10 +366,15 @@ export const api = {
     return { contentType: resp.headers.get('Content-Type') || 'text/plain', text }
   },
 
-  async approveStep(runId: number, stepKey: string, approved: boolean, comment: string): Promise<StepRunDetail> {
+  async approveStep(
+    runId: number,
+    stepKey: string,
+    decision: ApprovalDecision,
+    comment: string,
+  ): Promise<StepRunDetail> {
     return request<StepRunDetail>(`/api/v1/runs/${runId}/steps/${encodeURIComponent(stepKey)}/approve`, {
       method: 'POST',
-      body: JSON.stringify({ approved, comment }),
+      body: JSON.stringify({ decision, comment }),
     })
   },
 
@@ -334,24 +382,34 @@ export const api = {
     return request<RunDetail>(`/api/v1/runs/${runId}/cancel`, { method: 'POST' })
   },
 
-  async listChatMessages(runId: number, stepKey: string): Promise<ChatMessageDetail[]> {
-    const data = await request<{ items: ChatMessageDetail[] }>(
-      `/api/v1/runs/${runId}/steps/${encodeURIComponent(stepKey)}/messages`,
-    )
-    return data.items || []
+  async getRunDiff(runId: number): Promise<RunDiffResult> {
+    return request<RunDiffResult>(`/api/v1/runs/${runId}/diff`)
   },
 
-  async sendChatMessage(runId: number, stepKey: string, content: string): Promise<ChatReplyDetail> {
-    return request<ChatReplyDetail>(`/api/v1/runs/${runId}/steps/${encodeURIComponent(stepKey)}/messages`, {
+  async pushRunBranch(runId: number, body?: { remote?: string; force?: boolean }): Promise<PushRunResult> {
+    return request<PushRunResult>(`/api/v1/runs/${runId}/git/push`, {
       method: 'POST',
-      body: JSON.stringify({ content }),
+      body: JSON.stringify(body || {}),
     })
   },
 
-  async confirmChatStep(runId: number, stepKey: string, specContent?: string): Promise<ChatConfirmDetail> {
-    return request<ChatConfirmDetail>(`/api/v1/runs/${runId}/steps/${encodeURIComponent(stepKey)}/confirm`, {
+  async mergeRunBranch(
+    runId: number,
+    body?: {
+      target_branch?: string
+      strategy?: 'merge' | 'ff_only'
+      replace_identical_untracked?: boolean
+    },
+  ): Promise<MergeRunResult> {
+    return request<MergeRunResult>(`/api/v1/runs/${runId}/git/merge`, {
       method: 'POST',
-      body: JSON.stringify(specContent ? { spec_content: specContent } : {}),
+      body: JSON.stringify(body || {}),
+    })
+  },
+
+  async discardRunBranch(runId: number): Promise<DiscardRunResult> {
+    return request<DiscardRunResult>(`/api/v1/runs/${runId}/git/discard`, {
+      method: 'POST',
     })
   },
 
@@ -652,7 +710,6 @@ export const api = {
     })
 
     if (!resp.ok) {
-      // F18: 流式端点遇到 401 时同样清理本地凭证并跳转登录页。
       if (resp.status === 401) {
         clearAuth()
         if (window.location.pathname !== '/login') {

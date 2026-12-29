@@ -16,26 +16,22 @@ INSERT INTO workflows (
     description,
     status,
     definition,
-    worker_id,
-    workspace_path,
-    workspace_mode,
+    default_project_id,
     created_by
 ) VALUES (
-    $1, $2, $3, $4, $5, $6, $7, $8, $9
+    $1, $2, $3, $4, $5, $6, $7
 )
-RETURNING id, key, name, description, status, definition, version, created_by, created_at, updated_at, worker_id, workspace_path, workspace_mode, default_project_id
+RETURNING id, key, name, description, status, definition, version, created_by, created_at, updated_at, default_project_id
 `
 
 type CreateWorkflowParams struct {
-	Key           string
-	Name          string
-	Description   string
-	Status        int16
-	Definition    []byte
-	WorkerID      *int64
-	WorkspacePath string
-	WorkspaceMode string
-	CreatedBy     string
+	Key              string
+	Name             string
+	Description      string
+	Status           int16
+	Definition       []byte
+	DefaultProjectID *int64
+	CreatedBy        string
 }
 
 func (q *Queries) CreateWorkflow(ctx context.Context, arg CreateWorkflowParams) (Workflow, error) {
@@ -45,9 +41,7 @@ func (q *Queries) CreateWorkflow(ctx context.Context, arg CreateWorkflowParams) 
 		arg.Description,
 		arg.Status,
 		arg.Definition,
-		arg.WorkerID,
-		arg.WorkspacePath,
-		arg.WorkspaceMode,
+		arg.DefaultProjectID,
 		arg.CreatedBy,
 	)
 	var i Workflow
@@ -62,9 +56,6 @@ func (q *Queries) CreateWorkflow(ctx context.Context, arg CreateWorkflowParams) 
 		&i.CreatedBy,
 		&i.CreatedAt,
 		&i.UpdatedAt,
-		&i.WorkerID,
-		&i.WorkspacePath,
-		&i.WorkspaceMode,
 		&i.DefaultProjectID,
 	)
 	return i, err
@@ -84,7 +75,7 @@ func (q *Queries) DeleteWorkflow(ctx context.Context, id int64) (int64, error) {
 }
 
 const getWorkflowByID = `-- name: GetWorkflowByID :one
-SELECT id, key, name, description, status, definition, version, created_by, created_at, updated_at, worker_id, workspace_path, workspace_mode, default_project_id
+SELECT id, key, name, description, status, definition, version, created_by, created_at, updated_at, default_project_id
 FROM workflows
 WHERE id = $1
 `
@@ -103,16 +94,13 @@ func (q *Queries) GetWorkflowByID(ctx context.Context, id int64) (Workflow, erro
 		&i.CreatedBy,
 		&i.CreatedAt,
 		&i.UpdatedAt,
-		&i.WorkerID,
-		&i.WorkspacePath,
-		&i.WorkspaceMode,
 		&i.DefaultProjectID,
 	)
 	return i, err
 }
 
 const getWorkflowByKey = `-- name: GetWorkflowByKey :one
-SELECT id, key, name, description, status, definition, version, created_by, created_at, updated_at, worker_id, workspace_path, workspace_mode, default_project_id
+SELECT id, key, name, description, status, definition, version, created_by, created_at, updated_at, default_project_id
 FROM workflows
 WHERE key = $1
 `
@@ -131,9 +119,6 @@ func (q *Queries) GetWorkflowByKey(ctx context.Context, key string) (Workflow, e
 		&i.CreatedBy,
 		&i.CreatedAt,
 		&i.UpdatedAt,
-		&i.WorkerID,
-		&i.WorkspacePath,
-		&i.WorkspaceMode,
 		&i.DefaultProjectID,
 	)
 	return i, err
@@ -146,24 +131,20 @@ SET
     description = $3,
     status = $4,
     definition = $5,
-    worker_id = $6,
-    workspace_path = $7,
-    workspace_mode = $8,
+    default_project_id = $6,
     version = version + 1,
     updated_at = NOW()
 WHERE id = $1
-RETURNING id, key, name, description, status, definition, version, created_by, created_at, updated_at, worker_id, workspace_path, workspace_mode, default_project_id
+RETURNING id, key, name, description, status, definition, version, created_by, created_at, updated_at, default_project_id
 `
 
 type UpdateWorkflowParams struct {
-	ID            int64
-	Name          string
-	Description   string
-	Status        int16
-	Definition    []byte
-	WorkerID      *int64
-	WorkspacePath string
-	WorkspaceMode string
+	ID               int64
+	Name             string
+	Description      string
+	Status           int16
+	Definition       []byte
+	DefaultProjectID *int64
 }
 
 func (q *Queries) UpdateWorkflow(ctx context.Context, arg UpdateWorkflowParams) (Workflow, error) {
@@ -173,9 +154,7 @@ func (q *Queries) UpdateWorkflow(ctx context.Context, arg UpdateWorkflowParams) 
 		arg.Description,
 		arg.Status,
 		arg.Definition,
-		arg.WorkerID,
-		arg.WorkspacePath,
-		arg.WorkspaceMode,
+		arg.DefaultProjectID,
 	)
 	var i Workflow
 	err := row.Scan(
@@ -189,9 +168,6 @@ func (q *Queries) UpdateWorkflow(ctx context.Context, arg UpdateWorkflowParams) 
 		&i.CreatedBy,
 		&i.CreatedAt,
 		&i.UpdatedAt,
-		&i.WorkerID,
-		&i.WorkspacePath,
-		&i.WorkspaceMode,
 		&i.DefaultProjectID,
 	)
 	return i, err
@@ -204,26 +180,22 @@ SET
     description = $3,
     status = $4,
     definition = $5,
-    worker_id = $6,
-    workspace_path = $7,
-    workspace_mode = $8,
+    default_project_id = $6,
     version = version + 1,
     updated_at = NOW()
 WHERE id = $1
-  AND version = $9
-RETURNING id, key, name, description, status, definition, version, created_by, created_at, updated_at, worker_id, workspace_path, workspace_mode, default_project_id
+  AND version = $7
+RETURNING id, key, name, description, status, definition, version, created_by, created_at, updated_at, default_project_id
 `
 
 type UpdateWorkflowIfVersionParams struct {
-	ID            int64
-	Name          string
-	Description   string
-	Status        int16
-	Definition    []byte
-	WorkerID      *int64
-	WorkspacePath string
-	WorkspaceMode string
-	Version       int32
+	ID               int64
+	Name             string
+	Description      string
+	Status           int16
+	Definition       []byte
+	DefaultProjectID *int64
+	Version          int32
 }
 
 func (q *Queries) UpdateWorkflowIfVersion(ctx context.Context, arg UpdateWorkflowIfVersionParams) (Workflow, error) {
@@ -233,9 +205,7 @@ func (q *Queries) UpdateWorkflowIfVersion(ctx context.Context, arg UpdateWorkflo
 		arg.Description,
 		arg.Status,
 		arg.Definition,
-		arg.WorkerID,
-		arg.WorkspacePath,
-		arg.WorkspaceMode,
+		arg.DefaultProjectID,
 		arg.Version,
 	)
 	var i Workflow
@@ -250,9 +220,6 @@ func (q *Queries) UpdateWorkflowIfVersion(ctx context.Context, arg UpdateWorkflo
 		&i.CreatedBy,
 		&i.CreatedAt,
 		&i.UpdatedAt,
-		&i.WorkerID,
-		&i.WorkspacePath,
-		&i.WorkspaceMode,
 		&i.DefaultProjectID,
 	)
 	return i, err

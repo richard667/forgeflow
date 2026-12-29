@@ -83,6 +83,6 @@ test.describe('Module 8: Project Repository Management & Worker Spec/Git Proxy (
     page.once('dialog', (dialog) => dialog.accept())
     await card.getByTitle('删除项目').click()
     await expect(page.getByText('已删除项目 E2E 演示仓库')).toBeVisible()
-    await expect(page.getByText('暂无已登记的项目仓库')).toBeVisible()
+    await expect(page.getByText(repoDir)).toHaveCount(0)
   })
 })

@@ -218,23 +218,7 @@ type Workflow struct {
 	CreatedBy        string
 	CreatedAt        time.Time
 	UpdatedAt        time.Time
-	WorkerID         *int64
-	WorkspacePath    string
-	WorkspaceMode    string
 	DefaultProjectID *int64
-}
-
-type WorkflowChatMessage struct {
-	ID              int64
-	RunID           int64
-	StepKey         string
-	Revision        int32
-	Turn            int32
-	Role            string
-	Content         string
-	ReadyToComplete bool
-	DraftSpec       *string
-	CreatedAt       time.Time
 }
 
 type WorkflowRun struct {
@@ -256,6 +240,23 @@ type WorkflowRun struct {
 	WorkspaceMode      string
 	TriggeredByUserID  *int64
 	ProjectID          *int64
+	ProjectKey         string
+	ProjectName        string
+	RepoPath           string
+	NormalizedRepoPath string
+	SpecPath           string
+	BaseBranch         string
+	BranchName         string
+	BaseCommit         string
+	HeadCommit         string
+	DeliveryStatus     string
+	MergedTargetBranch string
+	MergeCommitSha     string
+	MergedAt           *time.Time
+	MergedBy           string
+	DiffStat           string
+	DiffPatch          string
+	ArtifactRefs       []byte
 }
 
 type WorkflowStepAttempt struct {
@@ -276,6 +277,19 @@ type WorkflowStepAttempt struct {
 	CreatedAt    time.Time
 }
 
+type WorkflowStepEvent struct {
+	ID        int64
+	TaskID    int64
+	RunID     int64
+	StepKey   string
+	Revision  int32
+	Attempt   int32
+	Seq       int64
+	EventType string
+	Payload   []byte
+	CreatedAt time.Time
+}
+
 type WorkflowStepRun struct {
 	ID               int64
 	RunID            int64
@@ -290,8 +304,12 @@ type WorkflowStepRun struct {
 	Revision         int32
 	Attempt          int32
 	ExitCode         *int32
-	CliSessionID     string
 	ApprovedByUserID *int64
 	ApprovedBy       string
 	ApprovalComment  string
+	BaseCommit       string
+	CommitSha        string
+	ShowGitDiff      bool
+	ReviewFiles      []byte
+	RetryFeedback    string
 }

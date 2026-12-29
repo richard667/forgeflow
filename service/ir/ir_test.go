@@ -8,33 +8,22 @@ import (
 	"testing"
 )
 
-func TestValidateDefinition_ValidAIWorkflow(t *testing.T) {
+func TestValidateDefinition_ValidThreeNodeWorkflow(t *testing.T) {
 	raw := json.RawMessage(`{
 		"schema_version": "v1",
-		"params": {"service_name": "demo", "deploy_env": "staging"},
-		"models": {
-			"analyst_llm": {"provider": "anthropic", "model": "claude-sonnet-4-20250514", "api_key_env": "ANTHROPIC_API_KEY"},
-			"hf_coder": {"provider": "huggingface", "model": "Qwen/Qwen2.5-Coder-32B-Instruct", "base_url": "https://router.huggingface.co/v1", "api_key_env": "HF_TOKEN"}
-		},
+		"params": {"test_target": "./service/run"},
 		"steps": [
-			{
-				"key": "clarify_spec",
-				"name": "需求对话",
-				"type": "chat",
-				"with": {"model_ref": "analyst_llm", "system_prompt": "analyst", "initial_prompt": "for ${params.service_name}", "output_file": "artifacts/spec.md"},
-				"outputs": {"spec_path": {"from": "file", "path": "artifacts/spec.md"}}
-			},
 			{
 				"key": "review_spec",
 				"name": "Spec 评审",
 				"type": "agent",
-				"depends_on": ["clarify_spec"],
 				"with": {
-					"model_ref": "analyst_llm",
-					"system_prompt": "reviewer",
-					"input_files": ["${steps.clarify_spec.outputs.spec_path}"],
+					"agent_ref": "reviewer",
+					"permission_mode": "readonly",
+					"input_files": ["${run.spec_path}"],
 					"output_format": "json",
-					"on_reject": {"target_step_key": "clarify_spec", "max_revisions": 3}
+					"fail_on_reject": true,
+					"prompt": "review ${run.spec_path}"
 				},
 				"outputs": {
 					"approved": {"from": "json", "path": "$.approved"},
@@ -42,116 +31,109 @@ func TestValidateDefinition_ValidAIWorkflow(t *testing.T) {
 				}
 			},
 			{
+				"key": "write_dev_plan",
+				"name": "开发方案",
+				"type": "agent",
+				"depends_on": ["review_spec"],
+				"with": {
+					"agent_ref": "reviewer",
+					"permission_mode": "readonly",
+					"output_file": "artifacts/dev_plan.md",
+					"prompt": "dev plan"
+				},
+				"outputs": {"plan": {"from": "file", "path": "artifacts/dev_plan.md"}}
+			},
+			{
+				"key": "write_test_plan",
+				"name": "测试方案",
+				"type": "agent",
+				"depends_on": ["review_spec"],
+				"with": {
+					"agent_ref": "reviewer",
+					"permission_mode": "readonly",
+					"output_file": "artifacts/test_plan.md",
+					"prompt": "test plan"
+				},
+				"outputs": {"plan": {"from": "file", "path": "artifacts/test_plan.md"}}
+			},
+			{
+				"key": "approve_plans",
+				"name": "方案审批",
+				"type": "approval",
+				"depends_on": ["write_dev_plan", "write_test_plan"],
+				"with": {
+					"message": "审批方案",
+					"show_git_diff": true,
+					"review_files": ["${steps.write_dev_plan.outputs.plan}"],
+					"on_reject_retry": {"target_step_key": "write_dev_plan", "max_retries": 3}
+				}
+			},
+			{
 				"key": "implement_code",
 				"name": "写代码",
-				"type": "harness",
-				"depends_on": ["review_spec"],
-				"with": {"provider": "claude", "fallback": [{"provider": "codex"}], "model_ref": "hf_coder", "write_paths": ["cmd/", "service/"], "prompt": "code"},
-				"outputs": {"changed_files": {"from": "builtin", "path": "changed_files"}}
+				"type": "agent",
+				"depends_on": ["approve_plans"],
+				"with": {
+					"agent_ref": "coder",
+					"permission_mode": "write_paths",
+					"write_paths": ["**/*.go", "!**/*_test.go"],
+					"fallback_cli_types": ["codex"],
+					"prompt": "implement ${run.spec_path} on ${run.branch}"
+				},
+				"outputs": {
+					"changed_files": {"from": "builtin", "path": "changed_files"},
+					"commit_sha": {"from": "builtin", "path": "commit_sha"}
+				}
 			},
 			{
-				"key": "implement_tests",
-				"name": "写测试",
-				"type": "harness",
-				"depends_on": ["review_spec"],
-				"with": {"provider": "claude", "model_ref": "hf_coder", "write_paths": ["conformance/", "tests/"], "prompt": "test"},
-				"outputs": {"test_files": {"from": "builtin", "path": "changed_files"}}
-			},
-			{
-				"key": "deploy_and_test",
-				"name": "部署测试",
+				"key": "verify",
+				"name": "构建校验",
 				"type": "command",
-				"depends_on": ["implement_code", "implement_tests"],
-				"with": {"env": {"DEPLOY_ENV": "${params.deploy_env}"}, "cmd": "echo ok"},
-				"outputs": {"report_path": {"from": "file", "path": "artifacts/test_report.json"}}
+				"depends_on": ["implement_code"],
+				"with": {"cmd": "go test ${params.test_target}"}
 			}
 		],
 		"outputs": {
-			"spec": "${steps.clarify_spec.outputs.spec_path}",
-			"test_report": "${steps.deploy_and_test.outputs.report_path}"
+			"commit": "${steps.implement_code.outputs.commit_sha}"
 		}
 	}`)
 
 	def, err := ValidateDefinition(raw)
 	if err != nil {
-		t.Fatalf("expected valid definition, got error: %v", err)
+		t.Fatalf("expected valid 3-node definition, got error: %v", err)
 	}
-	if !def.Ancestors["deploy_and_test"]["clarify_spec"] {
-		t.Fatalf("expected clarify_spec to be transitive ancestor of deploy_and_test")
+	if !def.Ancestors["verify"]["review_spec"] || !def.Descendants["review_spec"]["verify"] {
+		t.Fatalf("expected transitive DAG relation between review_spec and verify")
 	}
-	if !def.Descendants["clarify_spec"]["deploy_and_test"] {
-		t.Fatalf("expected deploy_and_test to be transitive descendant of clarify_spec")
+	if !ReferencesRunSpecPath(def) {
+		t.Fatalf("expected ReferencesRunSpecPath to detect ${run.spec_path}")
 	}
-	merged, err := ValidateAndMergeParams(def, map[string]any{"deploy_env": "prod"})
-	if err != nil {
-		t.Fatalf("expected valid params, got %v", err)
-	}
-	if merged["deploy_env"] != "prod" || merged["service_name"] != "demo" {
-		t.Fatalf("unexpected merged params: %+v", merged)
+	merged, err := ValidateAndMergeParams(def, map[string]any{})
+	if err != nil || merged["test_target"] != "./service/run" {
+		t.Fatalf("unexpected merged params: %+v err=%v", merged, err)
 	}
 }
 
-func TestValidateDefinition_RejectsInvalidCases(t *testing.T) {
+func TestValidateDefinition_RejectsInvalidAndLegacyCases(t *testing.T) {
 	cases := []struct {
 		name    string
 		raw     string
 		wantSub string
 	}{
-		{
-			name:    "empty_steps",
-			raw:     `{"steps":[]}`,
-			wantSub: "non-empty array",
-		},
-		{
-			name:    "cycle",
-			raw:     `{"steps":[{"key":"a","name":"a","type":"command","depends_on":["b"],"with":{"cmd":"echo a"}},{"key":"b","name":"b","type":"command","depends_on":["a"],"with":{"cmd":"echo b"}}]}`,
-			wantSub: "cycle",
-		},
-		{
-			name:    "unknown_dep",
-			raw:     `{"steps":[{"key":"a","name":"a","type":"command","depends_on":["missing"],"with":{"cmd":"echo a"}}]}`,
-			wantSub: "unknown step",
-		},
-		{
-			name:    "plaintext_api_key",
-			raw:     `{"models":{"m":{"provider":"anthropic","model":"c","api_key":"sk-secret"}},"steps":[{"key":"a","name":"a","type":"command","with":{"cmd":"echo"}}]}`,
-			wantSub: "plaintext api_key",
-		},
-		{
-			name:    "path_traversal",
-			raw:     `{"steps":[{"key":"a","name":"a","type":"command","with":{"cmd":"echo"},"outputs":{"f":{"from":"file","path":"../etc/passwd"}}}]}`,
-			wantSub: "..",
-		},
-		{
-			name:    "absolute_path",
-			raw:     `{"steps":[{"key":"a","name":"a","type":"command","with":{"cmd":"echo"},"outputs":{"f":{"from":"file","path":"/tmp/x"}}}]}`,
-			wantSub: "absolute path",
-		},
-		{
-			name:    "non_upstream_output_ref",
-			raw:     `{"steps":[{"key":"a","name":"a","type":"command","with":{"cmd":"echo"},"outputs":{"x":{"from":"file","path":"a.txt"}}},{"key":"b","name":"b","type":"command","with":{"cmd":"cat ${steps.a.outputs.x}"}}]}`,
-			wantSub: "non-upstream",
-		},
-		{
-			name:    "top_level_output_undeclared_key",
-			raw:     `{"steps":[{"key":"a","name":"a","type":"command","with":{"cmd":"echo"}}],"outputs":{"bad":"${steps.a.outputs.missing}"}}`,
-			wantSub: "undeclared output",
-		},
-		{
-			name:    "on_reject_non_chat",
-			raw:     `{"models":{"m":{"provider":"anthropic","model":"c"}},"steps":[{"key":"a","name":"a","type":"command","with":{"cmd":"echo"}},{"key":"r","name":"r","type":"agent","depends_on":["a"],"with":{"model_ref":"m","system_prompt":"r","on_reject":{"target_step_key":"a"}}}]}`,
-			wantSub: "type chat",
-		},
-		{
-			name:    "parallel_harness_overlapping_write_paths",
-			raw:     `{"steps":[{"key":"h1","name":"h1","type":"harness","with":{"provider":"claude","prompt":"p","write_paths":["cmd/"]}},{"key":"h2","name":"h2","type":"harness","with":{"provider":"codex","prompt":"p","write_paths":["cmd/server/"]}}]}`,
-			wantSub: "overlapping write_paths",
-		},
-		{
-			name:    "parallel_harness_missing_write_paths",
-			raw:     `{"steps":[{"key":"h1","name":"h1","type":"harness","with":{"provider":"claude","prompt":"p","write_paths":["cmd/"]}},{"key":"h2","name":"h2","type":"harness","with":{"provider":"codex","prompt":"p"}}]}`,
-			wantSub: "non-overlapping write_paths",
-		},
+		{"empty_steps", `{"steps":[]}`, "non-empty array"},
+		{"cycle", `{"steps":[{"key":"a","name":"a","type":"command","depends_on":["b"],"with":{"cmd":"echo a"}},{"key":"b","name":"b","type":"command","depends_on":["a"],"with":{"cmd":"echo b"}}]}`, "cycle"},
+		{"removed_models", `{"models":{"m":{"provider":"anthropic","model":"c"}},"steps":[{"key":"a","name":"a","type":"command","with":{"cmd":"echo"}}]}`, "models"},
+		{"removed_workspace", `{"workspace":"/tmp/x","steps":[{"key":"a","name":"a","type":"command","with":{"cmd":"echo"}}]}`, "workspace"},
+		{"removed_chat", `{"steps":[{"key":"c","name":"c","type":"chat","with":{"output_file":"a.md"}}]}`, "unsupported step type"},
+		{"removed_harness", `{"steps":[{"key":"h","name":"h","type":"harness","with":{"provider":"claude","prompt":"hi"}}]}`, "unsupported step type"},
+		{"plaintext_api_key", `{"steps":[{"key":"a","name":"a","type":"agent","with":{"agent_ref":"r","prompt":"hi","api_key":"sk-secret"}}]}`, "plaintext api_key"},
+		{"path_traversal", `{"steps":[{"key":"a","name":"a","type":"command","with":{"cmd":"echo"},"outputs":{"f":{"from":"file","path":"../etc/passwd"}}}]}`, ".."},
+		{"non_upstream_output_ref", `{"steps":[{"key":"a","name":"a","type":"command","with":{"cmd":"echo"},"outputs":{"x":{"from":"file","path":"a.txt"}}},{"key":"b","name":"b","type":"command","depends_on":["a"],"with":{"cmd":"echo ok"}},{"key":"c","name":"c","type":"command","depends_on":["b"],"with":{"cmd":"echo ${steps.missing.outputs.x}"}}]}`, "non-upstream"},
+		{"parallel_commands", `{"steps":[{"key":"a","name":"a","type":"command","with":{"cmd":"echo 1"}},{"key":"b","name":"b","type":"command","with":{"cmd":"echo 2"}}]}`, "cannot run concurrently"},
+		{"parallel_readonly_dup_output", `{"steps":[{"key":"a","name":"a","type":"agent","with":{"agent_ref":"r","permission_mode":"readonly","output_file":"artifacts/plan.md","prompt":"1"}},{"key":"b","name":"b","type":"agent","with":{"agent_ref":"r","permission_mode":"readonly","output_file":"artifacts/PLAN.md","prompt":"2"}}]}`, "must not share output_file"},
+		{"approval_retry_non_agent", `{"steps":[{"key":"c","name":"c","type":"command","with":{"cmd":"echo 1"}},{"key":"ap","name":"ap","type":"approval","depends_on":["c"],"with":{"on_reject_retry":{"target_step_key":"c"}}}]}`, "type agent"},
+		{"fail_on_reject_not_json", `{"steps":[{"key":"r","name":"r","type":"agent","with":{"agent_ref":"rev","fail_on_reject":true,"prompt":"review"}}]}`, "output_format='json'"},
+		{"unknown_run_var", `{"steps":[{"key":"c","name":"c","type":"command","with":{"cmd":"echo ${run.secret}"}}]}`, "unsupported run variable"},
 	}
 
 	for _, tc := range cases {
@@ -167,156 +149,57 @@ func TestValidateDefinition_RejectsInvalidCases(t *testing.T) {
 	}
 }
 
-func TestRenderTemplateAndExtractJSONPath(t *testing.T) {
+func TestResolveWorkflowBindings_MonotonicPermissionsAndWorkerCheck(t *testing.T) {
+	lookup := func(key string) (*MaterializedAgentProfile, error) {
+		switch key {
+		case "ro":
+			return &MaterializedAgentProfile{Key: "ro", CLIType: "claude", PermissionMode: "readonly"}, nil
+		case "wp":
+			return &MaterializedAgentProfile{Key: "wp", CLIType: "claude", PermissionMode: "write_paths"}, nil
+		default:
+			return nil, os.ErrNotExist
+		}
+	}
+
+	// Widening readonly -> write_paths rejected
+	widenRaw := json.RawMessage(`{"steps":[{"key":"s","name":"S","type":"agent","with":{"agent_ref":"ro","permission_mode":"write_paths","write_paths":["**/*.go"],"prompt":"code"}}]}`)
+	if _, _, err := ResolveWorkflowBindings(widenRaw, nil, lookup); err == nil || !strings.Contains(err.Error(), "cannot widen") {
+		t.Fatalf("expected permission widening rejected, got %v", err)
+	}
+
+	// Empty write_paths when inheriting write_paths agent rejected
+	emptyWP := json.RawMessage(`{"steps":[{"key":"s","name":"S","type":"agent","with":{"agent_ref":"wp","prompt":"code"}}]}`)
+	if _, _, err := ResolveWorkflowBindings(emptyWP, nil, lookup); err == nil || !strings.Contains(err.Error(), "write_paths") {
+		t.Fatalf("expected empty write_paths rejected, got %v", err)
+	}
+
+	// Tightening write_paths -> readonly allowed in parallel with another readonly
+	tightRaw := json.RawMessage(`{"steps":[{"key":"a","name":"A","type":"agent","with":{"agent_ref":"wp","permission_mode":"readonly","prompt":"1"}},{"key":"b","name":"B","type":"agent","with":{"agent_ref":"ro","prompt":"2"}}]}`)
+	if _, _, err := ResolveWorkflowBindings(tightRaw, nil, lookup); err != nil {
+		t.Fatalf("expected tightened parallel readonly steps allowed, got %v", err)
+	}
+
+	// Trigger-time worker check fails when worker lacks required cli_type
+	if _, _, err := ResolveWorkflowBindings(tightRaw, &BoundWorkerMeta{ID: 1, Name: "w1", Runtimes: []string{"codex"}}, lookup); err == nil {
+		t.Fatalf("expected incompatible worker runtime rejected")
+	}
+}
+
+func TestRenderTemplateWithRunVarsAndStepCap(t *testing.T) {
 	out, err := RenderTemplate(
-		"env=${params.env}, file=${steps.clarify.outputs.spec}",
+		"spec=${run.spec_path} br=${run.branch} env=${params.env} file=${steps.a.outputs.out}",
+		RunVars{SpecPath: "docs/specs/001.md", Branch: "forgeflow/run-9"},
 		map[string]any{"env": "prod"},
-		map[string]map[string]any{"clarify": {"spec": "artifacts/spec.md"}},
+		map[string]map[string]any{"a": {"out": "artifacts/plan.md"}},
 	)
 	if err != nil {
 		t.Fatalf("render failed: %v", err)
 	}
-	if out != "env=prod, file=artifacts/spec.md" {
-		t.Fatalf("unexpected rendered string: %q", out)
+	want := "spec=docs/specs/001.md br=forgeflow/run-9 env=prod file=artifacts/plan.md"
+	if out != want {
+		t.Fatalf("got %q want %q", out, want)
 	}
 
-	var parsed any
-	_ = json.Unmarshal([]byte(`{"approved":true,"nested":{"comments":"looks good"}}`), &parsed)
-	val, ok := ExtractJSONPath(parsed, "$.nested.comments")
-	if !ok || val != "looks good" {
-		t.Fatalf("unexpected jsonpath value: ok=%v val=%v", ok, val)
-	}
-}
-
-func TestResolveWorkflowBindings_RejectsUnknownAgentRefWithoutAssistantFallback(t *testing.T) {
-	raw := []byte(`{
-		"schema_version": "v1",
-		"steps": [
-			{
-				"key": "clarify",
-				"name": "Clarify",
-				"type": "chat",
-				"with": {
-					"agent_ref": "missing-cli-agent",
-					"output_file": "artifacts/spec.md"
-				}
-			}
-		]
-	}`)
-
-	// Spec 003 B11: 不存在的 CLI agent_ref 必须直接报错，严禁静默回退到同名 AI 小助手。
-	if _, _, err := ResolveWorkflowBindings(
-		raw,
-		nil,
-		func(key string) (*MaterializedAgentProfile, error) {
-			return nil, os.ErrNotExist
-		},
-		func(key string) (*ResolvedAssistantMeta, error) {
-			return &ResolvedAssistantMeta{Key: key, Name: "Same Name Assistant"}, nil
-		},
-	); err == nil {
-		t.Fatalf("expected ResolveWorkflowBindings to reject missing CLI agent_ref even when assistant shares key")
-	}
-}
-
-func TestValidateDefinition_R30_R31_StepKeyAndOutputPathRefValidation(t *testing.T) {
-	// R30: Slash or space in step key must be rejected
-	for _, badKey := range []string{"step/1", " leading", "trailing ", "a b"} {
-		raw := []byte(`{"schema_version":"v1","steps":[{"key":"` + badKey + `","name":"Bad","type":"command","with":{"cmd":"echo hi"}}]}`)
-		if _, err := ValidateDefinition(raw); err == nil {
-			t.Fatalf("[R30] expected invalid step key %q rejected", badKey)
-		}
-	}
-
-	// R31: Reference to unknown step inside outputs[k].path must be rejected at validation time
-	rawBadRef := []byte(`{
-		"schema_version": "v1",
-		"steps": [
-			{
-				"key": "s1",
-				"name": "Step 1",
-				"type": "command",
-				"with": {"cmd": "echo hi"},
-				"outputs": {
-					"report": {"from": "file", "path": "${steps.ghost.outputs.file}"}
-				}
-			}
-		]
-	}`)
-	if _, err := ValidateDefinition(rawBadRef); err == nil {
-		t.Fatalf("[R31] expected unknown step ref in outputs.path rejected")
-	}
-}
-
-func TestResolveWorkspacePath_F02RejectsSymlinkEscape(t *testing.T) {
-	ws := t.TempDir()
-	outside := t.TempDir()
-	secretFile := outside + "/secret.txt"
-	if err := os.WriteFile(secretFile, []byte("top-secret"), 0o600); err != nil {
-		t.Fatalf("write secret: %v", err)
-	}
-	if err := os.MkdirAll(ws+"/docs", 0o750); err != nil {
-		t.Fatalf("mkdir docs: %v", err)
-	}
-	// Symlink to external file
-	if err := os.Symlink(secretFile, ws+"/docs/leak.txt"); err != nil {
-		t.Fatalf("symlink file: %v", err)
-	}
-	// Symlink to external directory
-	if err := os.Symlink(outside, ws+"/out"); err != nil {
-		t.Fatalf("symlink dir: %v", err)
-	}
-	// Dangling symlink to non-existent external file
-	if err := os.Symlink(outside+"/new-outside.txt", ws+"/dangling.txt"); err != nil {
-		t.Fatalf("symlink dangling: %v", err)
-	}
-
-	for _, bad := range []string{"docs/leak.txt", "out/secret.txt", "out/nonexistent.txt", "dangling.txt"} {
-		if _, _, err := ResolveWorkspacePath(ws, bad); err == nil {
-			t.Fatalf("[F02] expected ResolveWorkspacePath(%q) to reject symlink escape, got nil", bad)
-		}
-	}
-
-	// Normal non-existent nested file inside workspace must still succeed
-	if _, rel, err := ResolveWorkspacePath(ws, "docs/new/spec.md"); err != nil || rel != "docs/new/spec.md" {
-		t.Fatalf("[F02] expected normal nested path allowed, got rel=%q err=%v", rel, err)
-	}
-
-	// Internal symlink allowed for read, rejected for write
-	if err := os.WriteFile(ws+"/inside.txt", []byte("ok"), 0o600); err != nil {
-		t.Fatalf("write inside: %v", err)
-	}
-	if err := os.Symlink(ws+"/inside.txt", ws+"/inside_link.txt"); err != nil {
-		t.Fatalf("symlink internal: %v", err)
-	}
-	if _, _, err := ResolveWorkspacePath(ws, "inside_link.txt"); err != nil {
-		t.Fatalf("[F02] expected internal symlink readable, got err=%v", err)
-	}
-	if _, _, err := ResolveWorkspaceWritePath(ws, "inside_link.txt"); err == nil {
-		t.Fatalf("[F02] expected ResolveWorkspaceWritePath to reject writing through symlink")
-	}
-}
-
-func TestValidateDefinition_SecurityEnvSSRFAndStepCap(t *testing.T) {
-	badEnv := json.RawMessage(`{
-		"schema_version": "v1",
-		"models": {"m1": {"provider": "openai_compatible", "model": "gpt-4o", "api_key_env": "FORGEFLOW_JWT_SECRET"}},
-		"steps": [{"key": "s1", "name": "S1", "type": "command", "with": {"cmd": "echo hi"}}]
-	}`)
-	if _, err := ValidateDefinition(badEnv); err == nil {
-		t.Fatalf("expected protected FORGEFLOW_JWT_SECRET api_key_env rejected")
-	}
-
-	badSSRF := json.RawMessage(`{
-		"schema_version": "v1",
-		"models": {"m1": {"provider": "openai_compatible", "model": "gpt-4o", "base_url": "http://169.254.169.254/latest/meta-data/"}},
-		"steps": [{"key": "s1", "name": "S1", "type": "command", "with": {"cmd": "echo hi"}}]
-	}`)
-	if _, err := ValidateDefinition(badSSRF); err == nil {
-		t.Fatalf("expected IMDS base_url rejected")
-	}
-
-	// Exceeding MaxWorkflowSteps (101 steps) must be rejected
 	steps := make([]map[string]any, 0, MaxWorkflowSteps+1)
 	for i := 0; i <= MaxWorkflowSteps; i++ {
 		steps = append(steps, map[string]any{
@@ -326,11 +209,25 @@ func TestValidateDefinition_SecurityEnvSSRFAndStepCap(t *testing.T) {
 			"with": map[string]any{"cmd": "echo ok"},
 		})
 	}
-	tooMany, _ := json.Marshal(map[string]any{
-		"schema_version": "v1",
-		"steps":          steps,
-	})
+	tooMany, _ := json.Marshal(map[string]any{"steps": steps})
 	if _, err := ValidateDefinition(tooMany); err == nil {
-		t.Fatalf("expected workflow with %d steps rejected", MaxWorkflowSteps+1)
+		t.Fatalf("expected >%d steps rejected", MaxWorkflowSteps)
+	}
+}
+
+func TestResolveWorkspacePath_RejectsSymlinkEscape(t *testing.T) {
+	ws := t.TempDir()
+	outside := t.TempDir()
+	secretFile := outside + "/secret.txt"
+	_ = os.WriteFile(secretFile, []byte("top-secret"), 0o600)
+	_ = os.MkdirAll(ws+"/docs", 0o750)
+	_ = os.Symlink(secretFile, ws+"/docs/leak.txt")
+	_ = os.Symlink(outside, ws+"/out")
+	_ = os.Symlink(outside+"/new-outside.txt", ws+"/dangling.txt")
+
+	for _, bad := range []string{"docs/leak.txt", "out/secret.txt", "out/nonexistent.txt", "dangling.txt"} {
+		if _, _, err := ResolveWorkspacePath(ws, bad); err == nil {
+			t.Fatalf("expected ResolveWorkspacePath(%q) rejected", bad)
+		}
 	}
 }

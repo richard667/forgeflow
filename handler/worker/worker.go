@@ -28,6 +28,7 @@ func RegisterRoutes(r gin.IRouter) {
 	r.POST("/api/v1/workers/:id/heartbeat", Heartbeat)
 	r.POST("/api/v1/workers/:id/poll", PollTask)
 	r.POST("/api/v1/workers/:id/tasks/:task_id/logs", AppendTaskLogs)
+	r.POST("/api/v1/workers/:id/tasks/:task_id/events", AppendTaskEvents)
 	r.GET("/api/v1/workers/:id/tasks/:task_id/status", GetTaskStatus)
 	r.POST("/api/v1/workers/:id/tasks/:task_id/complete", CompleteTask)
 
@@ -310,6 +311,10 @@ type appendTaskLogsReq struct {
 	Stderr string `json:"stderr"`
 }
 
+type appendTaskEventsReq struct {
+	Events []runsvc.WorkerStepEventInput `json:"events"`
+}
+
 type appendControlEventsReq struct {
 	Events []workersvc.ControlTaskEvent `json:"events"`
 }
@@ -406,12 +411,58 @@ func AppendTaskLogs(c *gin.Context) {
 		writeError(c, err)
 		return
 	}
+	// Spec 002 B14: 日志单批上限 512 KiB（含 JSON 封装留 64 KiB 余量）。
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, (512+64)<<10)
 	var req appendTaskLogsReq
 	if err := c.ShouldBindJSON(&req); err != nil {
+		if strings.Contains(err.Error(), "request body too large") {
+			writeError(c, errcode.PayloadTooLarge("log batch exceeds 512 KiB limit"))
+			return
+		}
 		writeError(c, errcode.InvalidParam(err.Error()))
 		return
 	}
+	if len(req.Stdout)+len(req.Stderr) > 512<<10 {
+		writeError(c, errcode.PayloadTooLarge("log batch exceeds 512 KiB limit"))
+		return
+	}
 	if err := service.Get().Run.AppendWorkerTaskLogs(ctx, id, taskID, req.Stdout, req.Stderr); err != nil {
+		writeError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, common.OK(reqID, appendTaskLogsResp{Appended: true}))
+}
+
+// AppendTaskEvents 接收 Worker 实时上报的步骤结构化过程事件（单次上限 1 MiB，Spec 002 B14）。
+func AppendTaskEvents(c *gin.Context) {
+	ctx := c.Request.Context()
+	reqID := logger.RequestIDFromContext(ctx)
+
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeError(c, errcode.InvalidParam("invalid worker id"))
+		return
+	}
+	taskID, err := strconv.ParseInt(c.Param("task_id"), 10, 64)
+	if err != nil || taskID <= 0 {
+		writeError(c, errcode.InvalidParam("invalid task id"))
+		return
+	}
+	if _, err := service.Get().Worker.Authenticate(ctx, id, extractBearerToken(c)); err != nil {
+		writeError(c, err)
+		return
+	}
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 1<<20)
+	var req appendTaskEventsReq
+	if err := c.ShouldBindJSON(&req); err != nil {
+		if strings.Contains(err.Error(), "request body too large") {
+			writeError(c, errcode.PayloadTooLarge("step events batch exceeds 1 MiB limit"))
+			return
+		}
+		writeError(c, errcode.InvalidParam(err.Error()))
+		return
+	}
+	if err := service.Get().Run.AppendWorkerTaskEvents(ctx, id, taskID, req.Events); err != nil {
 		writeError(c, err)
 		return
 	}

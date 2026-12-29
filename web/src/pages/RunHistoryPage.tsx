@@ -1,28 +1,38 @@
-import { ExternalLink, RefreshCw, Search } from 'lucide-react'
+import { ExternalLink, FileText, FolderGit2, GitBranch, RefreshCw, Search } from 'lucide-react'
 import { useCallback, useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { api, ApiError } from '../api/client'
 import { Pagination } from '../components/Pagination'
-import { StatusBadge } from '../components/StatusBadge'
-import type { RunSummary } from '../types/workflow'
+import { DeliveryStatusBadge, StatusBadge } from '../components/StatusBadge'
+import type { ProjectDTO, RunSummary } from '../types/workflow'
 
 export function RunHistoryPage() {
   const navigate = useNavigate()
   const [runs, setRuns] = useState<RunSummary[]>([])
+  const [projects, setProjects] = useState<ProjectDTO[]>([])
   const [total, setTotal] = useState(0)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
 
+  const [projectFilter, setProjectFilter] = useState('')
   const [statusFilter, setStatusFilter] = useState('')
   const [keyword, setKeyword] = useState('')
   const [pageNumber, setPageNumber] = useState(1)
   const [pageSize, setPageSize] = useState(10)
+
+  useEffect(() => {
+    api
+      .listProjects()
+      .then((res) => setProjects(res.items || []))
+      .catch(() => {})
+  }, [])
 
   const load = useCallback(async () => {
     setLoading(true)
     setError('')
     try {
       const res = await api.listRuns({
+        project_id: projectFilter ? Number(projectFilter) : undefined,
         status: statusFilter || undefined,
         keyword: keyword.trim() || undefined,
         page: pageNumber,
@@ -35,13 +45,11 @@ export function RunHistoryPage() {
     } finally {
       setLoading(false)
     }
-  }, [statusFilter, keyword, pageNumber, pageSize])
+  }, [projectFilter, statusFilter, keyword, pageNumber, pageSize])
 
   useEffect(() => {
     void load()
   }, [load])
-
-  const paged = runs
 
   const formatDuration = (start?: string, end?: string) => {
     if (!start) return '-'
@@ -58,7 +66,7 @@ export function RunHistoryPage() {
         <div>
           <h1 className="text-xl font-bold text-slate-900">运行历史</h1>
           <p className="mt-0.5 text-sm text-slate-500">
-            服务端统一页码分页（page / page_size），支持按关键字、状态实时检索与翻页
+            查看各项目仓库与 Spec 的并行执行实例、审批状态与 Git 分支交付进度
           </p>
         </div>
 
@@ -73,7 +81,7 @@ export function RunHistoryPage() {
       </div>
 
       <div className="mb-4 flex flex-wrap items-center gap-3 rounded-xl border border-slate-200 bg-white p-3.5 shadow-2xs">
-        <div className="relative flex-1 min-w-[220px]">
+        <div className="relative min-w-[220px] flex-1">
           <Search className="pointer-events-none absolute top-2.5 left-3 h-4 w-4 text-slate-400" />
           <input
             type="text"
@@ -88,6 +96,24 @@ export function RunHistoryPage() {
         </div>
 
         <select
+          aria-label="按项目筛选"
+          value={projectFilter}
+          onChange={(e) => {
+            setProjectFilter(e.target.value)
+            setPageNumber(1)
+          }}
+          className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-sm text-slate-700 focus:border-indigo-500 focus:outline-none"
+        >
+          <option value="">全部项目</option>
+          {projects.map((p) => (
+            <option key={p.id} value={p.id}>
+              {p.name}
+            </option>
+          ))}
+        </select>
+
+        <select
+          aria-label="按状态筛选"
           value={statusFilter}
           onChange={(e) => {
             setStatusFilter(e.target.value)
@@ -98,7 +124,6 @@ export function RunHistoryPage() {
           <option value="">全部状态</option>
           <option value="pending">待执行 (pending)</option>
           <option value="running">运行中 (running)</option>
-          <option value="waiting_input">待需求对话 (waiting_input)</option>
           <option value="waiting_approval">待人工审批 (waiting_approval)</option>
           <option value="succeeded">已成功 (succeeded)</option>
           <option value="failed">已失败 (failed)</option>
@@ -115,9 +140,9 @@ export function RunHistoryPage() {
           <thead className="bg-slate-50 text-xs font-semibold uppercase text-slate-500">
             <tr>
               <th className="px-4 py-3">Run ID</th>
-              <th className="px-4 py-3">工作流</th>
-              <th className="px-4 py-3">状态</th>
-              <th className="px-4 py-3">触发方式 / 触发人</th>
+              <th className="px-4 py-3">工作流 / 项目 / Spec</th>
+              <th className="px-4 py-3">状态 / 交付</th>
+              <th className="px-4 py-3">触发人</th>
               <th className="px-4 py-3">耗时</th>
               <th className="px-4 py-3">创建时间</th>
               <th className="px-4 py-3 text-right">操作</th>
@@ -130,24 +155,49 @@ export function RunHistoryPage() {
                   正在加载运行历史...
                 </td>
               </tr>
-            ) : paged.length === 0 ? (
+            ) : runs.length === 0 ? (
               <tr>
                 <td colSpan={7} className="px-4 py-10 text-center text-slate-400">
                   暂无符合条件的运行记录
                 </td>
               </tr>
             ) : (
-              paged.map((r) => (
+              runs.map((r) => (
                 <tr key={r.id} className="hover:bg-slate-50/70">
                   <td className="px-4 py-3 font-mono font-semibold text-indigo-700">#{r.id}</td>
                   <td className="px-4 py-3">
-                    <div className="font-medium text-slate-900">{r.workflow_name}</div>
-                    <div className="font-mono text-xs text-slate-500">
-                      {r.workflow_key} · v{r.workflow_version}
+                    <div className="font-medium text-slate-900">
+                      {r.workflow_name}{' '}
+                      <span className="font-mono text-xs font-normal text-slate-400">
+                        ({r.workflow_key} · v{r.workflow_version})
+                      </span>
+                    </div>
+                    <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-slate-500">
+                      {r.project_name && (
+                        <span className="inline-flex items-center gap-1 rounded bg-slate-100 px-1.5 py-0.5 text-slate-700">
+                          <FolderGit2 className="h-3 w-3 text-indigo-600" />
+                          {r.project_name}
+                        </span>
+                      )}
+                      {r.spec_path && (
+                        <span className="inline-flex items-center gap-1 font-mono text-[11px] text-teal-700">
+                          <FileText className="h-3 w-3" />
+                          {r.spec_path}
+                        </span>
+                      )}
+                      {r.branch_name && (
+                        <span className="inline-flex items-center gap-1 font-mono text-[11px] text-slate-500">
+                          <GitBranch className="h-3 w-3" />
+                          {r.branch_name}
+                        </span>
+                      )}
                     </div>
                   </td>
                   <td className="px-4 py-3">
-                    <StatusBadge status={r.status} />
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <StatusBadge status={r.status} />
+                      {r.workspace_mode === 'git_worktree' && <DeliveryStatusBadge status={r.delivery_status} />}
+                    </div>
                     {r.error_message && (
                       <div className="mt-1 max-w-[260px] truncate text-xs text-rose-600" title={r.error_message}>
                         {r.error_message}

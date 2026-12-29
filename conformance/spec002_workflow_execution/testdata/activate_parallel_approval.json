@@ -1,6 +1,6 @@
 {
-  "name": "Spec 002 并行审批发布流",
-  "description": "prep -> (branch_a || gate) -> final",
+  "name": "Spec 002 线性命令与审批发布流",
+  "description": "prep -> build -> gate(approval) -> final",
   "status": "active",
   "definition": {
     "schema_version": "v1",
@@ -21,8 +21,8 @@
         }
       },
       {
-        "key": "branch_a",
-        "name": "并行构建分支",
+        "key": "build",
+        "name": "构建阶段",
         "type": "command",
         "depends_on": ["prep"],
         "with": {
@@ -40,15 +40,20 @@
         "key": "gate",
         "name": "发布审批",
         "type": "approval",
-        "depends_on": ["prep"]
+        "depends_on": ["build"],
+        "with": {
+          "message": "请审阅构建输出并批准发布",
+          "show_git_diff": true,
+          "review_files": ["${steps.prep.outputs.prep_file}"]
+        }
       },
       {
         "key": "final",
         "name": "汇聚发布",
         "type": "command",
-        "depends_on": ["branch_a", "gate"],
+        "depends_on": ["gate"],
         "with": {
-          "cmd": "mkdir -p artifacts && printf '# Release\\nenv=%s\\nprep=%s\\n' \"${steps.branch_a.outputs.env_out}\" \"$(cat ${steps.prep.outputs.prep_file})\" > artifacts/final.md && echo final-ok"
+          "cmd": "mkdir -p artifacts && printf '# Release\\nenv=%s\\nprep=%s\\n' \"${steps.build.outputs.env_out}\" \"$(cat ${steps.prep.outputs.prep_file})\" > artifacts/final.md && echo final-ok"
         },
         "outputs": {
           "report": { "from": "file", "path": "artifacts/final.md" }
@@ -57,7 +62,7 @@
     ],
     "outputs": {
       "final_report": "${steps.final.outputs.report}",
-      "deployed_env": "${steps.branch_a.outputs.env_out}"
+      "deployed_env": "${steps.build.outputs.env_out}"
     }
   }
 }

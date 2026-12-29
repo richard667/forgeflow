@@ -28,7 +28,7 @@ const countActiveProjectRuns = `-- name: CountActiveProjectRuns :one
 SELECT COUNT(*)::bigint AS cnt
 FROM workflow_runs
 WHERE project_id = $1
-  AND status IN (1, 2, 3, 7)
+  AND status IN (1, 2, 3)
 `
 
 func (q *Queries) CountActiveProjectRuns(ctx context.Context, projectID *int64) (int64, error) {

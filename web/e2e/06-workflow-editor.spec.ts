@@ -1,14 +1,14 @@
 import {
   apiCreateWorkflow,
   apiEnsureCLIAgent,
-  apiEnsureWorkerWithCLI,
+  apiEnsureGitProject,
   assertNoHorizontalOverflow,
   expect,
   loginAsAdmin,
   test,
 } from './helpers/fixtures'
 
-test.describe('Module 6: Workflow Drag-and-Drop Editor (TC-WF)', () => {
+test.describe('Module 6: Workflow 3-Node Drag-and-Drop Editor (TC-WF)', () => {
   test('TC-WF-01: validates create modal inline with name only (no manual Key input) and opens blank canvas', async ({
     page,
   }) => {
@@ -30,7 +30,9 @@ test.describe('Module 6: Workflow Drag-and-Drop Editor (TC-WF)', () => {
     await expect(page.locator('.react-flow')).toBeVisible()
   })
 
-  test('TC-WF-02: allows repeated nodes/agents, editing node name, duplicating, and deleting', async ({ page }) => {
+  test('TC-WF-02: allows repeated nodes/agents on 3-node palette, editing node name, duplicating, and deleting', async ({
+    page,
+  }) => {
     await loginAsAdmin(page)
     const agent = await apiEnsureCLIAgent(page, 'E2E 编排独立 CLI Agent')
     const wf = await apiCreateWorkflow(page, {
@@ -42,11 +44,17 @@ test.describe('Module 6: Workflow Drag-and-Drop Editor (TC-WF)', () => {
     await expect(page.locator('.react-flow')).toBeVisible()
 
     const sidebar = page.locator('aside').first()
+    // 3-node palette only (no chat / harness)
+    await expect(sidebar.getByText('CLI Agent (agent)', { exact: true })).toBeVisible()
+    await expect(sidebar.getByText('命令执行 (command)', { exact: true })).toBeVisible()
+    await expect(sidebar.getByText('人工审批 (approval)', { exact: true })).toBeVisible()
+    await expect(sidebar.getByText('需求对话 (chat)')).toHaveCount(0)
+    await expect(sidebar.getByText('Coding Harness')).toHaveCount(0)
+
     await sidebar.getByText('命令执行 (command)', { exact: true }).click()
     await sidebar.getByText('命令执行 (command)', { exact: true }).click()
     await expect(page.locator('.react-flow__node')).toHaveCount(2)
 
-    // F19/R43: CLI Agent is deterministically seeded; assert unconditionally (no conditional bypass).
     const cliAgentItem = sidebar.getByText(agent.name, { exact: true })
     await expect(cliAgentItem).toBeVisible()
     await cliAgentItem.click()
@@ -76,7 +84,6 @@ test.describe('Module 6: Workflow Drag-and-Drop Editor (TC-WF)', () => {
 
   test('TC-WF-03: connects two nodes in DAG and rejects cyclic reverse connection', async ({ page }) => {
     await loginAsAdmin(page)
-    // F19/R42: Self-contained deterministic 2-node workflow; passes standalone & in any order.
     const wf = await apiCreateWorkflow(page, {
       name: `E2E DAG 连线测试-${Date.now()}`,
       definition: {
@@ -110,12 +117,11 @@ test.describe('Module 6: Workflow Drag-and-Drop Editor (TC-WF)', () => {
     await expect(page.locator('.react-flow__edge')).toHaveCount(1)
   })
 
-  test('TC-WF-04: configures Global Settings (Worker, workspace mode, params) and previews live IR JSON', async ({
+  test('TC-WF-04: configures Global Settings (Default Project & params) and previews pure IR JSON', async ({
     page,
   }) => {
     await loginAsAdmin(page)
-    await apiEnsureWorkerWithCLI(page)
-    // F19/R42: Self-contained workflow containing the expected step name; passes standalone & in any order.
+    const proj = await apiEnsureGitProject(page, 'E2E 全局配置项目')
     const wf = await apiCreateWorkflow(page, {
       name: `E2E 全局配置测试-${Date.now()}`,
       definition: {
@@ -132,16 +138,14 @@ test.describe('Module 6: Workflow Drag-and-Drop Editor (TC-WF)', () => {
     const settingsModal = page.locator('.fixed.inset-0')
     await expect(settingsModal.getByRole('heading', { name: /工作流全局配置/ })).toBeVisible()
 
-    const workerSelect = settingsModal.locator('select').first()
-    const optionCount = await workerSelect.locator('option').count()
-    expect(optionCount, 'Expected at least 1 worker option in Global Settings').toBeGreaterThan(1)
-    await workerSelect.selectOption({ index: 1 })
-    await settingsModal.locator('select').nth(1).selectOption('isolated_copy')
+    const projSelect = settingsModal.locator('select').first()
+    await projSelect.selectOption(String(proj.id))
     await settingsModal.getByRole('button', { name: '添加参数' }).click()
     await settingsModal.getByPlaceholder('参数名 (如 deploy_env)').last().fill('env_name')
-    await settingsModal.getByPlaceholder('默认值').last().fill('staging')
+    await settingsModal.getByPlaceholder(/默认值/).last().fill('staging')
     await settingsModal.getByRole('button', { name: '应用配置' }).click()
     await expect(settingsModal).toBeHidden()
+    await expect(page.getByRole('button', { name: `默认项目: ${proj.name}` })).toBeVisible()
 
     await page.getByRole('button', { name: 'JSON' }).click()
     const jsonModal = page.locator('.fixed.inset-0')
@@ -151,10 +155,11 @@ test.describe('Module 6: Workflow Drag-and-Drop Editor (TC-WF)', () => {
     await jsonModal.getByRole('button', { name: '关闭' }).click()
   })
 
-  test('TC-WF-05: loads 6-step repo-Spec AI template, auto-layouts, saves draft, and verifies publish validation', async ({
+  test('TC-WF-05: loads 6-step 3-node CLI Agent AI template, auto-layouts, saves draft, and publishes cleanly', async ({
     page,
   }) => {
     await loginAsAdmin(page)
+    await apiEnsureCLIAgent(page, 'E2E 模板可写 CLI Agent')
     const wf = await apiCreateWorkflow(page, {
       name: `E2E 模板发布测试-${Date.now()}`,
       definition: {},
@@ -164,9 +169,10 @@ test.describe('Module 6: Workflow Drag-and-Drop Editor (TC-WF)', () => {
     await expect(page.locator('.react-flow')).toBeVisible()
 
     await page.getByRole('button', { name: '载入 AI 模板' }).click()
-    await expect(page.getByText('已载入完整 6 节点 AI 研发交付流模板')).toBeVisible()
+    await expect(page.getByText(/已载入 6 节点 AI 研发交付流模板/)).toBeVisible()
     await expect(page.locator('.react-flow__node')).toHaveCount(6)
-    await expect(page.locator('.react-flow__node', { hasText: 'review_spec' })).toBeVisible()
+    await expect(page.locator('.react-flow__node', { hasText: 'approve_plans' })).toBeVisible()
+    await expect(page.locator('.react-flow__node', { hasText: 'implement_code' })).toBeVisible()
 
     await page.getByRole('button', { name: '自动排版' }).click()
     await page.getByRole('button', { name: '保存草稿' }).click()

@@ -32,15 +32,13 @@ func (q *Queries) ConsumeWorkerEnrollToken(ctx context.Context, arg ConsumeWorke
 const countWorkerReferences = `-- name: CountWorkerReferences :one
 SELECT
     (SELECT COUNT(*)::bigint FROM projects p WHERE p.worker_id = $1) AS project_count,
-    (SELECT COUNT(*)::bigint FROM workflows w WHERE w.worker_id = $1) AS workflow_count,
     (SELECT COUNT(*)::bigint FROM agents a WHERE a.pinned_worker_id = $1) AS agent_count,
-    (SELECT COUNT(*)::bigint FROM workflow_runs wr WHERE wr.worker_id = $1 AND wr.status IN (1, 2, 3, 7)) AS active_run_count,
+    (SELECT COUNT(*)::bigint FROM workflow_runs wr WHERE wr.worker_id = $1 AND wr.status IN (1, 2, 3)) AS active_run_count,
     (SELECT COUNT(*)::bigint FROM assistant_sessions s WHERE s.worker_id = $1) AS session_count
 `
 
 type CountWorkerReferencesRow struct {
 	ProjectCount   int64
-	WorkflowCount  int64
 	AgentCount     int64
 	ActiveRunCount int64
 	SessionCount   int64
@@ -51,7 +49,6 @@ func (q *Queries) CountWorkerReferences(ctx context.Context, workerID int64) (Co
 	var i CountWorkerReferencesRow
 	err := row.Scan(
 		&i.ProjectCount,
-		&i.WorkflowCount,
 		&i.AgentCount,
 		&i.ActiveRunCount,
 		&i.SessionCount,

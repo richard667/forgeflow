@@ -156,6 +156,27 @@ func (q *Queries) CompleteWorkerControlTask(ctx context.Context, arg CompleteWor
 	return i, err
 }
 
+const countActiveInPlaceAssistantTurns = `-- name: CountActiveInPlaceAssistantTurns :one
+SELECT COUNT(*)::bigint AS cnt
+FROM worker_control_tasks
+WHERE worker_id = $1
+  AND kind = 'assistant_turn'
+  AND status IN ('queued', 'running')
+  AND payload->>'normalized_repo_path' = $2::text
+`
+
+type CountActiveInPlaceAssistantTurnsParams struct {
+	WorkerID           int64
+	NormalizedRepoPath string
+}
+
+func (q *Queries) CountActiveInPlaceAssistantTurns(ctx context.Context, arg CountActiveInPlaceAssistantTurnsParams) (int64, error) {
+	row := q.db.QueryRow(ctx, countActiveInPlaceAssistantTurns, arg.WorkerID, arg.NormalizedRepoPath)
+	var cnt int64
+	err := row.Scan(&cnt)
+	return cnt, err
+}
+
 const countActiveProjectControlTasks = `-- name: CountActiveProjectControlTasks :one
 SELECT COUNT(*)::bigint AS cnt
 FROM worker_control_tasks
