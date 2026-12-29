@@ -139,8 +139,15 @@ function ToolCallsBlock({ toolCalls }: { toolCalls?: ToolCallDTO[] }) {
   )
 }
 
+type SessionStreamState = {
+  thinking: string
+  toolCalls: ToolCallDTO[]
+  reply: string
+}
+
 export function AssistantPage() {
-  const [assistant, setAssistant] = useState<AssistantDTO | null>(null)
+  const [assistants, setAssistants] = useState<AssistantDTO[]>([])
+  const [selectedAssistantId, setSelectedAssistantId] = useState<number | null>(null)
   const [skills, setSkills] = useState<SkillDTO[]>([])
   const [workers, setWorkers] = useState<WorkerDTO[]>([])
   const [sessions, setSessions] = useState<AssistantSessionDTO[]>([])
@@ -154,14 +161,14 @@ export function AssistantPage() {
 
   const [input, setInput] = useState('')
   const [useStream, setUseStream] = useState(true)
-  const [sending, setSending] = useState(false)
-  const [streamingSessionId, setStreamingSessionId] = useState<number | null>(null)
-  const [streamingThinking, setStreamingThinking] = useState('')
-  const [streamingToolCalls, setStreamingToolCalls] = useState<ToolCallDTO[]>([])
-  const [streamingReply, setStreamingReply] = useState('')
+  // F13: 按 sessionId 隔离每个会话的流式状态，切换会话时零残影、不锁死其他会话。
+  const [streamsBySession, setStreamsBySession] = useState<Record<number, SessionStreamState>>({})
   const [error, setError] = useState('')
   const activeSessionIdRef = useRef<number | null>(null)
+  const sessionsRef = useRef<AssistantSessionDTO[]>([])
+  const workersRef = useRef<WorkerDTO[]>([])
   const loadMsgSeqRef = useRef(0)
+  const skipNextFetchSessionRef = useRef<number | null>(null)
 
   // 小助手配置弹窗
   const [modalOpen, setModalOpen] = useState(false)
@@ -183,10 +190,20 @@ export function AssistantPage() {
 
   const bottomRef = useRef<HTMLDivElement>(null)
 
-  const selectedAssistant = assistant
-  const selectedId = assistant?.id ?? null
+  const selectedAssistant =
+    assistants.find((a) => a.id === selectedAssistantId) ?? assistants[0] ?? null
+  const selectedId = selectedAssistant?.id ?? null
+  const defaultSpecDir = selectedAssistant?.spec_dir?.trim() || 'docs/specs'
 
-  const loadAssistants = useCallback(async () => {
+  useEffect(() => {
+    sessionsRef.current = sessions
+  }, [sessions])
+
+  useEffect(() => {
+    workersRef.current = workers
+  }, [workers])
+
+  const loadAssistants = useCallback(async (preferId?: number) => {
     try {
       const [aRes, sRes, wRes] = await Promise.all([
         api.listAllAssistants(),
@@ -195,10 +212,17 @@ export function AssistantPage() {
       ])
       const list = aRes.items || []
       const workerList = wRes.items || []
-      setAssistant(list[0] ?? null)
+      setAssistants(list)
+      setSelectedAssistantId((prev) => {
+        if (preferId && list.some((a) => a.id === preferId)) return preferId
+        if (prev && list.some((a) => a.id === prev)) return prev
+        return list[0]?.id ?? null
+      })
       setSkills(sRes.items || [])
       setWorkers(workerList)
-      setSessionWorkerId((prev) => prev ?? workerList[0]?.id ?? null)
+      // R26: 默认只选中本机内置节点，绝不隐式默认选中排在首位的远程节点。
+      const builtinWorker = workerList.find((w) => w.is_builtin)
+      setSessionWorkerId((prev) => prev ?? builtinWorker?.id ?? null)
     } catch (err) {
       setError(err instanceof ApiError ? err.message : '加载 AI 小助手失败')
     }
@@ -232,18 +256,32 @@ export function AssistantPage() {
     void loadSessions(selectedId)
   }, [selectedId, loadSessions])
 
+  // F13/R25/R26: 仅在切换会话或切换小助手时同步会话目录配置，仅默认选本机内置节点，不把缺省 spec_dir 写死为 docs/specs。
+  useEffect(() => {
+    const sess = sessionsRef.current.find((s) => s.id === activeSessionId)
+    const workerList = workersRef.current
+    const builtinWorker = workerList.find((w) => w.is_builtin)
+    if (sess) {
+      setSessionWorkerId(sess.worker_id ?? builtinWorker?.id ?? null)
+      setSessionWorkspacePath(sess.workspace_path || selectedAssistant?.workspace_path || '')
+      setSessionSpecDir(sess.spec_dir || '')
+    } else if (selectedAssistant) {
+      setSessionWorkerId((prev) => prev ?? builtinWorker?.id ?? null)
+      setSessionWorkspacePath(selectedAssistant.workspace_path || '')
+      setSessionSpecDir('')
+    }
+  }, [activeSessionId, selectedAssistant?.id, selectedAssistant?.workspace_path, selectedAssistant?.spec_dir, sessions.length, workers.length])
+
+  // F13: 拉取消息历史仅依赖 [selectedId, activeSessionId]，杜绝 persistSessionWorkspace/handleSend 更新 sessions 引发多余重拉。
   useEffect(() => {
     activeSessionIdRef.current = activeSessionId
     if (!selectedId || !activeSessionId) {
       setMessages([])
       return
     }
-    const sess = sessions.find((s) => s.id === activeSessionId)
-    if (sess) {
-      const builtinWorker = workers.find((w) => w.is_builtin) || workers[0]
-      setSessionWorkerId(sess.worker_id ?? builtinWorker?.id ?? null)
-      setSessionWorkspacePath(sess.workspace_path || '')
-      setSessionSpecDir(sess.spec_dir || 'docs/specs')
+    if (skipNextFetchSessionRef.current === activeSessionId) {
+      skipNextFetchSessionRef.current = null
+      return
     }
     const reqSeq = ++loadMsgSeqRef.current
     const targetSid = activeSessionId
@@ -259,7 +297,7 @@ export function AssistantPage() {
           setError(err instanceof ApiError ? err.message : '加载消息历史失败')
         }
       })
-  }, [selectedId, activeSessionId, sessions, workers])
+  }, [selectedId, activeSessionId])
 
   const persistSessionWorkspace = async (
     nextWorkerId: number | null,
@@ -271,7 +309,7 @@ export function AssistantPage() {
       const updated = await api.updateAssistantSession(selectedId, activeSessionId, {
         worker_id: nextWorkerId,
         workspace_path: nextPath.trim(),
-        spec_dir: nextSpecDir.trim() || 'docs/specs',
+        spec_dir: nextSpecDir.trim(),
       })
       setSessions((prev) => prev.map((s) => (s.id === updated.id ? updated : s)))
       return true
@@ -281,9 +319,15 @@ export function AssistantPage() {
     }
   }
 
+  const activeStream = activeSessionId !== null ? streamsBySession[activeSessionId] : undefined
+  const isCurrentSessionSending = activeStream !== undefined
+  const isLiveStreaming = Boolean(
+    activeStream && (activeStream.thinking !== '' || activeStream.toolCalls.length > 0 || activeStream.reply !== ''),
+  )
+
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
-  }, [messages, streamingThinking, streamingToolCalls, streamingReply])
+  }, [messages, activeStream?.thinking, activeStream?.toolCalls, activeStream?.reply])
 
   const handleCreateSession = async () => {
     if (!selectedId) return
@@ -291,9 +335,9 @@ export function AssistantPage() {
     try {
       const created = await api.createAssistantSession(selectedId, {
         title: '新对话',
-        worker_id: sessionWorkerId ?? workers[0]?.id ?? null,
+        worker_id: sessionWorkerId ?? workers.find((w) => w.is_builtin)?.id ?? null,
         workspace_path: sessionWorkspacePath.trim(),
-        spec_dir: sessionSpecDir.trim() || 'docs/specs',
+        spec_dir: sessionSpecDir.trim(),
       })
       setSessions((prev) => [created, ...prev])
       setActiveSessionId(created.id)
@@ -319,32 +363,33 @@ export function AssistantPage() {
 
   const handleSend = async () => {
     const content = input.trim()
-    if (!content || !selectedId || sending) return
+    if (!content || !selectedId || isCurrentSessionSending) return
     setError('')
-    setSending(true)
-    setStreamingThinking('')
-    setStreamingToolCalls([])
-    setStreamingReply('')
 
     let targetSessionId = activeSessionId
     try {
       if (!targetSessionId) {
         const created = await api.createAssistantSession(selectedId, {
           title: content.slice(0, 24),
-          worker_id: sessionWorkerId ?? workers.find((w) => w.is_builtin)?.id ?? workers[0]?.id ?? null,
+          worker_id: sessionWorkerId ?? workers.find((w) => w.is_builtin)?.id ?? null,
           workspace_path: sessionWorkspacePath.trim(),
-          spec_dir: sessionSpecDir.trim() || 'docs/specs',
+          spec_dir: sessionSpecDir.trim(),
         })
+        skipNextFetchSessionRef.current = created.id
         setSessions((prev) => [created, ...prev])
         setActiveSessionId(created.id)
         activeSessionIdRef.current = created.id
         targetSessionId = created.id
       }
-      setStreamingSessionId(targetSessionId)
+      const sid = targetSessionId
+      setStreamsBySession((prev) => ({
+        ...prev,
+        [sid]: { thinking: '', toolCalls: [], reply: '' },
+      }))
 
       const tempUserMsg: AssistantMessageDTO = {
         id: -Date.now(),
-        session_id: targetSessionId,
+        session_id: sid,
         role: 'user',
         content,
         created_at: new Date().toISOString(),
@@ -352,26 +397,37 @@ export function AssistantPage() {
       setMessages((prev) => [...prev, tempUserMsg])
       setInput('')
 
-      const res = await api.sendAssistantMessage(selectedId, targetSessionId, content, {
+      const res = await api.sendAssistantMessage(selectedId, sid, content, {
         stream: useStream,
-        onThinking: (chunk) => setStreamingThinking((prev) => prev + chunk),
-        onToolCall: (tc) =>
-          setStreamingToolCalls((prev) => {
-            const idx = prev.findIndex((x) => (tc.id && x.id === tc.id) || (!tc.id && x.name === tc.name))
-            if (idx >= 0) {
-              return prev.map((x, i) => (i === idx ? { ...x, ...tc } : x))
-            }
-            return [...prev, tc]
+        onThinking: (chunk) =>
+          setStreamsBySession((prev) => {
+            const cur = prev[sid] || { thinking: '', toolCalls: [], reply: '' }
+            return { ...prev, [sid]: { ...cur, thinking: cur.thinking + chunk } }
           }),
-        onDelta: (chunk) => setStreamingReply((prev) => prev + chunk),
+        onToolCall: (tc) =>
+          setStreamsBySession((prev) => {
+            const cur = prev[sid] || { thinking: '', toolCalls: [], reply: '' }
+            const idx = cur.toolCalls.findIndex((x) => (tc.id && x.id === tc.id) || (!tc.id && x.name === tc.name))
+            const nextCalls =
+              idx >= 0
+                ? cur.toolCalls.map((x, i) => (i === idx ? { ...x, ...tc } : x))
+                : [...cur.toolCalls, tc]
+            return { ...prev, [sid]: { ...cur, toolCalls: nextCalls } }
+          }),
+        onDelta: (chunk) =>
+          setStreamsBySession((prev) => {
+            const cur = prev[sid] || { thinking: '', toolCalls: [], reply: '' }
+            return { ...prev, [sid]: { ...cur, reply: cur.reply + chunk } }
+          }),
       })
 
-      setStreamingSessionId(null)
-      setStreamingThinking('')
-      setStreamingToolCalls([])
-      setStreamingReply('')
-      // R27: 仅当当前仍停留在原会话时才更新消息列表，避免切换会话后串流覆盖。
-      if (activeSessionIdRef.current === targetSessionId) {
+      setStreamsBySession((prev) => {
+        const next = { ...prev }
+        delete next[sid]
+        return next
+      })
+      // R27/F13: 仅当当前仍停留在原会话时才更新消息列表，避免切换会话后串流覆盖。
+      if (activeSessionIdRef.current === sid) {
         setMessages((prev) => [
           ...prev.filter((m) => m.id !== tempUserMsg.id),
           res.user_message,
@@ -380,17 +436,19 @@ export function AssistantPage() {
       }
       setSessions((prev) => [res.session, ...prev.filter((s) => s.id !== res.session.id)])
     } catch (err) {
-      setStreamingSessionId(null)
-      setStreamingThinking('')
-      setStreamingToolCalls([])
-      setStreamingReply('')
+      if (targetSessionId !== null) {
+        const sid = targetSessionId
+        setStreamsBySession((prev) => {
+          const next = { ...prev }
+          delete next[sid]
+          return next
+        })
+      }
       if (activeSessionIdRef.current === targetSessionId) {
         setMessages((prev) => prev.filter((m) => m.id > 0))
         setInput(content)
       }
       setError(err instanceof ApiError ? err.message : '发送消息失败')
-    } finally {
-      setSending(false)
     }
   }
 
@@ -431,8 +489,9 @@ export function AssistantPage() {
     try {
       const res = await api.listAssistantSpecs(selectedAssistant.id, {
         session_id: activeSessionId,
+        worker_id: sessionWorkerId,
         workspace_path: targetPath,
-        spec_dir: sessionSpecDir.trim() || 'docs/specs',
+        spec_dir: sessionSpecDir.trim(),
       })
       const list = res.items || []
       setExistingSpecs(list)
@@ -447,7 +506,7 @@ export function AssistantPage() {
   const handleConfirmWriteSpec = async () => {
     if (!selectedAssistant) return
     const targetPath = sessionWorkspacePath.trim()
-    const targetSpecDir = sessionSpecDir.trim() || 'docs/specs'
+    const targetSpecDir = sessionSpecDir.trim()
     if (!targetPath) {
       setSaveSpecError('请先填写目标代码仓库或目录路径')
       return
@@ -473,6 +532,7 @@ export function AssistantPage() {
       }
       const res = await api.writeAssistantSpec(selectedAssistant.id, {
         session_id: activeSessionId,
+        worker_id: sessionWorkerId,
         workspace_path: targetPath,
         spec_dir: targetSpecDir,
         filename: specFilename.trim(),
@@ -578,8 +638,7 @@ export function AssistantPage() {
         })
       }
       setModalOpen(false)
-      setAssistant(saved)
-      await loadAssistants()
+      await loadAssistants(saved.id)
     } catch (err) {
       setModalError(err instanceof ApiError ? err.message : '保存小助手失败')
     } finally {
@@ -587,15 +646,9 @@ export function AssistantPage() {
     }
   }
 
-  const isLiveStreaming =
-    sending &&
-    streamingSessionId !== null &&
-    streamingSessionId === activeSessionId &&
-    (streamingThinking !== '' || streamingToolCalls.length > 0 || streamingReply !== '')
-
   return (
     <div className="flex h-full min-h-0 bg-slate-50">
-      {/* 左侧单栏：平台唯一 AI 小助手摘要 + 多会话列表 */}
+      {/* 左侧单栏：平台 AI 小助手摘要（多助手时支持切换） + 多会话列表 */}
       <aside className="flex w-64 shrink-0 flex-col border-r border-slate-200 bg-slate-50/70">
         <div className="border-b border-slate-200 bg-white p-3.5">
           <div className="flex items-center justify-between gap-2">
@@ -624,6 +677,22 @@ export function AssistantPage() {
               </button>
             )}
           </div>
+          {assistants.length > 1 && selectedAssistant && (
+            <div className="mt-2">
+              <select
+                aria-label="切换 AI 小助手"
+                value={selectedAssistant.id}
+                onChange={(e) => setSelectedAssistantId(Number(e.target.value))}
+                className="w-full rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-xs text-slate-700 focus:border-indigo-500 focus:outline-none"
+              >
+                {assistants.map((a) => (
+                  <option key={a.id} value={a.id}>
+                    {a.name} ({a.model})
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
           {selectedAssistant && (
             <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[10px]">
               <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-slate-600">
@@ -781,7 +850,7 @@ export function AssistantPage() {
                 value={sessionSpecDir}
                 onChange={(e) => setSessionSpecDir(e.target.value)}
                 onBlur={() => void persistSessionWorkspace(sessionWorkerId, sessionWorkspacePath, sessionSpecDir)}
-                placeholder="docs/specs"
+                placeholder={defaultSpecDir}
                 className="w-32 rounded-lg border border-slate-200 bg-white px-2.5 py-1 font-mono text-xs text-slate-800 focus:border-indigo-500 focus:outline-none"
               />
             </div>
@@ -791,7 +860,7 @@ export function AssistantPage() {
             )}
 
             <div className="flex-1 space-y-4 overflow-y-auto p-5">
-              {messages.length === 0 && !sending ? (
+              {messages.length === 0 && !isCurrentSessionSending ? (
                 <div className="mx-auto mt-16 max-w-md text-center">
                   <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-purple-100 text-purple-600">
                     <Sparkles className="h-6 w-6" />
@@ -836,18 +905,18 @@ export function AssistantPage() {
                       </div>
                     </div>
                   ))}
-                  {sending && (
+                  {isCurrentSessionSending && (
                     <div className="flex justify-start">
                       <div className="max-w-3xl rounded-2xl border border-indigo-200 bg-indigo-50/30 px-4 py-3 text-sm text-slate-800">
-                        {isLiveStreaming ? (
+                        {isLiveStreaming && activeStream ? (
                           <div>
-                            {streamingThinking && (
-                              <ThinkingBlock thinking={streamingThinking} streaming={streamingReply === ''} />
+                            {activeStream.thinking && (
+                              <ThinkingBlock thinking={activeStream.thinking} streaming={activeStream.reply === ''} />
                             )}
-                            <ToolCallsBlock toolCalls={streamingToolCalls} />
-                            {streamingReply && (
+                            <ToolCallsBlock toolCalls={activeStream.toolCalls} />
+                            {activeStream.reply && (
                               <div className="markdown-body text-sm text-slate-800">
-                                <ReactMarkdown remarkPlugins={[remarkGfm]}>{streamingReply}</ReactMarkdown>
+                                <ReactMarkdown remarkPlugins={[remarkGfm]}>{activeStream.reply}</ReactMarkdown>
                               </div>
                             )}
                           </div>
@@ -877,12 +946,12 @@ export function AssistantPage() {
                 />
                 <button
                   type="button"
-                  disabled={sending || !input.trim()}
+                  disabled={isCurrentSessionSending || !input.trim()}
                   onClick={() => void handleSend()}
                   className="inline-flex h-11 items-center gap-1.5 rounded-xl bg-indigo-600 px-4 text-sm font-medium text-white hover:bg-indigo-700 disabled:opacity-50"
                 >
                   <Send className="h-4 w-4" />
-                  {sending ? '生成中' : '发送'}
+                  {isCurrentSessionSending ? '生成中' : '发送'}
                 </button>
               </div>
             </div>
@@ -943,14 +1012,15 @@ export function AssistantPage() {
                   <div>
                     <label className="mb-1 block text-[11px] font-medium text-slate-600">节点</label>
                     <select
+                      aria-label="写入 Spec 目标节点"
                       value={sessionWorkerId ?? ''}
                       onChange={(e) => setSessionWorkerId(e.target.value ? Number(e.target.value) : null)}
                       className="w-full rounded-lg border border-sky-200 bg-white px-2.5 py-1.5 text-xs"
                     >
                       <option value="">选择节点...</option>
                       {workers.map((w) => (
-                        <option key={w.id} value={w.id}>
-                          {w.name} ({w.status})
+                        <option key={w.id} value={w.id} disabled={!w.is_builtin}>
+                          {w.name} ({w.status}){!w.is_builtin ? ' · 远程节点暂不支持写 Spec' : ''}
                         </option>
                       ))}
                     </select>
@@ -966,7 +1036,7 @@ export function AssistantPage() {
                   </div>
                 </div>
                 <div className="font-mono text-[11px] text-sky-800 break-all">
-                  写入路径：{sessionWorkspacePath || '<请填写目录>'} / {sessionSpecDir || 'docs/specs'} / {specFilename || '...'}
+                  写入路径：{sessionWorkspacePath || '<请填写目录>'} / {sessionSpecDir || defaultSpecDir} / {specFilename || '...'}
                 </div>
               </div>
 

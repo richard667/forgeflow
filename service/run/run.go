@@ -210,8 +210,9 @@ type RunService interface {
 	GetWorkerTaskStatus(ctx context.Context, workerID, taskID int64) (string, error)
 	CompleteWorkerTask(ctx context.Context, workerID, taskID int64, comp WorkerTaskCompletion) error
 
-	// 生命周期管理（服务启动恢复与优雅关闭）。
+	// 生命周期管理（服务启动恢复、就绪校验与优雅关闭）。
 	RecoverOnStartup(ctx context.Context) error
+	EnsureRecovered(ctx context.Context) error
 	Shutdown(ctx context.Context)
 }
 
@@ -306,6 +307,11 @@ func (s *runService) ensureRecovered(ctx context.Context) error {
 	return s.RecoverOnStartup(ctx)
 }
 
+// EnsureRecovered 供健康检查（/readyz）确认启动期孤儿清理已完成（F11）。
+func (s *runService) EnsureRecovered(ctx context.Context) error {
+	return s.ensureRecovered(ctx)
+}
+
 // Shutdown 取消所有活跃执行实例的上下文并等待后台调度协程退出。
 func (s *runService) Shutdown(ctx context.Context) {
 	s.baseCancel()
@@ -355,10 +361,14 @@ func (s *runService) cleanupController(runID int64) {
 	s.ctrlMu.Unlock()
 }
 
-// CreateRun 创建工作流执行实例并异步启动 DAG 调度（Spec 002 B4）。
+// CreateRun 创建工作流执行实例并异步启动 DAG 调度（Spec 002 B4 / R48 / R49）。
 func (s *runService) CreateRun(ctx context.Context, in CreateRunInput) (RunDetail, error) {
 	if in.WorkflowID <= 0 {
 		return RunDetail{}, errcode.InvalidParam("invalid workflow id")
+	}
+	// R48: 启动期孤儿清理完成前禁止创建新 Run，杜绝首次 poll 补偿恢复误杀本次启动后创建的新 Run。
+	if err := s.ensureRecovered(ctx); err != nil {
+		return RunDetail{}, errcode.ServiceUnavailable("startup orphan recovery not completed", err)
 	}
 	wf, err := dal.Get().GetWorkflowByID(ctx, in.WorkflowID)
 	if err != nil {
@@ -394,7 +404,14 @@ func (s *runService) CreateRun(ctx context.Context, in CreateRunInput) (RunDetai
 	if baseWorkspace == "" {
 		baseWorkspace = strings.TrimSpace(def.Workspace)
 	}
-	baseWorkspace = normalizeWorkspacePath(baseWorkspace)
+	// R49: 仅当未绑定 Worker 或绑定本机内置 Worker 时才调用本机 EvalSymlinks；远端路径仅做词法 Clean，绝不被 Server 本机文件系统改写。
+	isLocalWorker := wf.WorkerID == nil
+	if wf.WorkerID != nil {
+		if wm, wErr := wfsvc.LookupBoundWorkerMeta(ctx, wf.WorkerID); wErr == nil && wm != nil {
+			isLocalWorker = wm.IsBuiltin
+		}
+	}
+	baseWorkspace = normalizeWorkspacePath(baseWorkspace, isLocalWorker)
 
 	// Spec 002 B15 / R06: in_place 模式下，同一 (worker_id, workspace_path) 仅允许一个非终态 Run 执行。
 	// 应用层先做快速检查，数据库由部分唯一索引 uq_workflow_runs_active_in_place 保证强并发互斥。
@@ -672,13 +689,12 @@ func (s *runService) ReadArtifact(ctx context.Context, runID int64, relPath stri
 		}
 		return ArtifactContent{}, fmt.Errorf("get run %d: %w", runID, err)
 	}
-	// R15: 优先从该 Run 的独立归档目录读取 Worker 上传的产物，再回退到 Run 工作区目录。
-	candidateRoots := make([]string, 0, 2)
+	// R15/F08: 非 in_place 的 Worker Run 仅从该 Run 的独立归档目录读取产物，绝不回退读 Server 源仓库陈旧文件。
+	var candidateRoots []string
 	if runRow.WorkerID != nil && strings.TrimSpace(runRow.WorkspaceMode) != "in_place" {
-		candidateRoots = append(candidateRoots, runArtifactRoot(runRow.ID, runRow.WorkspaceDir, runRow.WorkspaceMode, true))
-	}
-	if runRow.WorkspaceDir != "" {
-		candidateRoots = append(candidateRoots, runRow.WorkspaceDir)
+		candidateRoots = []string{runArtifactRoot(runRow.ID, runRow.WorkspaceDir, runRow.WorkspaceMode, true)}
+	} else if runRow.WorkspaceDir != "" {
+		candidateRoots = []string{runRow.WorkspaceDir}
 	}
 	if len(candidateRoots) == 0 {
 		return ArtifactContent{}, errcode.NotFound("artifact not found")
@@ -731,10 +747,13 @@ func (s *runService) ReadArtifact(ctx context.Context, runID int64, relPath stri
 	return ArtifactContent{}, errcode.NotFound("artifact not found")
 }
 
-// ApproveStep 对处于 waiting_approval 的人工审批步骤执行同意或拒绝（Spec 002 B11）。
+// ApproveStep 对处于 waiting_approval 的人工审批步骤执行同意或拒绝（Spec 002 B11 / R48）。
 func (s *runService) ApproveStep(ctx context.Context, runID int64, stepKey string, approved bool, comment string) (StepRunDetail, error) {
 	if runID <= 0 || strings.TrimSpace(stepKey) == "" {
 		return StepRunDetail{}, errcode.InvalidParam("invalid run id or step key")
+	}
+	if err := s.ensureRecovered(ctx); err != nil {
+		return StepRunDetail{}, errcode.ServiceUnavailable("startup orphan recovery not completed", err)
 	}
 	runRow, err := dal.Get().GetRunByID(ctx, runID)
 	if err != nil {
@@ -779,7 +798,7 @@ func (s *runService) ApproveStep(ctx context.Context, runID int64, stepKey strin
 	}
 	rawApprovalBytes, _ := json.Marshal(rawApprovalMap)
 	outMap := rawApprovalMap
-	if def, dErr := ir.ValidateDefinition(runRow.DefinitionSnapshot); dErr == nil {
+	if def, dErr := ir.ParseDefinitionSnapshot(runRow.DefinitionSnapshot); dErr == nil {
 		if stepDef, ok := def.StepMap[stepKey]; ok && len(stepDef.Outputs) > 0 {
 			extracted, _, exErr := extractStepOutputs(stepDef, runRow.WorkspaceDir, decodeJSONMap(runRow.Params), loadStepOutputsMap(ctx, runID), string(rawApprovalBytes), rawApprovalMap)
 			if exErr != nil {
@@ -790,64 +809,87 @@ func (s *runService) ApproveStep(ctx context.Context, runID int64, stepKey strin
 	}
 	outBytes, _ := json.Marshal(outMap)
 
-	// 原子抢占校验，防止并发重复审批或与取消竞争。
-	_, err = dal.Get().CompareAndSwapStepStatus(ctx, gen.CompareAndSwapStepStatusParams{
-		RunID:    runID,
-		StepKey:  stepKey,
-		Status:   int16(consts.StepStatusRunning),
-		Status_2: int16(consts.StepStatusWaitingApproval),
+	// F06: 在同一事务内锁定 Run 行并原子完成 CAS + 终态更新 + Attempt 写入，杜绝半途失败导致步骤卡死在 running。
+	var updated gen.WorkflowStepRun
+	err = dal.WithTx(ctx, func(q gen.Querier) error {
+		lockedRun, lErr := q.GetRunByIDForUpdate(ctx, runID)
+		if lErr != nil {
+			if errors.Is(lErr, pgx.ErrNoRows) {
+				return errcode.NotFound("run not found")
+			}
+			return fmt.Errorf("lock run %d: %w", runID, lErr)
+		}
+		if consts.RunStatus(lockedRun.Status).IsTerminal() {
+			return errcode.Conflict("run is already in terminal state")
+		}
+
+		if _, cErr := q.CompareAndSwapStepStatus(ctx, gen.CompareAndSwapStepStatusParams{
+			RunID:    runID,
+			StepKey:  stepKey,
+			Status:   int16(consts.StepStatusRunning),
+			Status_2: int16(consts.StepStatusWaitingApproval),
+		}); cErr != nil {
+			if errors.Is(cErr, pgx.ErrNoRows) {
+				return errcode.Conflict("step is not waiting for approval")
+			}
+			return fmt.Errorf("cas approval step: %w", cErr)
+		}
+
+		var uErr error
+		updated, uErr = q.UpdateStepRunStateIfActive(ctx, gen.UpdateStepRunStateIfActiveParams{
+			RunID:        runID,
+			StepKey:      stepKey,
+			Status:       int16(nextStatus),
+			Revision:     stepRow.Revision,
+			Attempt:      stepRow.Attempt,
+			ExitCode:     nil,
+			Output:       outBytes,
+			ErrorMessage: errMsg,
+			StartedAt:    stepRow.StartedAt,
+			FinishedAt:   &now,
+		})
+		if uErr != nil {
+			if errors.Is(uErr, pgx.ErrNoRows) {
+				return errcode.Conflict("run is already in terminal state")
+			}
+			return fmt.Errorf("update approved step state: %w", uErr)
+		}
+
+		if _, aErr := q.UpsertStepAttempt(ctx, gen.UpsertStepAttemptParams{
+			RunID:        runID,
+			StepKey:      stepKey,
+			Revision:     stepRow.Revision,
+			Attempt:      maxInt32(stepRow.Attempt, 1),
+			Status:       int16(nextStatus),
+			Stdout:       fmt.Sprintf("approved=%v comment=%s\n", approved, comment),
+			Stderr:       "",
+			ExitCode:     nil,
+			Artifacts:    []byte(`[]`),
+			Outputs:      outBytes,
+			ErrorMessage: errMsg,
+			StartedAt:    derefTime(stepRow.StartedAt, now),
+			FinishedAt:   &now,
+		}); aErr != nil {
+			return fmt.Errorf("upsert approval attempt: %w", aErr)
+		}
+		return nil
 	})
 	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return StepRunDetail{}, errcode.Conflict("step is not waiting for approval")
-		}
-		return StepRunDetail{}, fmt.Errorf("cas approval step: %w", err)
+		return StepRunDetail{}, err
 	}
-
-	updated, err := dal.Get().UpdateStepRunStateIfActive(ctx, gen.UpdateStepRunStateIfActiveParams{
-		RunID:        runID,
-		StepKey:      stepKey,
-		Status:       int16(nextStatus),
-		Revision:     stepRow.Revision,
-		Attempt:      stepRow.Attempt,
-		ExitCode:     nil,
-		Output:       outBytes,
-		ErrorMessage: errMsg,
-		StartedAt:    stepRow.StartedAt,
-		FinishedAt:   &now,
-	})
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return StepRunDetail{}, errcode.Conflict("run is already in terminal state")
-		}
-		return StepRunDetail{}, fmt.Errorf("update approved step state: %w", err)
-	}
-
-	_, _ = dal.Get().UpsertStepAttempt(ctx, gen.UpsertStepAttemptParams{
-		RunID:        runID,
-		StepKey:      stepKey,
-		Revision:     stepRow.Revision,
-		Attempt:      maxInt32(stepRow.Attempt, 1),
-		Status:       int16(nextStatus),
-		Stdout:       fmt.Sprintf("approved=%v comment=%s\n", approved, comment),
-		Stderr:       "",
-		ExitCode:     nil,
-		Artifacts:    []byte(`[]`),
-		Outputs:      outBytes,
-		ErrorMessage: errMsg,
-		StartedAt:    derefTime(stepRow.StartedAt, now),
-		FinishedAt:   &now,
-	})
 
 	// 同步推进一步并唤醒后续节点调度，确保调用方随后查询状态一致。
 	s.dispatch(runID)
 	return toStepRunDetail(updated), nil
 }
 
-// CancelRun 取消处于非终态的执行实例并终止所有在途子进程与模型调用（Spec 002 B12）。
+// CancelRun 取消处于非终态的执行实例并终止所有在途子进程与模型调用（Spec 002 B12 / F06 / R48）。
 func (s *runService) CancelRun(ctx context.Context, runID int64) (RunDetail, error) {
 	if runID <= 0 {
 		return RunDetail{}, errcode.InvalidParam("invalid run id")
+	}
+	if err := s.ensureRecovered(ctx); err != nil {
+		return RunDetail{}, errcode.ServiceUnavailable("startup orphan recovery not completed", err)
 	}
 	runRow, err := dal.Get().GetRunByID(ctx, runID)
 	if err != nil {
@@ -867,7 +909,18 @@ func (s *runService) CancelRun(ctx context.Context, runID int64) (RunDetail, err
 	var updatedRun gen.WorkflowRun
 	var updatedSteps []gen.WorkflowStepRun
 
+	// F06: 在事务内使用 SELECT ... FOR UPDATE 锁定 workflow_runs 行，与 handlePushBack/ApproveStep 严格串行化。
 	err = dal.WithTx(ctx, func(q gen.Querier) error {
+		lockedRun, lErr := q.GetRunByIDForUpdate(ctx, runID)
+		if lErr != nil {
+			if errors.Is(lErr, pgx.ErrNoRows) {
+				return errcode.NotFound("run not found")
+			}
+			return fmt.Errorf("lock run for cancel: %w", lErr)
+		}
+		if consts.RunStatus(lockedRun.Status).IsTerminal() {
+			return errcode.Conflict("run is already in terminal state")
+		}
 		if cErr := q.CancelIncompleteStepRuns(ctx, runID); cErr != nil {
 			return fmt.Errorf("cancel incomplete step runs: %w", cErr)
 		}
@@ -878,12 +931,15 @@ func (s *runService) CancelRun(ctx context.Context, runID int64) (RunDetail, err
 		updatedRun, uErr = q.UpdateRunState(ctx, gen.UpdateRunStateParams{
 			ID:           runID,
 			Status:       int16(consts.RunStatusCancelled),
-			Outputs:      runRow.Outputs,
-			ErrorMessage: runRow.ErrorMessage,
-			StartedAt:    runRow.StartedAt,
+			Outputs:      lockedRun.Outputs,
+			ErrorMessage: lockedRun.ErrorMessage,
+			StartedAt:    lockedRun.StartedAt,
 			FinishedAt:   &now,
 		})
 		if uErr != nil {
+			if errors.Is(uErr, pgx.ErrNoRows) {
+				return errcode.Conflict("run is already in terminal state")
+			}
 			return fmt.Errorf("update cancelled run state: %w", uErr)
 		}
 		updatedSteps, uErr = q.ListStepRunsByRunID(ctx, runID)
@@ -896,6 +952,18 @@ func (s *runService) CancelRun(ctx context.Context, runID int64) (RunDetail, err
 		return RunDetail{}, err
 	}
 
+	// 等待并发中的 dispatch 释放控制器锁，同时取消并清空全部在途步骤登记，确保无延迟步骤写回（F06）。
+	s.ctrlMu.Lock()
+	ctrl, hasCtrl := s.controllers[runID]
+	s.ctrlMu.Unlock()
+	if hasCtrl {
+		ctrl.mu.Lock()
+		for k, fl := range ctrl.inFlight {
+			fl.cancel()
+			delete(ctrl.inFlight, k)
+		}
+		ctrl.mu.Unlock()
+	}
 	s.cleanupController(runID)
 	return toRunDetail(updatedRun, updatedSteps), nil
 }
@@ -927,7 +995,7 @@ func (s *runService) dispatch(runID int64) {
 		return
 	}
 
-	def, err := ir.ValidateDefinition(runRow.DefinitionSnapshot)
+	def, err := ir.ParseDefinitionSnapshot(runRow.DefinitionSnapshot)
 	if err != nil {
 		msg := "invalid definition snapshot: " + err.Error()
 		now := time.Now().UTC()
@@ -956,14 +1024,15 @@ func (s *runService) dispatch(runID int64) {
 		stepOutputs[st.StepKey] = decodeJSONMap(st.Output)
 	}
 
-	// 1. 若有步骤已 failed，将其所有仍为 pending 的传递下游步骤置为 skipped（Spec 002 B6）。
+	// 1. 若有步骤已 failed 或 cancelled，将其所有仍为 pending 的传递下游步骤置为 skipped（Spec 002 B6 / F06 / F10）。
 	now := time.Now().UTC()
 	for _, st := range steps {
-		if consts.StepStatus(st.Status) == consts.StepStatusFailed {
+		stStatus := consts.StepStatus(st.Status)
+		if stStatus == consts.StepStatusFailed || stStatus == consts.StepStatusCancelled {
 			for descKey := range def.Descendants[st.StepKey] {
 				desc := stepByKey[descKey]
 				if consts.StepStatus(desc.Status) == consts.StepStatusPending {
-					updated, uErr := dal.Get().UpdateStepRunState(dbCtx, gen.UpdateStepRunStateParams{
+					updated, uErr := dal.Get().UpdateStepRunStateIfActive(dbCtx, gen.UpdateStepRunStateIfActiveParams{
 						RunID:        runID,
 						StepKey:      descKey,
 						Status:       int16(consts.StepStatusSkipped),
@@ -975,9 +1044,13 @@ func (s *runService) dispatch(runID int64) {
 						StartedAt:    desc.StartedAt,
 						FinishedAt:   &now,
 					})
-					if uErr == nil {
-						stepByKey[descKey] = updated
+					if uErr != nil {
+						if errors.Is(uErr, pgx.ErrNoRows) {
+							return
+						}
+						continue
 					}
+					stepByKey[descKey] = updated
 				}
 			}
 		}
@@ -1018,7 +1091,7 @@ func (s *runService) dispatch(runID int64) {
 		stepDef := def.StepMap[key]
 		sr := stepByKey[key]
 		if stepDef.Type == consts.StepTypeApproval {
-			updated, uErr := dal.Get().UpdateStepRunState(dbCtx, gen.UpdateStepRunStateParams{
+			updated, uErr := dal.Get().UpdateStepRunStateIfActive(dbCtx, gen.UpdateStepRunStateIfActiveParams{
 				RunID:        runID,
 				StepKey:      key,
 				Status:       int16(consts.StepStatusWaitingApproval),
@@ -1030,14 +1103,18 @@ func (s *runService) dispatch(runID int64) {
 				StartedAt:    &now,
 				FinishedAt:   nil,
 			})
-			if uErr == nil {
-				stepByKey[key] = updated
+			if uErr != nil {
+				if errors.Is(uErr, pgx.ErrNoRows) {
+					return
+				}
+				continue
 			}
+			stepByKey[key] = updated
 			continue
 		}
 
 		nextAttempt := sr.Attempt + 1
-		updated, uErr := dal.Get().UpdateStepRunState(dbCtx, gen.UpdateStepRunStateParams{
+		updated, uErr := dal.Get().UpdateStepRunStateIfActive(dbCtx, gen.UpdateStepRunStateIfActiveParams{
 			RunID:        runID,
 			StepKey:      key,
 			Status:       int16(consts.StepStatusRunning),
@@ -1050,6 +1127,10 @@ func (s *runService) dispatch(runID int64) {
 			FinishedAt:   nil,
 		})
 		if uErr != nil {
+			if errors.Is(uErr, pgx.ErrNoRows) {
+				// F06: Run 已并发终态（如取消）或 revision 已变更，立即中止不再启动新协程。
+				return
+			}
 			logger.Error(dbCtx, "mark step running failed", zap.Int64("run_id", runID), zap.String("step_key", key), zap.Error(uErr))
 			continue
 		}
@@ -1169,6 +1250,10 @@ func (s *runService) recomputeAndPersistRunState(
 		return
 	}
 	if nextStatus.IsTerminal() {
+		// R10: Run 进入 cancelled 终态时同步清理任何残留未完成步骤，确保终态 Run 不含 pending/waiting 步骤。
+		if nextStatus == consts.RunStatusCancelled {
+			_ = dal.Get().CancelIncompleteStepRuns(ctx, runRow.ID)
+		}
 		s.cleanupController(runRow.ID)
 	}
 }
@@ -1486,14 +1571,16 @@ func detectArtifactContentType(relPath string, data []byte) string {
 	return http.DetectContentType(data)
 }
 
-func normalizeWorkspacePath(raw string) string {
+func normalizeWorkspacePath(raw string, evalLocalSymlinks bool) string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return ""
 	}
 	clean := filepath.Clean(trimmed)
-	if resolved, err := filepath.EvalSymlinks(clean); err == nil {
-		return filepath.Clean(resolved)
+	if evalLocalSymlinks {
+		if resolved, err := filepath.EvalSymlinks(clean); err == nil {
+			return filepath.Clean(resolved)
+		}
 	}
 	return clean
 }

@@ -88,6 +88,12 @@ SELECT id, assistant_id, title, created_by, created_at, updated_at, worker_id, w
 FROM assistant_sessions
 WHERE id = $1 AND assistant_id = $2;
 
+-- name: GetAssistantSessionByIDForUpdate :one
+SELECT id, assistant_id, title, created_by, created_at, updated_at, worker_id, workspace_path, spec_dir
+FROM assistant_sessions
+WHERE id = $1 AND assistant_id = $2
+FOR UPDATE;
+
 -- name: ListAssistantSessions :many
 SELECT id, assistant_id, title, created_by, created_at, updated_at, worker_id, workspace_path, spec_dir
 FROM assistant_sessions

@@ -15,10 +15,15 @@ SET
     stdout = stdout || $3,
     stderr = stderr || $4,
     updated_at = NOW()
-WHERE id = $1
-  AND worker_id = $2
-  AND status IN ('queued', 'running')
-RETURNING id, worker_id, run_id, step_run_id, step_key, task_type, status, payload, stdout, stderr, result, created_at, updated_at
+WHERE worker_tasks.id = $1
+  AND worker_tasks.worker_id = $2
+  AND worker_tasks.status IN ('queued', 'running')
+  AND EXISTS (
+      SELECT 1 FROM workflow_step_runs sr
+      WHERE sr.id = worker_tasks.step_run_id
+        AND sr.revision = worker_tasks.revision
+  )
+RETURNING worker_tasks.id, worker_tasks.worker_id, worker_tasks.run_id, worker_tasks.step_run_id, worker_tasks.step_key, worker_tasks.task_type, worker_tasks.status, worker_tasks.payload, worker_tasks.stdout, worker_tasks.stderr, worker_tasks.result, worker_tasks.created_at, worker_tasks.updated_at, worker_tasks.revision, worker_tasks.attempt
 `
 
 type AppendWorkerTaskLogsParams struct {
@@ -50,6 +55,8 @@ func (q *Queries) AppendWorkerTaskLogs(ctx context.Context, arg AppendWorkerTask
 		&i.Result,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.Revision,
+		&i.Attempt,
 	)
 	return i, err
 }
@@ -73,6 +80,24 @@ WHERE id = $1 AND status IN ('queued', 'running')
 
 func (q *Queries) CancelWorkerTask(ctx context.Context, id int64) error {
 	_, err := q.db.Exec(ctx, cancelWorkerTask, id)
+	return err
+}
+
+const cancelWorkerTasksByRunAndStepKeys = `-- name: CancelWorkerTasksByRunAndStepKeys :exec
+UPDATE worker_tasks
+SET status = 'cancelled', updated_at = NOW()
+WHERE run_id = $1
+  AND step_key = ANY($2::text[])
+  AND status IN ('queued', 'running')
+`
+
+type CancelWorkerTasksByRunAndStepKeysParams struct {
+	RunID   int64
+	Column2 []string
+}
+
+func (q *Queries) CancelWorkerTasksByRunAndStepKeys(ctx context.Context, arg CancelWorkerTasksByRunAndStepKeysParams) error {
+	_, err := q.db.Exec(ctx, cancelWorkerTasksByRunAndStepKeys, arg.RunID, arg.Column2)
 	return err
 }
 
@@ -112,11 +137,12 @@ WHERE id = (
       AND w.revoked = FALSE
       AND r.status IN (1, 2, 3, 7)
       AND sr.status IN (1, 2, 7)
+      AND sr.revision = wt.revision
     ORDER BY wt.id ASC
     LIMIT 1
     FOR UPDATE OF wt SKIP LOCKED
 )
-RETURNING id, worker_id, run_id, step_run_id, step_key, task_type, status, payload, stdout, stderr, result, created_at, updated_at
+RETURNING id, worker_id, run_id, step_run_id, step_key, task_type, status, payload, stdout, stderr, result, created_at, updated_at, revision, attempt
 `
 
 func (q *Queries) ClaimNextWorkerTask(ctx context.Context, workerID int64) (WorkerTask, error) {
@@ -136,6 +162,8 @@ func (q *Queries) ClaimNextWorkerTask(ctx context.Context, workerID int64) (Work
 		&i.Result,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.Revision,
+		&i.Attempt,
 	)
 	return i, err
 }
@@ -154,7 +182,12 @@ WHERE worker_tasks.id = $1
       WHERE r.id = worker_tasks.run_id
         AND r.status IN (1, 2, 3, 7)
   )
-RETURNING worker_tasks.id, worker_tasks.worker_id, worker_tasks.run_id, worker_tasks.step_run_id, worker_tasks.step_key, worker_tasks.task_type, worker_tasks.status, worker_tasks.payload, worker_tasks.stdout, worker_tasks.stderr, worker_tasks.result, worker_tasks.created_at, worker_tasks.updated_at
+  AND EXISTS (
+      SELECT 1 FROM workflow_step_runs sr
+      WHERE sr.id = worker_tasks.step_run_id
+        AND sr.revision = worker_tasks.revision
+  )
+RETURNING worker_tasks.id, worker_tasks.worker_id, worker_tasks.run_id, worker_tasks.step_run_id, worker_tasks.step_key, worker_tasks.task_type, worker_tasks.status, worker_tasks.payload, worker_tasks.stdout, worker_tasks.stderr, worker_tasks.result, worker_tasks.created_at, worker_tasks.updated_at, worker_tasks.revision, worker_tasks.attempt
 `
 
 type CompleteWorkerTaskParams struct {
@@ -186,6 +219,8 @@ func (q *Queries) CompleteWorkerTask(ctx context.Context, arg CompleteWorkerTask
 		&i.Result,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.Revision,
+		&i.Attempt,
 	)
 	return i, err
 }
@@ -198,30 +233,39 @@ INSERT INTO worker_tasks (
     step_key,
     task_type,
     status,
-    payload
-) VALUES (
-    $1, $2, $3, $4, $5, 'queued', $6
+    payload,
+    revision,
+    attempt
 )
-RETURNING id, worker_id, run_id, step_run_id, step_key, task_type, status, payload, stdout, stderr, result, created_at, updated_at
+SELECT
+    w.id, $2, $3, $4, $5, 'queued', $6, $7, $8
+FROM workers w
+WHERE w.id = $1
+  AND w.revoked = FALSE
+RETURNING id, worker_id, run_id, step_run_id, step_key, task_type, status, payload, stdout, stderr, result, created_at, updated_at, revision, attempt
 `
 
 type CreateWorkerTaskParams struct {
-	WorkerID  int64
+	ID        int64
 	RunID     int64
 	StepRunID int64
 	StepKey   string
 	TaskType  string
 	Payload   []byte
+	Revision  int32
+	Attempt   int32
 }
 
 func (q *Queries) CreateWorkerTask(ctx context.Context, arg CreateWorkerTaskParams) (WorkerTask, error) {
 	row := q.db.QueryRow(ctx, createWorkerTask,
-		arg.WorkerID,
+		arg.ID,
 		arg.RunID,
 		arg.StepRunID,
 		arg.StepKey,
 		arg.TaskType,
 		arg.Payload,
+		arg.Revision,
+		arg.Attempt,
 	)
 	var i WorkerTask
 	err := row.Scan(
@@ -238,12 +282,14 @@ func (q *Queries) CreateWorkerTask(ctx context.Context, arg CreateWorkerTaskPara
 		&i.Result,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.Revision,
+		&i.Attempt,
 	)
 	return i, err
 }
 
 const getWorkerTaskByID = `-- name: GetWorkerTaskByID :one
-SELECT id, worker_id, run_id, step_run_id, step_key, task_type, status, payload, stdout, stderr, result, created_at, updated_at
+SELECT id, worker_id, run_id, step_run_id, step_key, task_type, status, payload, stdout, stderr, result, created_at, updated_at, revision, attempt
 FROM worker_tasks
 WHERE id = $1 AND worker_id = $2
 `
@@ -270,6 +316,8 @@ func (q *Queries) GetWorkerTaskByID(ctx context.Context, arg GetWorkerTaskByIDPa
 		&i.Result,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.Revision,
+		&i.Attempt,
 	)
 	return i, err
 }

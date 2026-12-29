@@ -64,14 +64,19 @@ func AccessLog() gin.HandlerFunc {
 	}
 }
 
-// Timeout 为下游 DB/服务调用注入带截止时间的 context（对 SSE 流式请求及小助手对话端点放宽至 5 分钟，R22）。
+// Timeout 为下游 DB/服务调用注入带截止时间的 context（对 SSE、小助手对话及工作流同步 Chat 交互放宽至 5 分钟，R22 / F09）。
 func Timeout(d time.Duration) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		effective := d
+		p := c.Request.URL.Path
 		isAssistantChat := c.Request.Method == http.MethodPost &&
-			strings.HasPrefix(c.Request.URL.Path, "/api/v1/assistants/") &&
-			strings.HasSuffix(c.Request.URL.Path, "/messages")
-		if strings.Contains(c.GetHeader("Accept"), "text/event-stream") || isAssistantChat {
+			strings.HasPrefix(p, "/api/v1/assistants/") &&
+			strings.HasSuffix(p, "/messages")
+		isWorkflowSyncChat := c.Request.Method == http.MethodPost &&
+			strings.HasPrefix(p, "/api/v1/runs/") &&
+			strings.Contains(p, "/steps/") &&
+			(strings.HasSuffix(p, "/messages") || strings.HasSuffix(p, "/confirm"))
+		if strings.Contains(c.GetHeader("Accept"), "text/event-stream") || isAssistantChat || isWorkflowSyncChat {
 			if effective < 5*time.Minute {
 				effective = 5 * time.Minute
 			}

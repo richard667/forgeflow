@@ -1340,3 +1340,397 @@ func TestSpec002_B14_F04_CompleteWorkerTaskAtomicityIdempotencyAndLogs(t *testin
 		t.Fatalf("[F04] expected readable artifact, got %d %q", st, string(raw))
 	}
 }
+
+func TestSpec002_B6_B14_F08_F10_CancelledDownstreamSkippedAndIsolatedRetries(t *testing.T) {
+	harness.ResetDB(t, "")
+	srv := harness.StartServer(t, "")
+	token := srv.SignToken(t, "admin")
+
+	// Enroll remote worker
+	st, _, raw := srv.DoJSON(t, http.MethodPost, "/api/v1/workers/enroll-tokens", token, []byte(`{"note":"f08-f10"}`))
+	if st != http.StatusCreated {
+		t.Fatalf("enroll token: %d %s", st, string(raw))
+	}
+	var et struct {
+		Data struct {
+			Token string `json:"token"`
+		} `json:"data"`
+	}
+	harness.MustDecodeJSON(t, raw, &et)
+	regBody, _ := json.Marshal(map[string]any{"enroll_token": et.Data.Token, "name": "f08-worker", "runtimes": []map[string]any{}})
+	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workers/enroll", "", regBody)
+	if st != http.StatusCreated {
+		t.Fatalf("enroll worker: %d %s", st, string(raw))
+	}
+	var enrolled struct {
+		Data struct {
+			WorkerID    int64  `json:"worker_id"`
+			WorkerToken string `json:"worker_token"`
+		} `json:"data"`
+	}
+	harness.MustDecodeJSON(t, raw, &enrolled)
+
+	// Part 1 (F10): 2-step DAG where step1 reports cancelled -> step2 MUST become skipped (NOT pending)
+	cancelDef := map[string]any{
+		"schema_version": "v1",
+		"steps": []map[string]any{
+			{"key": "step1", "name": "Step 1", "type": "command", "with": map[string]any{"cmd": "echo 1"}},
+			{"key": "step2", "name": "Step 2", "type": "command", "depends_on": []string{"step1"}, "with": map[string]any{"cmd": "echo 2"}},
+		},
+	}
+	wf1Body, _ := json.Marshal(map[string]any{
+		"name": "F10 Cancelled Downstream WF", "worker_id": enrolled.Data.WorkerID, "definition": cancelDef,
+	})
+	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workflows", token, wf1Body)
+	if st != http.StatusCreated {
+		t.Fatalf("create wf1: %d %s", st, string(raw))
+	}
+	var wf1 apiEnvelope[workflowDTO]
+	harness.MustDecodeJSON(t, raw, &wf1)
+	act1Body, _ := json.Marshal(map[string]any{
+		"name": "F10 Cancelled Downstream WF", "status": "active", "worker_id": enrolled.Data.WorkerID, "definition": cancelDef,
+	})
+	st, _, raw = srv.DoJSON(t, http.MethodPut, fmt.Sprintf("/api/v1/workflows/%d", wf1.Data.ID), token, act1Body)
+	if st != http.StatusOK {
+		t.Fatalf("activate wf1: %d %s", st, string(raw))
+	}
+	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/workflows/%d/runs", wf1.Data.ID), token, []byte(`{}`))
+	if st != http.StatusCreated {
+		t.Fatalf("run1: %d %s", st, string(raw))
+	}
+	var run1 apiEnvelope[runDTO]
+	harness.MustDecodeJSON(t, raw, &run1)
+
+	pollPath := fmt.Sprintf("/api/v1/workers/%d/poll", enrolled.Data.WorkerID)
+	st, _, raw = srv.DoJSON(t, http.MethodPost, pollPath, enrolled.Data.WorkerToken, []byte(`{"timeout_sec":5}`))
+	if st != http.StatusOK {
+		t.Fatalf("poll1: %d %s", st, string(raw))
+	}
+	var p1 struct {
+		Data struct {
+			Task *struct {
+				ID int64 `json:"id"`
+			} `json:"task"`
+		} `json:"data"`
+	}
+	harness.MustDecodeJSON(t, raw, &p1)
+	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/workers/%d/tasks/%d/complete", enrolled.Data.WorkerID, p1.Data.Task.ID), enrolled.Data.WorkerToken, []byte(`{"status":"cancelled"}`))
+	if st != http.StatusOK {
+		t.Fatalf("complete cancelled: %d %s", st, string(raw))
+	}
+	done1 := pollRunStatus(t, srv, token, run1.Data.ID, "cancelled")
+	if step2 := findStep(t, done1, "step2"); step2.Status != "skipped" {
+		t.Fatalf("[F10] expected downstream step2 status='skipped' after upstream cancelled, got %+v", step2)
+	}
+
+	// Part 2 (F08): Remote isolated_copy harness without agent_ref dispatches to worker with fallback_clis,
+	// preserves attempt=1 vs attempt=2 logs independently, and ReadArtifact does NOT fall back to stale source repo file.
+	srcRepo := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(srcRepo, "artifacts"), 0o750); err != nil {
+		t.Fatalf("mkdir src artifacts: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(srcRepo, "artifacts", "stale.txt"), []byte("stale-from-source-repo"), 0o600); err != nil {
+		t.Fatalf("write stale: %v", err)
+	}
+	harnessDef := map[string]any{
+		"schema_version": "v1",
+		"steps": []map[string]any{
+			{
+				"key":   "code_step",
+				"name":  "Remote Harness Without AgentRef",
+				"type":  "harness",
+				"retry": map[string]any{"limit": 1, "interval_sec": 0},
+				"with": map[string]any{
+					"provider": "claude",
+					"fallback": []map[string]any{{"provider": "codex"}},
+					"prompt":   "implement feature",
+				},
+			},
+		},
+	}
+	wf2Body, _ := json.Marshal(map[string]any{
+		"name": "F08 Harness Retry WF", "worker_id": enrolled.Data.WorkerID, "workspace_path": srcRepo, "workspace_mode": "isolated_copy", "definition": harnessDef,
+	})
+	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workflows", token, wf2Body)
+	if st != http.StatusCreated {
+		t.Fatalf("create wf2: %d %s", st, string(raw))
+	}
+	var wf2 apiEnvelope[workflowDTO]
+	harness.MustDecodeJSON(t, raw, &wf2)
+	act2Body, _ := json.Marshal(map[string]any{
+		"name": "F08 Harness Retry WF", "status": "active", "worker_id": enrolled.Data.WorkerID, "workspace_path": srcRepo, "workspace_mode": "isolated_copy", "definition": harnessDef,
+	})
+	st, _, raw = srv.DoJSON(t, http.MethodPut, fmt.Sprintf("/api/v1/workflows/%d", wf2.Data.ID), token, act2Body)
+	if st != http.StatusOK {
+		t.Fatalf("activate wf2: %d %s", st, string(raw))
+	}
+	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/workflows/%d/runs", wf2.Data.ID), token, []byte(`{}`))
+	if st != http.StatusCreated {
+		t.Fatalf("run2: %d %s", st, string(raw))
+	}
+	var run2 apiEnvelope[runDTO]
+	harness.MustDecodeJSON(t, raw, &run2)
+
+	// Attempt 1: polls harness task (with fallback_clis: ["codex"]), uploads attempt-1 log, fails
+	st, _, raw = srv.DoJSON(t, http.MethodPost, pollPath, enrolled.Data.WorkerToken, []byte(`{"timeout_sec":5}`))
+	if st != http.StatusOK {
+		t.Fatalf("poll attempt 1: %d %s", st, string(raw))
+	}
+	var hp1 struct {
+		Data struct {
+			Task *struct {
+				ID           int64    `json:"id"`
+				FallbackCLIs []string `json:"fallback_clis"`
+			} `json:"task"`
+		} `json:"data"`
+	}
+	harness.MustDecodeJSON(t, raw, &hp1)
+	if hp1.Data.Task == nil || len(hp1.Data.Task.FallbackCLIs) != 1 || hp1.Data.Task.FallbackCLIs[0] != "codex" {
+		t.Fatalf("[F08] expected worker harness task with fallback_clis=[codex], got %s", string(raw))
+	}
+	_, _, _ = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/workers/%d/tasks/%d/logs", enrolled.Data.WorkerID, hp1.Data.Task.ID), enrolled.Data.WorkerToken, []byte(`{"stdout":"attempt-1-stream\n"}`))
+	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/workers/%d/tasks/%d/complete", enrolled.Data.WorkerID, hp1.Data.Task.ID), enrolled.Data.WorkerToken, []byte(`{"status":"failed","exit_code":1,"error_message":"transient"}`))
+	if st != http.StatusOK {
+		t.Fatalf("complete attempt 1: %d %s", st, string(raw))
+	}
+
+	// Attempt 2: polls retry task, uploads attempt-2 log, succeeds
+	st, _, raw = srv.DoJSON(t, http.MethodPost, pollPath, enrolled.Data.WorkerToken, []byte(`{"timeout_sec":5}`))
+	if st != http.StatusOK {
+		t.Fatalf("poll attempt 2: %d %s", st, string(raw))
+	}
+	var hp2 struct {
+		Data struct {
+			Task *struct {
+				ID int64 `json:"id"`
+			} `json:"task"`
+		} `json:"data"`
+	}
+	harness.MustDecodeJSON(t, raw, &hp2)
+	if hp2.Data.Task == nil {
+		t.Fatalf("[F08] expected retry task attempt 2, got nil")
+	}
+	_, _, _ = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/workers/%d/tasks/%d/logs", enrolled.Data.WorkerID, hp2.Data.Task.ID), enrolled.Data.WorkerToken, []byte(`{"stdout":"attempt-2-stream\n"}`))
+	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/workers/%d/tasks/%d/complete", enrolled.Data.WorkerID, hp2.Data.Task.ID), enrolled.Data.WorkerToken, []byte(`{"status":"succeeded","exit_code":0,"changed_files":["a.go"]}`))
+	if st != http.StatusOK {
+		t.Fatalf("complete attempt 2: %d %s", st, string(raw))
+	}
+
+	pollRunStatus(t, srv, token, run2.Data.ID, "succeeded")
+
+	// Verify attempt=1 and attempt=2 logs are strictly isolated (no overwrite!)
+	st, _, raw1 := srv.DoJSON(t, http.MethodGet, fmt.Sprintf("/api/v1/runs/%d/steps/code_step/logs?attempt=1", run2.Data.ID), token, nil)
+	if st != http.StatusOK || !strings.Contains(string(raw1), "attempt-1-stream") || strings.Contains(string(raw1), "attempt-2-stream") {
+		t.Fatalf("[F08] expected isolated attempt=1 logs, got %d %s", st, string(raw1))
+	}
+	st, _, raw2 := srv.DoJSON(t, http.MethodGet, fmt.Sprintf("/api/v1/runs/%d/steps/code_step/logs?attempt=2", run2.Data.ID), token, nil)
+	if st != http.StatusOK || !strings.Contains(string(raw2), "attempt-2-stream") || strings.Contains(string(raw2), "attempt-1-stream") {
+		t.Fatalf("[F08] expected isolated attempt=2 logs, got %d %s", st, string(raw2))
+	}
+
+	// Verify ReadArtifact does NOT fall back to stale.txt sitting in source repo for isolated_copy Worker Run!
+	st, _, raw = srv.DoJSON(t, http.MethodGet, fmt.Sprintf("/api/v1/runs/%d/artifacts/artifacts/stale.txt", run2.Data.ID), token, nil)
+	if st != http.StatusNotFound {
+		t.Fatalf("[F08] isolated_copy ReadArtifact must not fall back to source repo file, expected 404 got %d %q", st, string(raw))
+	}
+}
+
+func TestSpec002_B12_B14_R49_R52_R53_R54_HardeningSuite(t *testing.T) {
+	harness.ResetDB(t, "")
+	srv := harness.StartServer(t, "")
+	token := srv.SignToken(t, "admin")
+
+	// 1. R54: 8 concurrent cancels on a waiting_approval run -> 1x200, 7x409, ZERO 500s!
+	appDef := map[string]any{
+		"schema_version": "v1",
+		"steps":          []map[string]any{{"key": "gate", "name": "Gate", "type": "approval", "with": map[string]any{}}},
+	}
+	wfAppBody, _ := json.Marshal(map[string]any{"name": "R54 Cancel Race WF", "definition": appDef})
+	st, _, raw := srv.DoJSON(t, http.MethodPost, "/api/v1/workflows", token, wfAppBody)
+	if st != http.StatusCreated {
+		t.Fatalf("create app wf: %d %s", st, string(raw))
+	}
+	var wfApp apiEnvelope[workflowDTO]
+	harness.MustDecodeJSON(t, raw, &wfApp)
+	actAppBody, _ := json.Marshal(map[string]any{"name": "R54 Cancel Race WF", "status": "active", "definition": appDef})
+	st, _, raw = srv.DoJSON(t, http.MethodPut, fmt.Sprintf("/api/v1/workflows/%d", wfApp.Data.ID), token, actAppBody)
+	if st != http.StatusOK {
+		t.Fatalf("activate app wf: %d %s", st, string(raw))
+	}
+	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/workflows/%d/runs", wfApp.Data.ID), token, []byte(`{}`))
+	if st != http.StatusCreated {
+		t.Fatalf("trigger app run: %d %s", st, string(raw))
+	}
+	var appRun apiEnvelope[runDTO]
+	harness.MustDecodeJSON(t, raw, &appRun)
+	pollRunStatus(t, srv, token, appRun.Data.ID, "waiting_approval")
+
+	var ok200, conflict409, err500 atomic.Int32
+	var wg sync.WaitGroup
+	barrier := make(chan struct{})
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-barrier
+			code, _, _ := srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/runs/%d/cancel", appRun.Data.ID), token, nil)
+			switch code {
+			case http.StatusOK:
+				ok200.Add(1)
+			case http.StatusConflict:
+				conflict409.Add(1)
+			default:
+				err500.Add(1)
+			}
+		}()
+	}
+	close(barrier)
+	wg.Wait()
+	if ok200.Load() != 1 || conflict409.Load() != 7 || err500.Load() != 0 {
+		t.Fatalf("[R54] expected 1x200 7x409 0xother on concurrent cancel, got 200=%d 409=%d other=%d", ok200.Load(), conflict409.Load(), err500.Load())
+	}
+
+	// Enroll remote worker for R49 + R52 + R53
+	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workers/enroll-tokens", token, []byte(`{"note":"r52"}`))
+	if st != http.StatusCreated {
+		t.Fatalf("enroll token: %d %s", st, string(raw))
+	}
+	var et struct {
+		Data struct {
+			Token string `json:"token"`
+		} `json:"data"`
+	}
+	harness.MustDecodeJSON(t, raw, &et)
+	regBody, _ := json.Marshal(map[string]any{"enroll_token": et.Data.Token, "name": "r52-worker", "runtimes": []map[string]any{}})
+	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workers/enroll", "", regBody)
+	if st != http.StatusCreated {
+		t.Fatalf("enroll worker: %d %s", st, string(raw))
+	}
+	var enrolled struct {
+		Data struct {
+			WorkerID    int64  `json:"worker_id"`
+			WorkerToken string `json:"worker_token"`
+		} `json:"data"`
+	}
+	harness.MustDecodeJSON(t, raw, &enrolled)
+
+	// 2. R49: Remote worker workspace_path with local Server symlink MUST NOT be rewritten to Server symlink target
+	realTarget := t.TempDir()
+	symParent := t.TempDir()
+	remoteAliasPath := filepath.Join(symParent, "remote-link")
+	if err := os.Symlink(realTarget, remoteAliasPath); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	// 3. R52 & R53: Retryable command requiring out/res.txt
+	cmdDef := map[string]any{
+		"schema_version": "v1",
+		"steps": []map[string]any{
+			{
+				"key":   "gen",
+				"name":  "Generate",
+				"type":  "command",
+				"retry": map[string]any{"limit": 1, "interval_sec": 0},
+				"with":  map[string]any{"cmd": "echo gen"},
+				"outputs": map[string]any{
+					"res": map[string]any{"from": "file", "path": "out/res.txt"},
+				},
+			},
+		},
+	}
+	wfBody, _ := json.Marshal(map[string]any{
+		"name": "R49 R52 R53 WF", "worker_id": enrolled.Data.WorkerID, "workspace_path": remoteAliasPath, "workspace_mode": "isolated_copy", "definition": cmdDef,
+	})
+	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workflows", token, wfBody)
+	if st != http.StatusCreated {
+		t.Fatalf("create wf: %d %s", st, string(raw))
+	}
+	var wf apiEnvelope[workflowDTO]
+	harness.MustDecodeJSON(t, raw, &wf)
+	actBody, _ := json.Marshal(map[string]any{
+		"name": "R49 R52 R53 WF", "status": "active", "worker_id": enrolled.Data.WorkerID, "workspace_path": remoteAliasPath, "workspace_mode": "isolated_copy", "definition": cmdDef,
+	})
+	st, _, raw = srv.DoJSON(t, http.MethodPut, fmt.Sprintf("/api/v1/workflows/%d", wf.Data.ID), token, actBody)
+	if st != http.StatusOK {
+		t.Fatalf("activate wf: %d %s", st, string(raw))
+	}
+	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/workflows/%d/runs", wf.Data.ID), token, []byte(`{}`))
+	if st != http.StatusCreated {
+		t.Fatalf("trigger run: %d %s", st, string(raw))
+	}
+	var run apiEnvelope[runDTO]
+	harness.MustDecodeJSON(t, raw, &run)
+
+	pollPath := fmt.Sprintf("/api/v1/workers/%d/poll", enrolled.Data.WorkerID)
+	st, _, raw = srv.DoJSON(t, http.MethodPost, pollPath, enrolled.Data.WorkerToken, []byte(`{"timeout_sec":5}`))
+	if st != http.StatusOK {
+		t.Fatalf("poll attempt 1: %d %s", st, string(raw))
+	}
+	var p1 struct {
+		Data struct {
+			Task *struct {
+				ID            int64  `json:"id"`
+				WorkspacePath string `json:"workspace_path"`
+			} `json:"task"`
+		} `json:"data"`
+	}
+	harness.MustDecodeJSON(t, raw, &p1)
+	if p1.Data.Task == nil {
+		t.Fatalf("expected task 1, got nil")
+	}
+	if p1.Data.Task.WorkspacePath != remoteAliasPath {
+		t.Fatalf("[R49] remote workspace_path was rewritten by Server symlink: got %q want %q", p1.Data.Task.WorkspacePath, remoteAliasPath)
+	}
+
+	comp1Path := fmt.Sprintf("/api/v1/workers/%d/tasks/%d/complete", enrolled.Data.WorkerID, p1.Data.Task.ID)
+	// R10: Empty status must be rejected with 400 (NOT defaulted to succeeded!)
+	st, _, raw = srv.DoJSON(t, http.MethodPost, comp1Path, enrolled.Data.WorkerToken, []byte(`{"status":""}`))
+	if st != http.StatusBadRequest {
+		t.Fatalf("[R10] empty completion status expected 400, got %d body=%s", st, string(raw))
+	}
+
+	// R52: Conflicting artifact tree ("doc" + "doc/child") must return 400 and leave NO partial "doc" file!
+	st, _, raw = srv.DoJSON(t, http.MethodPost, comp1Path, enrolled.Data.WorkerToken, []byte(`{"status":"succeeded","exit_code":0,"artifacts":[{"path":"doc","content":"partial"},{"path":"doc/child","content":"conflict"}]}`))
+	if st != http.StatusBadRequest {
+		t.Fatalf("[R52] conflicting artifact tree expected 400, got %d body=%s", st, string(raw))
+	}
+	st, _, _ = srv.DoJSON(t, http.MethodGet, fmt.Sprintf("/api/v1/runs/%d/artifacts/doc", run.Data.ID), token, nil)
+	if st != http.StatusNotFound {
+		t.Fatalf("[R52] failed artifact upload left partial 'doc' readable (status=%d)", st)
+	}
+
+	// R53: Attempt 1 reports failed WITH out/res.txt -> must NOT publish stale file!
+	st, _, raw = srv.DoJSON(t, http.MethodPost, comp1Path, enrolled.Data.WorkerToken, []byte(`{"status":"failed","exit_code":1,"error_message":"boom","artifacts":[{"path":"out/res.txt","content":"from-failed-attempt"}]}`))
+	if st != http.StatusOK {
+		t.Fatalf("complete attempt 1 failed: %d %s", st, string(raw))
+	}
+	// R52: Conflicting payload on same terminal status must return 409!
+	st, _, raw = srv.DoJSON(t, http.MethodPost, comp1Path, enrolled.Data.WorkerToken, []byte(`{"status":"failed","exit_code":2,"error_message":"different"}`))
+	if st != http.StatusConflict {
+		t.Fatalf("[R52] duplicate complete with different payload expected 409, got %d body=%s", st, string(raw))
+	}
+
+	// Attempt 2 reports succeeded WITHOUT out/res.txt -> Run MUST FAIL (must NOT reuse failed attempt 1's file!)
+	st, _, raw = srv.DoJSON(t, http.MethodPost, pollPath, enrolled.Data.WorkerToken, []byte(`{"timeout_sec":5}`))
+	if st != http.StatusOK {
+		t.Fatalf("poll attempt 2: %d %s", st, string(raw))
+	}
+	var p2 struct {
+		Data struct {
+			Task *struct {
+				ID int64 `json:"id"`
+			} `json:"task"`
+		} `json:"data"`
+	}
+	harness.MustDecodeJSON(t, raw, &p2)
+	if p2.Data.Task == nil {
+		t.Fatalf("expected retry task 2, got nil")
+	}
+	comp2Path := fmt.Sprintf("/api/v1/workers/%d/tasks/%d/complete", enrolled.Data.WorkerID, p2.Data.Task.ID)
+	st, _, raw = srv.DoJSON(t, http.MethodPost, comp2Path, enrolled.Data.WorkerToken, []byte(`{"status":"succeeded","exit_code":0}`))
+	if st != http.StatusOK {
+		t.Fatalf("complete attempt 2: %d %s", st, string(raw))
+	}
+
+	pollRunStatus(t, srv, token, run.Data.ID, "failed")
+}

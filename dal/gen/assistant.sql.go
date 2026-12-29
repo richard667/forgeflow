@@ -314,6 +314,35 @@ func (q *Queries) GetAssistantSessionByID(ctx context.Context, arg GetAssistantS
 	return i, err
 }
 
+const getAssistantSessionByIDForUpdate = `-- name: GetAssistantSessionByIDForUpdate :one
+SELECT id, assistant_id, title, created_by, created_at, updated_at, worker_id, workspace_path, spec_dir
+FROM assistant_sessions
+WHERE id = $1 AND assistant_id = $2
+FOR UPDATE
+`
+
+type GetAssistantSessionByIDForUpdateParams struct {
+	ID          int64
+	AssistantID int64
+}
+
+func (q *Queries) GetAssistantSessionByIDForUpdate(ctx context.Context, arg GetAssistantSessionByIDForUpdateParams) (AssistantSession, error) {
+	row := q.db.QueryRow(ctx, getAssistantSessionByIDForUpdate, arg.ID, arg.AssistantID)
+	var i AssistantSession
+	err := row.Scan(
+		&i.ID,
+		&i.AssistantID,
+		&i.Title,
+		&i.CreatedBy,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.WorkerID,
+		&i.WorkspacePath,
+		&i.SpecDir,
+	)
+	return i, err
+}
+
 const insertAssistantSkill = `-- name: InsertAssistantSkill :exec
 INSERT INTO assistant_skills (assistant_id, skill_id, position)
 VALUES ($1, $2, $3)

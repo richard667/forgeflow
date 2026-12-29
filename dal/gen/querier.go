@@ -13,6 +13,7 @@ type Querier interface {
 	CancelIncompleteStepRuns(ctx context.Context, runID int64) error
 	CancelOrphanWorkerTasks(ctx context.Context) error
 	CancelWorkerTask(ctx context.Context, id int64) error
+	CancelWorkerTasksByRunAndStepKeys(ctx context.Context, arg CancelWorkerTasksByRunAndStepKeysParams) error
 	CancelWorkerTasksByRunID(ctx context.Context, runID int64) error
 	CancelWorkerTasksByWorkerID(ctx context.Context, workerID int64) error
 	ClaimNextWorkerTask(ctx context.Context, workerID int64) (WorkerTask, error)
@@ -46,6 +47,7 @@ type Querier interface {
 	GetAssistantByID(ctx context.Context, id int64) (Assistant, error)
 	GetAssistantByKey(ctx context.Context, key string) (Assistant, error)
 	GetAssistantSessionByID(ctx context.Context, arg GetAssistantSessionByIDParams) (AssistantSession, error)
+	GetAssistantSessionByIDForUpdate(ctx context.Context, arg GetAssistantSessionByIDForUpdateParams) (AssistantSession, error)
 	GetBuiltinWorker(ctx context.Context) (Worker, error)
 	GetLatestAssistantChatMessage(ctx context.Context, arg GetLatestAssistantChatMessageParams) (WorkflowChatMessage, error)
 	GetLatestDraftSpec(ctx context.Context, arg GetLatestDraftSpecParams) (*string, error)
@@ -53,6 +55,7 @@ type Querier interface {
 	GetLatestStepAttemptByRevision(ctx context.Context, arg GetLatestStepAttemptByRevisionParams) (WorkflowStepAttempt, error)
 	GetMaxChatTurn(ctx context.Context, arg GetMaxChatTurnParams) (int32, error)
 	GetRunByID(ctx context.Context, id int64) (WorkflowRun, error)
+	GetRunByIDForUpdate(ctx context.Context, id int64) (WorkflowRun, error)
 	GetSkillByID(ctx context.Context, id int64) (Skill, error)
 	GetSkillByKey(ctx context.Context, key string) (Skill, error)
 	GetStepAttemptByRevisionAndAttempt(ctx context.Context, arg GetStepAttemptByRevisionAndAttemptParams) (WorkflowStepAttempt, error)

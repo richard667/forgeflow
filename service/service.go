@@ -31,10 +31,11 @@ var (
 // Init 在 main 中初始化所有领域服务单例（子服务内部通过 config.Get() 读取配置）。
 func Init() {
 	once.Do(func() {
+		runSvc := run.NewRunService()
 		s = &Registry{
-			Health:    health.NewHealthService(),
+			Health:    health.NewHealthService(runSvc.EnsureRecovered),
 			Workflow:  workflow.NewWorkflowService(),
-			Run:       run.NewRunService(),
+			Run:       runSvc,
 			Skill:     skill.NewSkillService(),
 			Worker:    worker.NewWorkerService(),
 			Agent:     agent.NewAgentService(),

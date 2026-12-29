@@ -217,6 +217,7 @@ export function GlobalSettingsModal({
                   >
                     <option value="anthropic">anthropic</option>
                     <option value="openai_compatible">openai_compatible</option>
+                    <option value="huggingface">huggingface</option>
                   </select>
                   <div className="flex gap-1.5">
                     <input

@@ -21,6 +21,12 @@ SELECT id, workflow_id, workflow_version, status, trigger_type, triggered_by, pa
 FROM workflow_runs
 WHERE id = $1;
 
+-- name: GetRunByIDForUpdate :one
+SELECT id, workflow_id, workflow_version, status, trigger_type, triggered_by, params, started_at, finished_at, created_at, definition_snapshot, workspace_dir, outputs, error_message, worker_id, workspace_mode
+FROM workflow_runs
+WHERE id = $1
+FOR UPDATE;
+
 -- name: CountActiveInPlaceRuns :one
 SELECT COUNT(*)::bigint AS cnt
 FROM workflow_runs

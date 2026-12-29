@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"io"
@@ -8,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestProxy_AnthropicToHuggingFaceBridgeAndSecretIsolation(t *testing.T) {
@@ -155,5 +157,120 @@ func TestProxy_R21_ToolCallsBidirectionalAndStreamRejection(t *testing.T) {
 	}
 	if !strings.Contains(string(raw), `"stop_reason":"tool_use"`) || !strings.Contains(string(raw), `"name":"read_file"`) {
 		t.Fatalf("[R21] expected Anthropic tool_use response, got %s", string(raw))
+	}
+}
+
+func TestProxy_F12_SameProtocolSSEStreamingAndParallelToolMerge(t *testing.T) {
+	// 1. Same-protocol SSE streaming: upstream blocks chunk 2 until client confirms chunk 1 arrived (proves zero buffering)
+	const sseSecret = "sk-sse-secret-f12-redact"
+	firstChunkSeen := make(chan struct{})
+	sseUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		_, _ = io.WriteString(w, "data: {\"chunk\":1,\"leak\":\""+sseSecret+"\"}\n\n")
+		flusher.Flush()
+		select {
+		case <-firstChunkSeen:
+		case <-time.After(3 * time.Second):
+			t.Errorf("[F12] proxy buffered SSE chunk 1 instead of streaming incrementally")
+		}
+		_, _ = io.WriteString(w, "data: {\"chunk\":2}\n\n")
+		flusher.Flush()
+	}))
+	defer sseUpstream.Close()
+
+	psSSE, err := Start(UpstreamConfig{
+		Provider: "openai_compatible",
+		Model:    "gpt-4o-mini",
+		BaseURL:  sseUpstream.URL + "/v1",
+		APIKey:   sseSecret,
+	})
+	if err != nil {
+		t.Fatalf("start sse proxy: %v", err)
+	}
+	defer psSSE.Close()
+
+	req, _ := http.NewRequest(http.MethodPost, psSSE.BaseURL+"/v1/chat/completions", bytes.NewBufferString(`{"model":"gpt-4o-mini","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+psSSE.Placeholder)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("sse req: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	reader := bufio.NewReader(resp.Body)
+	line1, err := reader.ReadString('\n')
+	if err != nil {
+		t.Fatalf("[F12] read chunk 1 failed: %v", err)
+	}
+	if strings.Contains(line1, sseSecret) || !strings.Contains(line1, `"chunk":1`) {
+		t.Fatalf("[F12] chunk 1 missing or leaked secret: %q", line1)
+	}
+	close(firstChunkSeen)
+	rest, _ := io.ReadAll(reader)
+	if !strings.Contains(string(rest), `"chunk":2`) {
+		t.Fatalf("[F12] expected chunk 2 streamed after release, got %q", string(rest))
+	}
+
+	// 2. OpenAI -> Anthropic bridge merges consecutive role="tool" messages into ONE role="user" message with 2 tool_result blocks
+	var receivedMsgs []map[string]any
+	anthUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Messages []map[string]any `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		receivedMsgs = body.Messages
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":          "msg_1",
+			"model":       "claude-sonnet-4-20250514",
+			"stop_reason": "end_turn",
+			"content":     []map[string]any{{"type": "text", "text": "merged ok"}},
+		})
+	}))
+	defer anthUpstream.Close()
+
+	psBridge, err := Start(UpstreamConfig{
+		Provider: "anthropic",
+		Model:    "claude-sonnet-4-20250514",
+		BaseURL:  anthUpstream.URL,
+		APIKey:   "sk-ant-f12",
+	})
+	if err != nil {
+		t.Fatalf("start bridge proxy: %v", err)
+	}
+	defer psBridge.Close()
+
+	parallelToolPayload := `{
+		"model": "claude-sonnet-4-20250514",
+		"messages": [
+			{"role": "user", "content": "read two files"},
+			{"role": "assistant", "tool_calls": [
+				{"id": "call_a", "type": "function", "function": {"name": "read", "arguments": "{\"p\":\"a\"}"}},
+				{"id": "call_b", "type": "function", "function": {"name": "read", "arguments": "{\"p\":\"b\"}"}}
+			]},
+			{"role": "tool", "tool_call_id": "call_a", "content": "content-a"},
+			{"role": "tool", "tool_call_id": "call_b", "content": "content-b"}
+		]
+	}`
+	bReq, _ := http.NewRequest(http.MethodPost, psBridge.BaseURL+"/v1/chat/completions", bytes.NewBufferString(parallelToolPayload))
+	bReq.Header.Set("Content-Type", "application/json")
+	bReq.Header.Set("Authorization", "Bearer "+psBridge.Placeholder)
+	bResp, err := http.DefaultClient.Do(bReq)
+	if err != nil {
+		t.Fatalf("bridge req: %v", err)
+	}
+	_ = bResp.Body.Close()
+	if bResp.StatusCode != http.StatusOK {
+		t.Fatalf("[F12] bridge req expected 200, got %d", bResp.StatusCode)
+	}
+	// Expect 3 messages: user -> assistant -> single merged user (with 2 tool_result blocks)
+	if len(receivedMsgs) != 3 {
+		t.Fatalf("[F12] expected 3 Anthropic messages (consecutive tools merged into 1 user msg), got %d: %+v", len(receivedMsgs), receivedMsgs)
+	}
+	lastContent, ok := receivedMsgs[2]["content"].([]any)
+	if receivedMsgs[2]["role"] != "user" || !ok || len(lastContent) != 2 {
+		t.Fatalf("[F12] expected last user message to contain 2 tool_result blocks, got %+v", receivedMsgs[2])
 	}
 }

@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/rand"
@@ -32,6 +33,7 @@ type Server struct {
 	srv      *http.Server
 	upstream UpstreamConfig
 	hc       *http.Client
+	streamHC *http.Client
 }
 
 // Start 启动监听 127.0.0.1:0 的本地密钥隔离代理，供外部 harness CLI 使用占位凭证透明访问模型。
@@ -46,6 +48,7 @@ func Start(upstream UpstreamConfig) (*Server, error) {
 		Placeholder: placeholder,
 		upstream:    upstream,
 		hc:          &http.Client{Timeout: 120 * time.Second},
+		streamHC:    &http.Client{}, // F12: 流式透传不设总超时，由请求 ctx 生命周期控制。
 	}
 
 	mux := http.NewServeMux()
@@ -133,7 +136,7 @@ func (s *Server) forwardSameProtocol(w http.ResponseWriter, r *http.Request, bod
 		upReq.Header.Set("Authorization", "Bearer "+s.upstream.APIKey)
 	}
 
-	resp, err := s.hc.Do(upReq)
+	resp, err := s.streamHC.Do(upReq)
 	if err != nil {
 		msg := llm.SanitizeSecret(err.Error(), s.upstream.APIKey)
 		http.Error(w, fmt.Sprintf(`{"error":%q}`, msg), http.StatusBadGateway)
@@ -141,12 +144,40 @@ func (s *Server) forwardSameProtocol(w http.ResponseWriter, r *http.Request, bod
 	}
 	defer func() { _ = resp.Body.Close() }() // 关闭上游响应
 
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
-	sanitized := llm.SanitizeSecret(string(raw), s.upstream.APIKey)
 	ct := resp.Header.Get("Content-Type")
 	if ct == "" {
 		ct = "application/json"
 	}
+
+	// F12: 同协议 SSE 流式响应逐行脱敏透传并即时 Flush，杜绝整包缓冲、8MB 截断与 120s 总超时断开。
+	if strings.Contains(strings.ToLower(ct), "text/event-stream") {
+		w.Header().Set("Content-Type", ct)
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("X-Accel-Buffering", "no")
+		w.WriteHeader(resp.StatusCode)
+		flusher, canFlush := w.(http.Flusher)
+		if canFlush {
+			flusher.Flush()
+		}
+		reader := bufio.NewReader(resp.Body)
+		for {
+			chunk, readErr := reader.ReadString('\n')
+			if len(chunk) > 0 {
+				sanitized := llm.SanitizeSecret(chunk, s.upstream.APIKey)
+				_, _ = io.WriteString(w, sanitized)
+				if canFlush {
+					flusher.Flush()
+				}
+			}
+			if readErr != nil {
+				break
+			}
+		}
+		return
+	}
+
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	sanitized := llm.SanitizeSecret(string(raw), s.upstream.APIKey)
 	w.Header().Set("Content-Type", ct)
 	w.WriteHeader(resp.StatusCode)
 	_, _ = w.Write([]byte(sanitized))
@@ -397,15 +428,21 @@ func (s *Server) bridgeOpenAIToAnthropic(ctx context.Context, w http.ResponseWri
 			continue
 		}
 		if m.Role == "tool" {
+			blk := map[string]any{
+				"type":        "tool_result",
+				"tool_use_id": m.ToolCallID,
+				"content":     text,
+			}
+			// F12: 将连续多条并行 tool 结果合并进同一条 role=user 消息，满足 Anthropic 严格角色交替协议。
+			if len(msgs) > 0 && msgs[len(msgs)-1]["role"] == "user" {
+				if existingBlocks, ok := msgs[len(msgs)-1]["content"].([]map[string]any); ok {
+					msgs[len(msgs)-1]["content"] = append(existingBlocks, blk)
+					continue
+				}
+			}
 			msgs = append(msgs, map[string]any{
-				"role": "user",
-				"content": []map[string]any{
-					{
-						"type":        "tool_result",
-						"tool_use_id": m.ToolCallID,
-						"content":     text,
-					},
-				},
+				"role":    "user",
+				"content": []map[string]any{blk},
 			})
 			continue
 		}

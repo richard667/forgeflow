@@ -314,3 +314,35 @@ func TestResolveWorkspacePath_F02RejectsSymlinkEscape(t *testing.T) {
 		t.Fatalf("[F02] expected ResolveWorkspaceWritePath to reject writing through symlink")
 	}
 }
+
+func TestParseDefinitionSnapshot_R47AllowsLegacyKeysWhileStrictRejects(t *testing.T) {
+	legacyRaw := json.RawMessage(`{
+		"schema_version": "v1",
+		"models": {"m1": {"provider": "openai_compatible", "model": "gpt-4o-mini", "api_key_env": "KEY"}},
+		"steps": [
+			{
+				"key": "_ask",
+				"name": "Legacy Underscore Step",
+				"type": "chat",
+				"with": {"model_ref": "m1", "system_prompt": "hi", "output_file": "artifacts/spec.md"},
+				"outputs": {"_spec": {"from": "file", "path": "artifacts/spec.md"}}
+			}
+		]
+	}`)
+	if _, err := ValidateDefinition(legacyRaw); err == nil {
+		t.Fatalf("[R30] strict ValidateDefinition must reject leading underscore key '_ask'")
+	}
+	def, err := ParseDefinitionSnapshot(legacyRaw)
+	if err != nil {
+		t.Fatalf("[R47] ParseDefinitionSnapshot must accept historical '_ask' key, got err: %v", err)
+	}
+	if def.StepMap["_ask"] == nil {
+		t.Fatalf("[R47] expected _ask in parsed StepMap")
+	}
+
+	// Ensure normal keys containing 't', 'r', 'n' (like prep / turn / review_spec) also parse cleanly
+	normalRaw := json.RawMessage(`{"schema_version":"v1","steps":[{"key":"prep_turn","name":"Prep","type":"command","with":{"cmd":"echo ok"}}]}`)
+	if _, err := ParseDefinitionSnapshot(normalRaw); err != nil {
+		t.Fatalf("[R47] ParseDefinitionSnapshot must accept keys with t/r/n, got err: %v", err)
+	}
+}

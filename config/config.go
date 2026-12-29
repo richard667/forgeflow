@@ -159,6 +159,9 @@ func load(path string) (*Config, error) {
 	if c.Auth.JWTSecret == "" {
 		return nil, fmt.Errorf("auth.jwt_secret (or FORGEFLOW_JWT_SECRET) is required")
 	}
+	if c.Env == "prod" && c.Crypto.MasterKey == "" {
+		return nil, fmt.Errorf("crypto.master_key (or FORGEFLOW_MASTER_KEY) is required in prod env")
+	}
 	return &c, nil
 }
 
@@ -217,8 +220,8 @@ func applyDefaults(c *Config) {
 			"admin": "admin123",
 		}
 	}
-	if c.Crypto.MasterKey == "" {
-		// 非生产环境默认从 JWT Secret 派生稳定加密主密钥，避免开箱报错；生产环境建议配置 FORGEFLOW_MASTER_KEY。
+	if c.Crypto.MasterKey == "" && c.Env != "prod" {
+		// 非生产环境默认从 JWT Secret 派生稳定加密主密钥，避免开箱报错；生产环境强制要求独立配置 FORGEFLOW_MASTER_KEY（F11）。
 		c.Crypto.MasterKey = c.Auth.JWTSecret
 	}
 	if c.Worker.WorkRoot == "" {

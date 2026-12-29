@@ -155,17 +155,25 @@ export function RunDetailPage() {
     [run, selectedStepKey],
   )
 
-  // R34: 按 run + step + revision 隔离 Spec 草案与人工编辑状态，避免切换步骤或打回后提交过期草案。
+  // R34/F14: 按 run + step + revision 隔离 Spec 草案与人工编辑状态，并用请求序号防止切换步骤时乱序覆盖。
   const draftStateKey = run && selectedStep ? `${run.id}:${selectedStep.step_key}:${selectedStep.revision}` : ''
   const currentDraftEntry = draftStateKey ? draftByKey[draftStateKey] : undefined
   const draftSpec = currentDraftEntry?.text ?? ''
+  const stepDetailSeqRef = useRef(0)
+  const selectedStepKeyRef = useRef(selectedStepKey)
+  selectedStepKeyRef.current = selectedStepKey
 
   const loadStepDetails = useCallback(async () => {
     if (!run || !selectedStep) return
+    const reqSeq = ++stepDetailSeqRef.current
+    const stepKeySnap = selectedStep.step_key
     const targetKey = `${run.id}:${selectedStep.step_key}:${selectedStep.revision}`
     try {
       if (selectedStep.type === 'chat') {
         const msgs = await api.listChatMessages(run.id, selectedStep.step_key)
+        if (stepDetailSeqRef.current !== reqSeq || selectedStepKeyRef.current !== stepKeySnap) {
+          return
+        }
         setChatMsgs(msgs)
         const latestInRev = [...msgs].reverse().find((m) => m.revision === selectedStep.revision && m.role === 'assistant')
         const latestDraft = latestInRev?.draft_spec || ''
@@ -177,6 +185,9 @@ export function RunDetailPage() {
         }
       }
       const l = await api.getStepLogs(run.id, selectedStep.step_key)
+      if (stepDetailSeqRef.current !== reqSeq || selectedStepKeyRef.current !== stepKeySnap) {
+        return
+      }
       setLogs(l)
     } catch {
       // ignore transient

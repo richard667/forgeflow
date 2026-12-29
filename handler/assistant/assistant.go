@@ -96,6 +96,7 @@ type assistantResp struct {
 
 type writeSpecReq struct {
 	SessionID     *int64 `json:"session_id"`
+	WorkerID      *int64 `json:"worker_id"`
 	WorkspacePath string `json:"workspace_path"`
 	SpecDir       string `json:"spec_dir"`
 	Filename      string `json:"filename"`
@@ -463,6 +464,10 @@ func SendMessage(c *gin.Context) {
 		return
 	}
 
+	// F09: 无论是流式还是非流式小助手推理，均放开 http.Server 全局 WriteTimeout，由请求上下文精确控制超时。
+	rc := http.NewResponseController(c.Writer)
+	_ = rc.SetWriteDeadline(time.Time{})
+
 	wantStream := req.Stream || strings.Contains(c.GetHeader("Accept"), "text/event-stream")
 	if !wantStream {
 		res, err := service.Get().Assistant.SendMessage(ctx, assistantsvc.SendMessageInput{
@@ -482,9 +487,7 @@ func SendMessage(c *gin.Context) {
 		return
 	}
 
-	// 真正端到端 SSE 流式输出：放开 WriteTimeout 并随上游 token 到达即时 flush（Spec 006 B5）。
-	rc := http.NewResponseController(c.Writer)
-	_ = rc.SetWriteDeadline(time.Time{})
+	// 真正端到端 SSE 流式输出：随上游 token 到达即时 flush（Spec 006 B5）。
 
 	flusher, canFlush := c.Writer.(http.Flusher)
 	headerSent := false
@@ -571,9 +574,19 @@ func ListSpecs(c *gin.Context) {
 		}
 		sessionID = &parsed
 	}
+	var workerID *int64
+	if rawWID := c.Query("worker_id"); rawWID != "" {
+		parsed, pErr := strconv.ParseInt(rawWID, 10, 64)
+		if pErr != nil || parsed <= 0 {
+			writeError(c, errcode.InvalidParam("invalid worker_id"))
+			return
+		}
+		workerID = &parsed
+	}
 	res, err := service.Get().Assistant.ListSpecs(ctx, assistantsvc.ListSpecsInput{
 		AssistantID:   id,
 		SessionID:     sessionID,
+		WorkerID:      workerID,
 		WorkspacePath: c.Query("workspace_path"),
 		SpecDir:       c.Query("spec_dir"),
 	})
@@ -615,6 +628,7 @@ func WriteSpec(c *gin.Context) {
 	res, err := service.Get().Assistant.WriteSpec(ctx, assistantsvc.WriteSpecInput{
 		AssistantID:   id,
 		SessionID:     req.SessionID,
+		WorkerID:      req.WorkerID,
 		WorkspacePath: req.WorkspacePath,
 		SpecDir:       req.SpecDir,
 		Filename:      req.Filename,

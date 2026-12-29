@@ -82,9 +82,17 @@ func main() {
 	runhandler.RegisterRoutes(router)
 	webuihandler.RegisterRoutes(router)
 
-	// 可选启用内置本地 Worker：自动发现本机安装的 CLI（claude/codex/opencode/gemini）并保持心跳在线。
+	// 可选启用内置本地 Worker：自动发现本机安装的 CLI（claude/codex/opencode/gemini）并保持心跳在线；
+	// 纳入 workerWg 并在优雅关闭时先行等待其终止子进程与还原 Skill Overlay（F07）。
+	workerCtx, workerCancel := context.WithCancel(ctx)
+	defer workerCancel()
+	var workerWg sync.WaitGroup
 	if cfg.Worker.IsBuiltinLocalEnabled() {
-		go startBuiltinLocalHeartbeat(ctx, cfg)
+		workerWg.Add(1)
+		go func() {
+			defer workerWg.Done()
+			startBuiltinLocalHeartbeat(workerCtx, cfg)
+		}()
 	}
 
 	srv := &http.Server{
@@ -108,6 +116,7 @@ func main() {
 
 	select {
 	case err := <-errCh:
+		workerCancel()
 		if err != nil {
 			logger.Error(ctx, "http server exited unexpectedly", zap.Error(err))
 		}
@@ -115,6 +124,20 @@ func main() {
 		logger.Info(context.Background(), "shutdown signal received, draining requests")
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.Server.ShutdownTimeout())
 		defer cancel()
+
+		// F07: 先取消内置本地 Worker 并等待子进程清理与 Overlay 还原（带超时上限），再关闭 HTTP 服务与 Run 引擎。
+		workerCancel()
+		workerDone := make(chan struct{})
+		go func() {
+			workerWg.Wait()
+			close(workerDone)
+		}()
+		select {
+		case <-workerDone:
+		case <-shutdownCtx.Done():
+			logger.Warn(shutdownCtx, "builtin local worker shutdown timed out")
+		}
+
 		if err := srv.Shutdown(shutdownCtx); err != nil {
 			logger.Error(shutdownCtx, "graceful shutdown failed", zap.Error(err))
 		}
@@ -165,13 +188,19 @@ func startBuiltinLocalHeartbeat(ctx context.Context, cfg *config.Config) {
 		WorkRoot:    cfg.Worker.WorkRoot,
 		CustomSpecs: customSpecs,
 	}
-	go runner.RunPollLoop(ctx)
+	var pollWg sync.WaitGroup
+	pollWg.Add(1)
+	go func() {
+		defer pollWg.Done()
+		runner.RunPollLoop(ctx)
+	}()
 
 	ticker := time.NewTicker(15 * time.Second)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
+			pollWg.Wait()
 			return
 		case <-ticker.C:
 			hbCtx, hbCancel := context.WithTimeout(ctx, 5*time.Second)

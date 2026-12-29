@@ -393,10 +393,11 @@ export const api = {
 
   async listAssistantSpecs(
     assistantId: number,
-    opts?: { session_id?: number | null; workspace_path?: string; spec_dir?: string },
+    opts?: { session_id?: number | null; worker_id?: number | null; workspace_path?: string; spec_dir?: string },
   ): Promise<AssistantSpecListDTO> {
     const qs = new URLSearchParams()
     if (opts?.session_id) qs.set('session_id', String(opts.session_id))
+    if (opts?.worker_id) qs.set('worker_id', String(opts.worker_id))
     if (opts?.workspace_path) qs.set('workspace_path', opts.workspace_path)
     if (opts?.spec_dir) qs.set('spec_dir', opts.spec_dir)
     const suffix = qs.toString() ? `?${qs.toString()}` : ''
@@ -409,6 +410,7 @@ export const api = {
       filename: string
       content: string
       session_id?: number | null
+      worker_id?: number | null
       workspace_path?: string
       spec_dir?: string
     },
@@ -453,6 +455,13 @@ export const api = {
     })
 
     if (!resp.ok) {
+      // F18: 流式端点遇到 401 时同样清理本地凭证并跳转登录页。
+      if (resp.status === 401) {
+        clearAuth()
+        if (window.location.pathname !== '/login') {
+          window.location.href = '/login'
+        }
+      }
       const text = await resp.text()
       let msg = text || resp.statusText
       try {

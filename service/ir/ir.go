@@ -120,14 +120,16 @@ type MaterializedAgentProfile struct {
 
 // BoundWorkerMeta 表示 Workflow 绑定的目标 Worker 元信息，用于静态兼容性校验（Spec 003 B11）。
 type BoundWorkerMeta struct {
-	ID       int64
-	Name     string
-	Labels   []string
-	Runtimes []string // 已发现且可用的 cli_type 列表
+	ID        int64
+	Name      string
+	IsBuiltin bool
+	Labels    []string
+	Runtimes  []string // 已发现且可用的 cli_type 列表
 }
 
-// ResolvedAssistantMeta 表示物化锁定进 Run 快照的 AI 小助手非敏感配置（R23，严禁包含明文 api_key）。
+// ResolvedAssistantMeta 表示物化锁定进 Run 快照的 AI 小助手非敏感配置（R23/R56，严禁包含明文 api_key）。
 type ResolvedAssistantMeta struct {
+	AssistantID  int64    `json:"assistant_id,omitempty"`
 	Key          string   `json:"key"`
 	Name         string   `json:"name"`
 	Provider     string   `json:"provider,omitempty"`
@@ -190,8 +192,24 @@ type HarnessWith struct {
 	MaterializedAgent *MaterializedAgentProfile `json:"materialized_agent,omitempty"`
 }
 
-// ValidateDefinition 对 workflows.definition 执行完整静态定义、DAG、模型、路径与引用预检。
+// ValidateDefinition 对新创建或发布的 workflows.definition 执行完整严格静态定义、DAG、模型、路径与引用预检。
 func ValidateDefinition(raw json.RawMessage) (*Definition, error) {
+	return validateDefinitionInternal(raw, true)
+}
+
+// ParseDefinitionSnapshot 用于运行期解析已落库的 definition_snapshot（R47/F17）：兼容历史版本已创建的下划线/旧式 step/output key。
+func ParseDefinitionSnapshot(raw json.RawMessage) (*Definition, error) {
+	return validateDefinitionInternal(raw, false)
+}
+
+func isValidKey(k string, strict bool) bool {
+	if strict {
+		return stepKeyPattern.MatchString(k)
+	}
+	return k != "" && !strings.ContainsAny(k, "/\\ \t\r\n")
+}
+
+func validateDefinitionInternal(raw json.RawMessage, strictKeys bool) (*Definition, error) {
 	if len(raw) == 0 {
 		return nil, errors.New("definition: must be a non-empty JSON object")
 	}
@@ -229,8 +247,8 @@ func ValidateDefinition(raw json.RawMessage) (*Definition, error) {
 		if strings.TrimSpace(s.Key) == "" {
 			return nil, fmt.Errorf("%s.key: is required", prefix)
 		}
-		// R30: 统一可寻址步骤 key 语法，禁止斜线、空白符及非法字符。
-		if !stepKeyPattern.MatchString(s.Key) {
+		// R30/R47: 发布期执行严格 key 语法，运行期解析历史快照兼容旧式非空无路径分隔键。
+		if !isValidKey(s.Key, strictKeys) {
 			return nil, fmt.Errorf("%s.key: invalid step key %q (must match ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$)", prefix, s.Key)
 		}
 		if _, dup := def.StepMap[s.Key]; dup {
@@ -291,7 +309,7 @@ func ValidateDefinition(raw json.RawMessage) (*Definition, error) {
 	}
 
 	// 校验步骤 with 内与顶层 outputs 中的 ${steps.<step_key>.outputs.<k>} 引用。
-	if err := validateStepReferences(&def); err != nil {
+	if err := validateStepReferences(&def, strictKeys); err != nil {
 		return nil, err
 	}
 
@@ -680,7 +698,7 @@ func pathsOverlap(a, b string) bool {
 	return strings.HasPrefix(na+"/", nb+"/") || strings.HasPrefix(nb+"/", na+"/")
 }
 
-func validateStepReferences(def *Definition) error {
+func validateStepReferences(def *Definition, strictKeys bool) error {
 	for i := range def.Steps {
 		s := &def.Steps[i]
 		var withVal any
@@ -691,9 +709,9 @@ func validateStepReferences(def *Definition) error {
 		}
 		var refs []string
 		collectStrings(withVal, &refs)
-		// R31: 同时检查步骤 outputs 路径中的模板引用，禁止发布期漏检未知/非上游引用。
+		// R31/R47: 检查步骤 outputs 路径中的模板引用，发布期严格校验 output key。
 		for outKey, outSpec := range s.Outputs {
-			if !stepKeyPattern.MatchString(outKey) {
+			if !isValidKey(outKey, strictKeys) {
 				return fmt.Errorf("definition.steps[%d].outputs.%s: invalid output key", i, outKey)
 			}
 			if outSpec.Path != "" {

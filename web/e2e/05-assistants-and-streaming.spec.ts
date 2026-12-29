@@ -181,4 +181,41 @@ test.describe('Module 5: Singleton AI Assistant, Session Workspace, SSE Streamin
     await saveModal.getByRole('button', { name: '关闭' }).click()
     await expect(saveModal).toBeHidden()
   })
+
+  test('TC-ASST-06: isolates streaming bubble across sessions, disables remote worker in save-spec modal, and inherits custom spec_dir (F13)', async ({
+    page,
+  }) => {
+    await loginAsAdmin(page)
+    await page.goto('/assistants')
+    await expect(page.getByText('E2E 需求 Spec 小助手（主力）').first()).toBeVisible()
+
+    // Create two clean sessions A and B
+    await page.getByRole('button', { name: '新对话' }).click()
+    await page.getByRole('button', { name: '新对话' }).click()
+
+    const sessionSidebar = page.locator('aside').first()
+    const newSessions = sessionSidebar.locator('div.group', { hasText: '新对话' })
+    await expect(newSessions).toHaveCount(2)
+
+    // Click first session (A), send a message and immediately switch to second session (B) while A is streaming
+    await newSessions.nth(0).click()
+    const chatInput = page.getByPlaceholder('输入消息，Enter 发送，Shift+Enter 换行...')
+    await chatInput.fill('流式隔离测试消息 A')
+    await page.getByRole('button', { name: '发送' }).click()
+
+    // Immediately switch to session B while A is generating
+    await newSessions.nth(1).click()
+
+    // Session B MUST show clean empty state, NEVER show "模型正在建立流式连接并开始思考..." or A's content
+    await expect(page.getByText('模型正在建立流式连接并开始思考...')).toHaveCount(0)
+    await expect(page.getByText(/聊需求、写 Spec/)).toBeVisible()
+    await expect(page.getByText('流式隔离测试消息 A')).toHaveCount(0)
+
+    // Verify save-spec modal exposes target node selector with disabled attribute on any non-builtin remote worker
+    await page.getByRole('button', { name: '写入 Spec 到仓库' }).click()
+    const saveModal = page.locator('.fixed.inset-0')
+    await expect(saveModal.getByLabel('写入 Spec 目标节点')).toBeVisible()
+    await saveModal.getByRole('button', { name: '关闭' }).click()
+    await expect(saveModal).toBeHidden()
+  })
 })

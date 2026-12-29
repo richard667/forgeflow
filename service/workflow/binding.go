@@ -58,10 +58,11 @@ func LookupBoundWorkerMeta(ctx context.Context, workerID *int64) (*ir.BoundWorke
 		}
 	}
 	return &ir.BoundWorkerMeta{
-		ID:       w.ID,
-		Name:     w.Name,
-		Labels:   labels,
-		Runtimes: avail,
+		ID:        w.ID,
+		Name:      w.Name,
+		IsBuiltin: w.IsBuiltin,
+		Labels:    labels,
+		Runtimes:  avail,
 	}, nil
 }
 
@@ -146,8 +147,9 @@ func ResolveBindingsFromDAL(ctx context.Context, workerID *int64, raw json.RawMe
 				v := int(*asst.MaxTokens)
 				maxTok = &v
 			}
-			// R23: 冻结非敏感配置及完整 Skills 提示词到快照（绝不含明文 api_key）。
+			// R23/R56: 冻结非敏感配置、不可复用 AssistantID 及完整 Skills 提示词到快照（绝不含明文 api_key）。
 			return &ir.ResolvedAssistantMeta{
+				AssistantID:  asst.ID,
 				Key:          asst.Key,
 				Name:         asst.Name,
 				Provider:     asst.Provider,

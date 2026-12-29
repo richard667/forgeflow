@@ -8,9 +8,11 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strings"
 	"syscall"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/richard667/forgeflow/config"
 	"github.com/richard667/forgeflow/consts"
 	"github.com/richard667/forgeflow/dal"
@@ -110,7 +112,7 @@ func (e *commandExecutor) Execute(ctx context.Context, ec *StepExecContext) Step
 				}
 			}
 			now := time.Now().UTC()
-			_, _ = dal.Get().UpdateStepRunStateIfActive(context.Background(), gen.UpdateStepRunStateIfActiveParams{
+			if _, uErr := dal.Get().UpdateStepRunStateIfActive(context.Background(), gen.UpdateStepRunStateIfActiveParams{
 				RunID:        ec.RunID,
 				StepKey:      ec.Step.Key,
 				Status:       int16(consts.StepStatusRunning),
@@ -121,24 +123,32 @@ func (e *commandExecutor) Execute(ctx context.Context, ec *StepExecContext) Step
 				ErrorMessage: nil,
 				StartedAt:    &now,
 				FinishedAt:   nil,
-			})
+			}); errors.Is(uErr, pgx.ErrNoRows) {
+				return StepExecResult{Status: consts.StepStatusCancelled}
+			}
 		}
 
 		started := time.Now().UTC()
 		var res StepExecResult
+		var uploadedArts []WorkerArtifactUpload
 		if isRemote {
 			timeoutSec := 0
 			if ec.Step.TimeoutSec != nil {
 				timeoutSec = *ec.Step.TimeoutSec
 			}
+			inlineInputs := collectRunArchiveInlineFiles(ec.RunID, ec.WorkspaceDir, ec.WorkspaceMode, true)
 			comp, dErr := ec.DispatchTask(ctx, *ec.WorkerID, ec.RunID, ec.StepRunID, ec.Step.Key, "command", WorkerTaskPayload{
-				WorkspacePath: ec.WorkspaceDir,
-				WorkspaceMode: ec.WorkspaceMode,
-				Cmd:           renderedCmd,
-				Env:           renderedEnv,
-				OutputFiles:   declaredOutFiles,
-				TimeoutSec:    timeoutSec,
+				WorkspacePath:    ec.WorkspaceDir,
+				WorkspaceMode:    ec.WorkspaceMode,
+				Cmd:              renderedCmd,
+				Env:              renderedEnv,
+				InlineInputFiles: inlineInputs,
+				OutputFiles:      declaredOutFiles,
+				TimeoutSec:       timeoutSec,
+				Revision:         ec.Revision,
+				Attempt:          attemptNum,
 			})
+			uploadedArts = comp.Artifacts
 			if dErr != nil {
 				if ctx.Err() != nil {
 					return StepExecResult{Status: consts.StepStatusCancelled}
@@ -191,6 +201,10 @@ func (e *commandExecutor) Execute(ctx context.Context, ec *StepExecContext) Step
 			outputs, artifacts, outErr := extractStepOutputs(ec.Step, artifactDir, ec.Params, ec.StepOutputs, res.Stdout, map[string]any{
 				"exit_code": derefInt32(res.ExitCode, 0),
 			})
+			// R53: 非 in_place 远程命令必须验证每个必需文件产物由本次尝试产出，防止沿用先前失败尝试的残留文件。
+			if outErr == nil && isRemote && strings.TrimSpace(ec.WorkspaceMode) != "in_place" {
+				outErr = verifyUploadedArtifacts(artifacts, uploadedArts)
+			}
 			if outErr != nil {
 				res.Status = consts.StepStatusFailed
 				res.ErrorMessage = outErr.Error()

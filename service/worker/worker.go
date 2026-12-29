@@ -472,34 +472,34 @@ func (s *workerService) Revoke(ctx context.Context, id int64) (Worker, error) {
 	return toDomain(revokedRow), nil
 }
 
-// Delete 删除指定 Worker；若为内置节点或仍被工作流/Agent/活跃 Run 引用则拒绝删除（R05 / Spec 004 B4）。
+// Delete 删除指定 Worker；在同一事务内校验内置节点与全部引用（含 workflows/agents/active_runs/assistant_sessions，R05/R26/F17）。
 func (s *workerService) Delete(ctx context.Context, id int64) error {
 	if id <= 0 {
 		return errcode.InvalidParam("invalid worker id")
 	}
-	w, err := dal.Get().GetWorkerByID(ctx, id)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return errcode.NotFound("worker not found")
-		}
-		return fmt.Errorf("lookup worker %d: %w", id, err)
-	}
-	if w.IsBuiltin {
-		return errcode.Conflict("builtin local worker cannot be deleted")
-	}
-	refs, err := dal.Get().CountWorkerReferences(ctx, &id)
-	if err != nil {
-		return fmt.Errorf("count references for worker %d: %w", id, err)
-	}
-	if refs.WorkflowCount > 0 || refs.AgentCount > 0 || refs.ActiveRunCount > 0 {
-		return errcode.Conflict(fmt.Sprintf(
-			"worker %q is still referenced (workflows=%d, agents=%d, active_runs=%d); unbind or finish them before deleting",
-			w.Name, refs.WorkflowCount, refs.AgentCount, refs.ActiveRunCount,
-		))
-	}
 
 	var affected int64
-	err = dal.WithTx(ctx, func(q gen.Querier) error {
+	err := dal.WithTx(ctx, func(q gen.Querier) error {
+		w, lErr := q.GetWorkerByID(ctx, id)
+		if lErr != nil {
+			if errors.Is(lErr, pgx.ErrNoRows) {
+				return errcode.NotFound("worker not found")
+			}
+			return fmt.Errorf("lookup worker %d: %w", id, lErr)
+		}
+		if w.IsBuiltin {
+			return errcode.Conflict("builtin local worker cannot be deleted")
+		}
+		refs, rErr := q.CountWorkerReferences(ctx, &id)
+		if rErr != nil {
+			return fmt.Errorf("count references for worker %d: %w", id, rErr)
+		}
+		if refs.WorkflowCount > 0 || refs.AgentCount > 0 || refs.ActiveRunCount > 0 || refs.SessionCount > 0 {
+			return errcode.Conflict(fmt.Sprintf(
+				"worker %q is still referenced (workflows=%d, agents=%d, active_runs=%d, assistant_sessions=%d); unbind or finish them before deleting",
+				w.Name, refs.WorkflowCount, refs.AgentCount, refs.ActiveRunCount, refs.SessionCount,
+			))
+		}
 		if cErr := q.CancelWorkerTasksByWorkerID(ctx, id); cErr != nil {
 			return cErr
 		}
@@ -511,7 +511,7 @@ func (s *workerService) Delete(ctx context.Context, id int64) error {
 		return nil
 	})
 	if err != nil {
-		return fmt.Errorf("delete worker %d: %w", id, err)
+		return err
 	}
 	if affected == 0 {
 		return errcode.NotFound("worker not found")

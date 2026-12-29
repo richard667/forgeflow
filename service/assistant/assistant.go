@@ -85,6 +85,7 @@ type ListSpecsResult struct {
 type ListSpecsInput struct {
 	AssistantID   int64
 	SessionID     *int64
+	WorkerID      *int64
 	WorkspacePath string
 	SpecDir       string
 }
@@ -93,6 +94,7 @@ type ListSpecsInput struct {
 type WriteSpecInput struct {
 	AssistantID   int64
 	SessionID     *int64
+	WorkerID      *int64
 	WorkspacePath string
 	SpecDir       string
 	Filename      string
@@ -536,6 +538,18 @@ func (s *assistantService) CreateSession(ctx context.Context, in CreateSessionIn
 			return Session{}, errcode.InvalidParam(err.Error())
 		}
 	}
+	// F17: 若指定 worker_id，先校验节点存在，避免底层 PG 外键错误暴露为 500。
+	if in.WorkerID != nil {
+		if *in.WorkerID <= 0 {
+			return Session{}, errcode.InvalidParam("invalid worker_id")
+		}
+		if _, wErr := dal.Get().GetWorkerByID(ctx, *in.WorkerID); wErr != nil {
+			if errors.Is(wErr, pgx.ErrNoRows) {
+				return Session{}, errcode.InvalidParam(fmt.Sprintf("worker_id %d not found", *in.WorkerID))
+			}
+			return Session{}, fmt.Errorf("lookup worker %d: %w", *in.WorkerID, wErr)
+		}
+	}
 	row, err := dal.Get().CreateAssistantSession(ctx, gen.CreateAssistantSessionParams{
 		AssistantID:   in.AssistantID,
 		Title:         t,
@@ -550,59 +564,79 @@ func (s *assistantService) CreateSession(ctx context.Context, in CreateSessionIn
 	return toSessionDomain(row), nil
 }
 
-// UpdateSession 更新独立聊天会话的绑定节点、仓库目录或标题（R25：仅更新调用方实际传入的字段，未传字段原样保留）。
+// UpdateSession 更新独立聊天会话的绑定节点、仓库目录或标题（R25：事务内加行锁局部更新，避免并发改名与改目录互相覆盖）。
 func (s *assistantService) UpdateSession(ctx context.Context, in UpdateSessionInput) (Session, error) {
-	existing, err := dal.Get().GetAssistantSessionByID(ctx, gen.GetAssistantSessionByIDParams{
-		ID:          in.SessionID,
-		AssistantID: in.AssistantID,
-	})
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return Session{}, errcode.NotFound("session not found")
+	if in.HasWorkerID && in.WorkerID != nil {
+		if *in.WorkerID <= 0 {
+			return Session{}, errcode.InvalidParam("invalid worker_id")
 		}
-		return Session{}, fmt.Errorf("get assistant session %d: %w", in.SessionID, err)
-	}
-
-	nextTitle := ""
-	if in.Title != nil {
-		nextTitle = strings.TrimSpace(*in.Title)
-	}
-	nextWorkerID := existing.WorkerID
-	if in.HasWorkerID {
-		nextWorkerID = in.WorkerID
-	}
-	nextWorkspace := existing.WorkspacePath
-	if in.HasWorkspacePath {
-		nextWorkspace = strings.TrimSpace(in.WorkspacePath)
-	}
-	nextSpecDir := existing.SpecDir
-	if in.HasSpecDir {
-		if strings.TrimSpace(in.SpecDir) == "" {
-			nextSpecDir = ""
-		} else {
-			sd, sErr := sanitizeSpecDir(in.SpecDir)
-			if sErr != nil {
-				return Session{}, errcode.InvalidParam(sErr.Error())
+		if _, wErr := dal.Get().GetWorkerByID(ctx, *in.WorkerID); wErr != nil {
+			if errors.Is(wErr, pgx.ErrNoRows) {
+				return Session{}, errcode.InvalidParam(fmt.Sprintf("worker_id %d not found", *in.WorkerID))
 			}
-			nextSpecDir = sd
+			return Session{}, fmt.Errorf("lookup worker %d: %w", *in.WorkerID, wErr)
 		}
 	}
 
-	row, err := dal.Get().UpdateAssistantSession(ctx, gen.UpdateAssistantSessionParams{
-		ID:            in.SessionID,
-		AssistantID:   in.AssistantID,
-		Column3:       nextTitle,
-		WorkerID:      nextWorkerID,
-		WorkspacePath: nextWorkspace,
-		SpecDir:       nextSpecDir,
+	var updated gen.AssistantSession
+	err := dal.WithTx(ctx, func(q gen.Querier) error {
+		existing, gErr := q.GetAssistantSessionByIDForUpdate(ctx, gen.GetAssistantSessionByIDForUpdateParams{
+			ID:          in.SessionID,
+			AssistantID: in.AssistantID,
+		})
+		if gErr != nil {
+			if errors.Is(gErr, pgx.ErrNoRows) {
+				return errcode.NotFound("session not found")
+			}
+			return fmt.Errorf("lock assistant session %d: %w", in.SessionID, gErr)
+		}
+
+		nextTitle := ""
+		if in.Title != nil {
+			nextTitle = strings.TrimSpace(*in.Title)
+		}
+		nextWorkerID := existing.WorkerID
+		if in.HasWorkerID {
+			nextWorkerID = in.WorkerID
+		}
+		nextWorkspace := existing.WorkspacePath
+		if in.HasWorkspacePath {
+			nextWorkspace = strings.TrimSpace(in.WorkspacePath)
+		}
+		nextSpecDir := existing.SpecDir
+		if in.HasSpecDir {
+			if strings.TrimSpace(in.SpecDir) == "" {
+				nextSpecDir = ""
+			} else {
+				sd, sErr := sanitizeSpecDir(in.SpecDir)
+				if sErr != nil {
+					return errcode.InvalidParam(sErr.Error())
+				}
+				nextSpecDir = sd
+			}
+		}
+
+		row, uErr := q.UpdateAssistantSession(ctx, gen.UpdateAssistantSessionParams{
+			ID:            in.SessionID,
+			AssistantID:   in.AssistantID,
+			Column3:       nextTitle,
+			WorkerID:      nextWorkerID,
+			WorkspacePath: nextWorkspace,
+			SpecDir:       nextSpecDir,
+		})
+		if uErr != nil {
+			if errors.Is(uErr, pgx.ErrNoRows) {
+				return errcode.NotFound("session not found")
+			}
+			return fmt.Errorf("update assistant session %d: %w", in.SessionID, uErr)
+		}
+		updated = row
+		return nil
 	})
 	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return Session{}, errcode.NotFound("session not found")
-		}
-		return Session{}, fmt.Errorf("update assistant session %d: %w", in.SessionID, err)
+		return Session{}, err
 	}
-	return toSessionDomain(row), nil
+	return toSessionDomain(updated), nil
 }
 
 // ListSessions 列出指定小助手的全部会话（Spec 006 B4）。
@@ -790,9 +824,30 @@ func (s *assistantService) SendMessage(ctx context.Context, in SendMessageInput,
 	}, nil
 }
 
-func (s *assistantService) resolveEffectiveWorkspace(ctx context.Context, a Assistant, sessionID *int64, overrideWS, overrideSD string) (string, string, error) {
+func (s *assistantService) resolveEffectiveWorkspace(ctx context.Context, a Assistant, sessionID, explicitWorkerID *int64, overrideWS, overrideSD string) (string, string, error) {
 	ws := strings.TrimSpace(overrideWS)
 	sd := strings.TrimSpace(overrideSD)
+
+	validateBuiltinWorker := func(wid int64, source string) error {
+		w, wErr := dal.Get().GetWorkerByID(ctx, wid)
+		if wErr != nil {
+			if errors.Is(wErr, pgx.ErrNoRows) {
+				return errcode.InvalidParam(fmt.Sprintf("%s worker_id %d not found", source, wid))
+			}
+			return fmt.Errorf("lookup %s worker %d: %w", source, wid, wErr)
+		}
+		if !w.IsBuiltin {
+			return errcode.InvalidParam(fmt.Sprintf("writing specs to remote worker %q is not supported; please select the local builtin node", w.Name))
+		}
+		return nil
+	}
+
+	// R26: 即使未创建会话，显式传入了 worker_id 也必须严格校验必须为本机内置节点。
+	if explicitWorkerID != nil && *explicitWorkerID > 0 {
+		if err := validateBuiltinWorker(*explicitWorkerID, "target"); err != nil {
+			return "", "", err
+		}
+	}
 
 	if sessionID != nil && *sessionID > 0 {
 		sess, err := dal.Get().GetAssistantSessionByID(ctx, gen.GetAssistantSessionByIDParams{
@@ -805,17 +860,9 @@ func (s *assistantService) resolveEffectiveWorkspace(ctx context.Context, a Assi
 			}
 			return "", "", fmt.Errorf("get session %d: %w", *sessionID, err)
 		}
-		// R26: 明确拒绝指向非本机远程节点的 Spec 读写，避免静默落盘到 Server 本机。
 		if sess.WorkerID != nil && *sess.WorkerID > 0 {
-			w, wErr := dal.Get().GetWorkerByID(ctx, *sess.WorkerID)
-			if wErr != nil {
-				if errors.Is(wErr, pgx.ErrNoRows) {
-					return "", "", errcode.InvalidParam(fmt.Sprintf("session worker_id %d not found", *sess.WorkerID))
-				}
-				return "", "", fmt.Errorf("lookup session worker %d: %w", *sess.WorkerID, wErr)
-			}
-			if !w.IsBuiltin {
-				return "", "", errcode.InvalidParam(fmt.Sprintf("writing specs to remote worker %q is not supported; please select the local builtin node", w.Name))
+			if err := validateBuiltinWorker(*sess.WorkerID, "session"); err != nil {
+				return "", "", err
 			}
 		}
 		if ws == "" {
@@ -844,7 +891,7 @@ func (s *assistantService) ListSpecs(ctx context.Context, in ListSpecsInput) (Li
 	if err != nil {
 		return ListSpecsResult{}, err
 	}
-	ws, sd, err := s.resolveEffectiveWorkspace(ctx, a, in.SessionID, in.WorkspacePath, in.SpecDir)
+	ws, sd, err := s.resolveEffectiveWorkspace(ctx, a, in.SessionID, in.WorkerID, in.WorkspacePath, in.SpecDir)
 	if err != nil {
 		return ListSpecsResult{}, err
 	}
@@ -903,7 +950,7 @@ func (s *assistantService) WriteSpec(ctx context.Context, in WriteSpecInput) (Wr
 	if err != nil {
 		return WriteSpecResult{}, err
 	}
-	ws, sd, err := s.resolveEffectiveWorkspace(ctx, a, in.SessionID, in.WorkspacePath, in.SpecDir)
+	ws, sd, err := s.resolveEffectiveWorkspace(ctx, a, in.SessionID, in.WorkerID, in.WorkspacePath, in.SpecDir)
 	if err != nil {
 		return WriteSpecResult{}, err
 	}
@@ -1009,7 +1056,10 @@ func (s *assistantService) buildRuntimeConfig(ctx context.Context, row gen.Assis
 	}
 	plainKey := ""
 	if row.ApiKeyEncrypted != "" {
-		masterKey := masterKeyFromConfig()
+		masterKey, kErr := masterKeyFromConfig()
+		if kErr != nil {
+			return RuntimeConfig{}, errcode.ServiceUnavailable("assistant master key is not configured", kErr)
+		}
 		plainKey, err = utils.DecryptSecret(masterKey, row.ApiKeyEncrypted)
 		if err != nil {
 			return RuntimeConfig{}, errcode.ServiceUnavailable("failed to decrypt assistant credentials", nil)
@@ -1141,23 +1191,29 @@ func encryptAPIKey(plain string) (string, string, error) {
 	if plain == "" {
 		return "", "", nil
 	}
-	enc, err := utils.EncryptSecret(masterKeyFromConfig(), plain)
+	masterKey, err := masterKeyFromConfig()
+	if err != nil {
+		return "", "", errcode.ServiceUnavailable("assistant master key is not configured", err)
+	}
+	enc, err := utils.EncryptSecret(masterKey, plain)
 	if err != nil {
 		return "", "", err
 	}
 	return enc, utils.MaskSecret(plain), nil
 }
 
-func masterKeyFromConfig() string {
-	if cfg := config.Get(); cfg != nil {
-		if cfg.Crypto.MasterKey != "" {
-			return cfg.Crypto.MasterKey
-		}
-		if cfg.Auth.JWTSecret != "" {
-			return cfg.Auth.JWTSecret
-		}
+func masterKeyFromConfig() (string, error) {
+	cfg := config.Get()
+	if cfg == nil {
+		return "", errors.New("config not initialized: FORGEFLOW_MASTER_KEY is required")
 	}
-	return "forgeflow-dev-master-key"
+	if strings.TrimSpace(cfg.Crypto.MasterKey) != "" {
+		return cfg.Crypto.MasterKey, nil
+	}
+	if cfg.Env != "prod" && strings.TrimSpace(cfg.Auth.JWTSecret) != "" {
+		return cfg.Auth.JWTSecret, nil
+	}
+	return "", errors.New("crypto.master_key (or FORGEFLOW_MASTER_KEY) is required")
 }
 
 func classifyLLMError(err error, secret string) error {

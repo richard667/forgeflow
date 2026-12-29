@@ -14,14 +14,16 @@ type HealthService interface {
 	CheckReady(ctx context.Context) error
 }
 
-type healthService struct{}
-
-// NewHealthService 构造健康检查领域服务。
-func NewHealthService() HealthService {
-	return &healthService{}
+type healthService struct {
+	extraChecks []func(context.Context) error
 }
 
-// CheckReady 检查数据库连接池是否就绪（readiness 探针使用）。
+// NewHealthService 构造健康检查领域服务（可传入额外的启动恢复就绪校验，F11）。
+func NewHealthService(extraChecks ...func(context.Context) error) HealthService {
+	return &healthService{extraChecks: extraChecks}
+}
+
+// CheckReady 检查数据库连接池与启动期孤儿恢复是否均已就绪（readiness 探针使用，F11）。
 func (s *healthService) CheckReady(ctx context.Context) error {
 	pool := dal.Pool()
 	if pool == nil {
@@ -31,6 +33,14 @@ func (s *healthService) CheckReady(ctx context.Context) error {
 	defer cancel()
 	if err := pool.Ping(pingCtx); err != nil {
 		return errcode.ServiceUnavailable("database not ready", fmt.Errorf("health ping db: %w", err))
+	}
+	for _, fn := range s.extraChecks {
+		if fn == nil {
+			continue
+		}
+		if err := fn(pingCtx); err != nil {
+			return errcode.ServiceUnavailable("startup recovery not ready", err)
+		}
 	}
 	return nil
 }

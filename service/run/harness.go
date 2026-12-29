@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/richard667/forgeflow/consts"
 	"github.com/richard667/forgeflow/dal"
 	"github.com/richard667/forgeflow/dal/gen"
@@ -45,8 +46,8 @@ func (e *harnessExecutor) Execute(ctx context.Context, ec *StepExecContext) Step
 		return StepExecResult{Status: consts.StepStatusFailed, ErrorMessage: fmt.Sprintf("render harness prompt: %v", err)}
 	}
 
-	// Spec 003 B11/B12 / R15 / R18: 当 harness 节点绑定了独立 CLI Agent（agent_ref）时，按重试策略派发至目标 Worker 执行。
-	if ec.WorkerID != nil && *ec.WorkerID > 0 && ec.DispatchTask != nil && (hw.MaterializedAgent != nil || hw.AgentRef != "") {
+	// Spec 003 B11/B12 / R15 / R18 / F08: 只要模板绑定了 worker_id，所有 harness 节点（无论 agent_ref 还是纯 provider）均派发至目标 Worker 执行，并携带 fallback 候选列表。
+	if ec.WorkerID != nil && *ec.WorkerID > 0 && ec.DispatchTask != nil {
 		renderedIn := make([]string, 0, len(hw.InputFiles))
 		for _, rawIn := range hw.InputFiles {
 			rp, rErr := ir.RenderTemplate(rawIn, ec.Params, ec.StepOutputs)
@@ -60,6 +61,21 @@ func (e *harnessExecutor) Execute(ctx context.Context, ec *StepExecContext) Step
 			return StepExecResult{Status: consts.StepStatusFailed, ErrorMessage: fErr.Error()}
 		}
 		artifactDir := runArtifactRoot(ec.RunID, ec.WorkspaceDir, ec.WorkspaceMode, true)
+		agentProf := hw.MaterializedAgent
+		if agentProf == nil {
+			agentProf = &ir.MaterializedAgentProfile{
+				Key:            "harness-" + hw.Provider,
+				Name:           hw.Provider,
+				CLIType:        hw.Provider,
+				PermissionMode: "write_paths",
+			}
+		}
+		fallbackCLIs := make([]string, 0, len(hw.Fallback))
+		for _, fb := range hw.Fallback {
+			if p := strings.TrimSpace(fb.Provider); p != "" {
+				fallbackCLIs = append(fallbackCLIs, p)
+			}
+		}
 		timeoutSec := 0
 		if ec.Step.TimeoutSec != nil {
 			timeoutSec = *ec.Step.TimeoutSec
@@ -77,25 +93,48 @@ func (e *harnessExecutor) Execute(ctx context.Context, ec *StepExecContext) Step
 				return StepExecResult{Status: consts.StepStatusCancelled}
 			}
 			attemptNum := baseAttempt + int32(retryIdx)
-			if retryIdx > 0 && retryInterval > 0 {
-				timer := time.NewTimer(retryInterval)
-				select {
-				case <-ctx.Done():
-					timer.Stop()
+			if retryIdx > 0 {
+				if retryInterval > 0 {
+					timer := time.NewTimer(retryInterval)
+					select {
+					case <-ctx.Done():
+						timer.Stop()
+						return StepExecResult{Status: consts.StepStatusCancelled}
+					case <-timer.C:
+					}
+				}
+				// F08: 同步更新 workflow_step_runs.attempt（带活跃校验），防止重试日志互相覆写。
+				now := time.Now().UTC()
+				if _, uErr := dal.Get().UpdateStepRunStateIfActive(context.Background(), gen.UpdateStepRunStateIfActiveParams{
+					RunID:        ec.RunID,
+					StepKey:      ec.Step.Key,
+					Status:       int16(consts.StepStatusRunning),
+					Revision:     ec.Revision,
+					Attempt:      attemptNum,
+					ExitCode:     nil,
+					Output:       []byte(`{}`),
+					ErrorMessage: nil,
+					StartedAt:    &now,
+					FinishedAt:   nil,
+				}); errors.Is(uErr, pgx.ErrNoRows) {
 					return StepExecResult{Status: consts.StepStatusCancelled}
-				case <-timer.C:
 				}
 			}
+			inlineInputs := collectRunArchiveInlineFiles(ec.RunID, ec.WorkspaceDir, ec.WorkspaceMode, true)
 			started := time.Now().UTC()
 			comp, dErr := ec.DispatchTask(ctx, *ec.WorkerID, ec.RunID, ec.StepRunID, ec.Step.Key, "harness", WorkerTaskPayload{
-				WorkspacePath: ec.WorkspaceDir,
-				WorkspaceMode: ec.WorkspaceMode,
-				Prompt:        renderedPrompt,
-				InputFiles:    renderedIn,
-				WritePaths:    hw.WritePaths,
-				OutputFiles:   declaredOutFiles,
-				TimeoutSec:    timeoutSec,
-				AgentProfile:  hw.MaterializedAgent,
+				WorkspacePath:    ec.WorkspaceDir,
+				WorkspaceMode:    ec.WorkspaceMode,
+				Prompt:           renderedPrompt,
+				InputFiles:       renderedIn,
+				InlineInputFiles: inlineInputs,
+				WritePaths:       hw.WritePaths,
+				OutputFiles:      declaredOutFiles,
+				FallbackCLIs:     fallbackCLIs,
+				TimeoutSec:       timeoutSec,
+				Revision:         ec.Revision,
+				Attempt:          attemptNum,
+				AgentProfile:     agentProf,
 			})
 			if dErr != nil {
 				if ctx.Err() != nil {
@@ -136,6 +175,9 @@ func (e *harnessExecutor) Execute(ctx context.Context, ec *StepExecContext) Step
 				"changed_files": comp.ChangedFiles,
 				"exit_code":     int(exitZero),
 			})
+			if outErr == nil && strings.TrimSpace(ec.WorkspaceMode) != "in_place" {
+				outErr = verifyUploadedArtifacts(artifacts, comp.Artifacts)
+			}
 			if outErr != nil {
 				lastRes = StepExecResult{Status: consts.StepStatusFailed, Stdout: comp.Stdout, Stderr: comp.Stderr, ExitCode: &exitZero, ErrorMessage: outErr.Error()}
 				ec.Attempt = attemptNum
@@ -221,7 +263,7 @@ func (e *harnessExecutor) Execute(ctx context.Context, ec *StepExecContext) Step
 				}
 			}
 			now := time.Now().UTC()
-			_, _ = dal.Get().UpdateStepRunState(context.Background(), gen.UpdateStepRunStateParams{
+			if _, uErr := dal.Get().UpdateStepRunStateIfActive(context.Background(), gen.UpdateStepRunStateIfActiveParams{
 				RunID:        ec.RunID,
 				StepKey:      ec.Step.Key,
 				Status:       int16(consts.StepStatusRunning),
@@ -232,7 +274,9 @@ func (e *harnessExecutor) Execute(ctx context.Context, ec *StepExecContext) Step
 				ErrorMessage: nil,
 				StartedAt:    &now,
 				FinishedAt:   nil,
-			})
+			}); errors.Is(uErr, pgx.ErrNoRows) {
+				return StepExecResult{Status: consts.StepStatusCancelled}
+			}
 		}
 
 		started := time.Now().UTC()

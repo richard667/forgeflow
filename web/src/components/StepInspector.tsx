@@ -440,7 +440,7 @@ export function StepInspector({
                             target_step_key: e.target.value,
                             max_revisions: 3,
                           }
-                          patchWith({ on_reject: { ...prev, target_step_key: e.target.value } })
+                          patchWith({ on_reject: { ...prev, target_step_key: e.target.value }, fail_on_reject: undefined })
                         }
                       }}
                       className="w-full rounded-md border border-slate-300 bg-white px-2 py-1 text-xs"
@@ -471,6 +471,27 @@ export function StepInspector({
                     />
                   </div>
                 </div>
+                {/* F14/R14: 独立评审门禁开关（未配置 on_reject 且 output_format === 'json' 时生效） */}
+                <label
+                  className={`flex items-center gap-2 pt-1 text-[11px] ${
+                    Boolean((withObj.on_reject as OnRejectConfig | undefined)?.target_step_key) ||
+                    String(withObj.output_format || 'text') !== 'json'
+                      ? 'cursor-not-allowed text-slate-400'
+                      : 'cursor-pointer text-slate-700'
+                  }`}
+                >
+                  <input
+                    type="checkbox"
+                    disabled={
+                      Boolean((withObj.on_reject as OnRejectConfig | undefined)?.target_step_key) ||
+                      String(withObj.output_format || 'text') !== 'json'
+                    }
+                    checked={Boolean(withObj.fail_on_reject)}
+                    onChange={(e) => patchWith({ fail_on_reject: e.target.checked ? true : undefined })}
+                    className="rounded border-slate-300 text-orange-600"
+                  />
+                  <span>评审不通过时直接失败阻断下游 (fail_on_reject，需 output_format=json 且未启用打回)</span>
+                </label>
               </div>
             </>
           )}
@@ -487,6 +508,7 @@ export function StepInspector({
                   <option value="claude">claude (Claude Code)</option>
                   <option value="codex">codex (OpenAI Codex CLI)</option>
                   <option value="opencode">opencode</option>
+                  <option value="gemini">gemini (Gemini CLI)</option>
                 </select>
               </div>
               <div>
@@ -497,11 +519,14 @@ export function StepInspector({
                     const list = e.target.value
                       .split(',')
                       .map((s) => s.trim())
-                      .filter((s): s is HarnessProvider => s === 'claude' || s === 'codex' || s === 'opencode')
+                      .filter(
+                        (s): s is HarnessProvider =>
+                          s === 'claude' || s === 'codex' || s === 'opencode' || s === 'gemini',
+                      )
                       .map((provider) => ({ provider }))
                     patchWith({ fallback: list.length > 0 ? list : undefined })
                   }}
-                  placeholder="codex, opencode"
+                  placeholder="codex, opencode, gemini"
                   className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 font-mono text-xs"
                 />
               </div>

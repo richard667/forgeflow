@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/richard667/forgeflow/consts"
@@ -310,6 +311,10 @@ func SendChatMessage(c *gin.Context) {
 		return
 	}
 
+	// F09: 同步调用外部模型或 Worker CLI 时放开 http.Server WriteTimeout，交由上下文精确控制超时。
+	rc := http.NewResponseController(c.Writer)
+	_ = rc.SetWriteDeadline(time.Time{})
+
 	detail, err := service.Get().Run.SendChatMessage(ctx, runID, stepKey, req.Content)
 	if err != nil {
 		writeError(c, err)
@@ -368,6 +373,10 @@ func ConfirmChatStep(c *gin.Context) {
 		writeError(c, errcode.InvalidParam("invalid request body: "+err.Error()))
 		return
 	}
+
+	// F09: 同步定稿总结可能调用外部 LLM/Worker CLI，放开全局 WriteTimeout。
+	rc := http.NewResponseController(c.Writer)
+	_ = rc.SetWriteDeadline(time.Time{})
 
 	detail, err := service.Get().Run.ConfirmChatStep(ctx, runID, stepKey, req.SpecContent)
 	if err != nil {

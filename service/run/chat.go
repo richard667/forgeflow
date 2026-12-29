@@ -76,34 +76,106 @@ func (e *chatExecutor) Execute(ctx context.Context, ec *StepExecContext) StepExe
 		if ec.Step.TimeoutSec != nil {
 			timeoutSec = *ec.Step.TimeoutSec
 		}
-		comp, dErr := ec.DispatchTask(ctx, *ec.WorkerID, ec.RunID, ec.StepRunID, ec.Step.Key, "chat_turn", WorkerTaskPayload{
-			WorkspacePath: ec.WorkspaceDir,
-			WorkspaceMode: ec.WorkspaceMode,
-			Prompt:        initPrompt,
-			SystemPrompt:  sysPrompt + chatFormatInstruction,
-			SessionID:     ec.CLISessionID,
-			TimeoutSec:    timeoutSec,
-			AgentProfile:  cw.MaterializedAgent,
-		})
-		if dErr != nil {
+		maxRetries := 0
+		retryInterval := time.Duration(0)
+		if ec.Step.Retry != nil {
+			maxRetries = ec.Step.Retry.Limit
+			retryInterval = time.Duration(ec.Step.Retry.IntervalSec) * time.Second
+		}
+		baseAttempt := maxInt32(ec.Attempt, 1)
+		var lastErrRes StepExecResult
+		succeeded := false
+		for retryIdx := 0; retryIdx <= maxRetries; retryIdx++ {
 			if ctx.Err() != nil {
 				return StepExecResult{Status: consts.StepStatusCancelled}
 			}
-			return StepExecResult{Status: consts.StepStatusFailed, ErrorMessage: dErr.Error()}
-		}
-		if comp.Status != "succeeded" {
-			return StepExecResult{Status: consts.StepStatusFailed, Stderr: comp.Stderr, ErrorMessage: comp.ErrorMessage}
-		}
-		if strings.TrimSpace(comp.SessionID) != "" {
-			_ = dal.Get().UpdateStepRunCLISessionID(context.Background(), gen.UpdateStepRunCLISessionIDParams{
-				RunID:        ec.RunID,
-				StepKey:      ec.Step.Key,
-				CliSessionID: strings.TrimSpace(comp.SessionID),
+			attemptNum := baseAttempt + int32(retryIdx)
+			if retryIdx > 0 {
+				if retryInterval > 0 {
+					timer := time.NewTimer(retryInterval)
+					select {
+					case <-ctx.Done():
+						timer.Stop()
+						return StepExecResult{Status: consts.StepStatusCancelled}
+					case <-timer.C:
+					}
+				}
+				now := time.Now().UTC()
+				if _, uErr := dal.Get().UpdateStepRunStateIfActive(context.Background(), gen.UpdateStepRunStateIfActiveParams{
+					RunID:        ec.RunID,
+					StepKey:      ec.Step.Key,
+					Status:       int16(consts.StepStatusRunning),
+					Revision:     ec.Revision,
+					Attempt:      attemptNum,
+					ExitCode:     nil,
+					Output:       []byte(`{}`),
+					ErrorMessage: nil,
+					StartedAt:    &now,
+					FinishedAt:   nil,
+				}); errors.Is(uErr, pgx.ErrNoRows) {
+					return StepExecResult{Status: consts.StepStatusCancelled}
+				}
+			}
+			started := time.Now().UTC()
+			comp, dErr := ec.DispatchTask(ctx, *ec.WorkerID, ec.RunID, ec.StepRunID, ec.Step.Key, "chat_turn", WorkerTaskPayload{
+				WorkspacePath: ec.WorkspaceDir,
+				WorkspaceMode: ec.WorkspaceMode,
+				Prompt:        initPrompt,
+				SystemPrompt:  sysPrompt + chatFormatInstruction,
+				SessionID:     ec.CLISessionID,
+				TimeoutSec:    timeoutSec,
+				Revision:      ec.Revision,
+				Attempt:       attemptNum,
+				AgentProfile:  cw.MaterializedAgent,
 			})
+			if dErr != nil {
+				if ctx.Err() != nil {
+					return StepExecResult{Status: consts.StepStatusCancelled}
+				}
+				lastErrRes = StepExecResult{Status: consts.StepStatusFailed, ErrorMessage: dErr.Error()}
+				ec.Attempt = attemptNum
+				if retryIdx < maxRetries {
+					recordFailedAttempt(ec, attemptNum, started, "", dErr.Error(), dErr.Error())
+					continue
+				}
+				return lastErrRes
+			}
+			if comp.Status == "cancelled" {
+				return StepExecResult{Status: consts.StepStatusCancelled, Stdout: comp.Stdout, Stderr: comp.Stderr}
+			}
+			if comp.Status != "succeeded" || (comp.ExitCode != nil && *comp.ExitCode != 0) {
+				msg := comp.ErrorMessage
+				if msg == "" {
+					msg = "CLI chat initialization failed"
+				}
+				if comp.ExitCode != nil && *comp.ExitCode != 0 {
+					msg = fmt.Sprintf("CLI chat exited with non-zero code %d: %s", *comp.ExitCode, msg)
+				}
+				lastErrRes = StepExecResult{Status: consts.StepStatusFailed, Stdout: comp.Stdout, Stderr: comp.Stderr, ExitCode: comp.ExitCode, ErrorMessage: msg}
+				ec.Attempt = attemptNum
+				if retryIdx < maxRetries {
+					recordFailedAttempt(ec, attemptNum, started, comp.Stdout, comp.Stderr, msg)
+					continue
+				}
+				return lastErrRes
+			}
+			if strings.TrimSpace(comp.SessionID) != "" {
+				_ = dal.Get().UpdateStepRunCLISessionID(context.Background(), gen.UpdateStepRunCLISessionIDParams{
+					RunID:        ec.RunID,
+					StepKey:      ec.Step.Key,
+					CliSessionID: strings.TrimSpace(comp.SessionID),
+				})
+			}
+			replyRaw = comp.OutputText
+			if replyRaw == "" {
+				replyRaw = comp.Stdout
+			}
+			ec.Attempt = attemptNum
+			succeeded = true
+			break
 		}
-		replyRaw = comp.OutputText
-		if replyRaw == "" {
-			replyRaw = comp.Stdout
+		if !succeeded {
+			return lastErrRes
 		}
 	} else {
 		req, reqErr := resolveLLMRequestForStep(ctx, ec.Def, cw.ModelRef, cw.AssistantRef, sysPrompt+chatFormatInstruction, []llm.Message{
@@ -155,10 +227,13 @@ func (e *chatExecutor) Execute(ctx context.Context, ec *StepExecContext) StepExe
 	}
 }
 
-// SendChatMessage 向处于 waiting_input 的 chat 步骤提交用户消息并返回同步 AI 回复（Spec 003 B4 & E3/E4）。
+// SendChatMessage 向处于 waiting_input 的 chat 步骤提交用户消息并返回同步 AI 回复（Spec 003 B4 & E3/E4 / R48）。
 func (s *runService) SendChatMessage(ctx context.Context, runID int64, stepKey, content string) (ChatReplyDetail, error) {
 	if runID <= 0 || strings.TrimSpace(stepKey) == "" {
 		return ChatReplyDetail{}, errcode.InvalidParam("invalid run id or step key")
+	}
+	if err := s.ensureRecovered(ctx); err != nil {
+		return ChatReplyDetail{}, errcode.ServiceUnavailable("startup orphan recovery not completed", err)
 	}
 
 	runRow, stepRow, def, stepDef, err := loadChatStepForInteraction(ctx, runID, stepKey)
@@ -244,15 +319,19 @@ func (s *runService) SendChatMessage(ctx context.Context, runID int64, stepKey, 
 			SessionID:     stepRow.CliSessionID,
 			History:       workerHist,
 			TimeoutSec:    timeoutSec,
+			Revision:      stepRow.Revision,
+			Attempt:       maxInt32(stepRow.Attempt, 1),
 			AgentProfile:  cw.MaterializedAgent,
 		})
 		if ctrl.ctx.Err() != nil {
 			return ChatReplyDetail{}, errcode.Conflict("run was cancelled")
 		}
-		if dErr != nil || comp.Status != "succeeded" {
+		if dErr != nil || comp.Status != "succeeded" || (comp.ExitCode != nil && *comp.ExitCode != 0) {
 			revertToWaiting()
 			msg := "worker chat turn failed"
-			if comp.ErrorMessage != "" {
+			if comp.ExitCode != nil && *comp.ExitCode != 0 {
+				msg = fmt.Sprintf("worker chat turn exited with non-zero code %d", *comp.ExitCode)
+			} else if comp.ErrorMessage != "" {
 				msg = comp.ErrorMessage
 			} else if dErr != nil {
 				msg = dErr.Error()
@@ -367,10 +446,13 @@ func (s *runService) SendChatMessage(ctx context.Context, runID int64, stepKey, 
 	}, nil
 }
 
-// ConfirmChatStep 执行双向定稿：按三级优先级确定最终 Spec 内容并落盘、发布输出并恢复下游调度（Spec 003 B5）。
+// ConfirmChatStep 执行双向定稿：按三级优先级确定最终 Spec 内容并落盘、发布输出并恢复下游调度（Spec 003 B5 / R48）。
 func (s *runService) ConfirmChatStep(ctx context.Context, runID int64, stepKey, specContent string) (ChatConfirmDetail, error) {
 	if runID <= 0 || strings.TrimSpace(stepKey) == "" {
 		return ChatConfirmDetail{}, errcode.InvalidParam("invalid run id or step key")
+	}
+	if err := s.ensureRecovered(ctx); err != nil {
+		return ChatConfirmDetail{}, errcode.ServiceUnavailable("startup orphan recovery not completed", err)
 	}
 
 	runRow, stepRow, def, stepDef, err := loadChatStepForInteraction(ctx, runID, stepKey)
@@ -455,6 +537,10 @@ func (s *runService) ConfirmChatStep(ctx context.Context, runID int64, stepKey, 
 			for _, m := range history {
 				workerHist = append(workerHist, WorkerChatTurn{Role: m.Role, Content: m.Content})
 			}
+			timeoutSec := 0
+			if stepDef.TimeoutSec != nil {
+				timeoutSec = *stepDef.TimeoutSec
+			}
 			comp, dErr := s.dispatchWorkerTask(callCtx, *runRow.WorkerID, runID, stepRow.ID, stepKey, "chat_turn", WorkerTaskPayload{
 				WorkspacePath: runRow.WorkspaceDir,
 				WorkspaceMode: runRow.WorkspaceMode,
@@ -462,12 +548,15 @@ func (s *runService) ConfirmChatStep(ctx context.Context, runID int64, stepKey, 
 				SystemPrompt:  sysPrompt,
 				SessionID:     stepRow.CliSessionID,
 				History:       workerHist,
+				TimeoutSec:    timeoutSec,
+				Revision:      stepRow.Revision,
+				Attempt:       maxInt32(stepRow.Attempt, 1),
 				AgentProfile:  cw.MaterializedAgent,
 			})
 			if ctrl.ctx.Err() != nil {
 				return ChatConfirmDetail{}, errcode.Conflict("run was cancelled")
 			}
-			if dErr != nil || comp.Status != "succeeded" {
+			if dErr != nil || comp.Status != "succeeded" || (comp.ExitCode != nil && *comp.ExitCode != 0) {
 				revertToWaiting()
 				return ChatConfirmDetail{}, errcode.ServiceUnavailable("worker confirm summarization failed", nil)
 			}
@@ -517,7 +606,9 @@ func (s *runService) ConfirmChatStep(ctx context.Context, runID int64, stepKey, 
 		revertToWaiting()
 		return ChatConfirmDetail{}, errcode.InvalidParam(err.Error())
 	}
-	fullPath, cleanedRel, err := ir.ResolveWorkspaceWritePath(runRow.WorkspaceDir, renderedOutFile)
+	// F08: 非 in_place Worker Run 将定稿 Spec 写入该 Run 的独立归档目录（避免污染源仓库），并由服务端下发给下游 Worker。
+	targetDir := runArtifactRoot(runRow.ID, runRow.WorkspaceDir, runRow.WorkspaceMode, runRow.WorkerID != nil)
+	fullPath, cleanedRel, err := ir.ResolveWorkspaceWritePath(targetDir, renderedOutFile)
 	if err != nil {
 		revertToWaiting()
 		return ChatConfirmDetail{}, errcode.InvalidParam(err.Error())
@@ -534,7 +625,7 @@ func (s *runService) ConfirmChatStep(ctx context.Context, runID int64, stepKey, 
 		return ChatConfirmDetail{}, fmt.Errorf("write spec output file: %w", err)
 	}
 
-	outputs, artifacts, err := extractStepOutputs(stepDef, runRow.WorkspaceDir, params, stepOutputs, "", map[string]any{})
+	outputs, artifacts, err := extractStepOutputs(stepDef, targetDir, params, stepOutputs, "", map[string]any{})
 	if err != nil {
 		revertToWaiting()
 		return ChatConfirmDetail{}, errcode.InvalidParam(err.Error())
@@ -562,6 +653,8 @@ func (s *runService) ConfirmChatStep(ctx context.Context, runID int64, stepKey, 
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ChatConfirmDetail{}, errcode.Conflict("run is already in terminal state or step revision changed")
 		}
+		// F06: 遇到瞬时 DB 错误时回滚到 waiting_input，防止步骤永久卡死在 running。
+		revertToWaiting()
 		return ChatConfirmDetail{}, fmt.Errorf("mark chat step succeeded: %w", err)
 	}
 
@@ -659,7 +752,7 @@ func loadChatStepForInteraction(ctx context.Context, runID int64, stepKey string
 		return gen.WorkflowRun{}, gen.WorkflowStepRun{}, nil, nil, errcode.Conflict("step is not a chat step waiting for input")
 	}
 
-	def, err := ir.ValidateDefinition(runRow.DefinitionSnapshot)
+	def, err := ir.ParseDefinitionSnapshot(runRow.DefinitionSnapshot)
 	if err != nil {
 		return gen.WorkflowRun{}, gen.WorkflowStepRun{}, nil, nil, fmt.Errorf("parse run definition snapshot: %w", err)
 	}

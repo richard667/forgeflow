@@ -225,4 +225,40 @@ func TestResolveLLMRequestForStep_F05NoDuplicateAssistantSystemPrompt(t *testing
 	if _, err := resolveLLMRequestForStep(context.Background(), def, cw.ModelRef, cw.AssistantRef, "", nil, false); err == nil {
 		t.Fatalf("[F05/F11] expected error when assistant has no available credentials")
 	}
+
+	// 6. R56: Recreated assistant (different ID) or endpoint changed must reject credentials mismatch
+	frozenMeta := def.Assistants["req-helper"]
+	frozenMeta.AssistantID = 42
+	frozenMeta.BaseURL = "http://127.0.0.1:9001/v1"
+	def.Assistants["req-helper"] = frozenMeta
+
+	resolveAssistantRuntime = func(_ context.Context, key string) (assistantsvc.RuntimeConfig, error) {
+		return assistantsvc.RuntimeConfig{
+			Assistant: assistantsvc.Assistant{
+				ID:       99, // Recreated with same key but different immutable ID!
+				Key:      key,
+				Provider: "openai_compatible",
+				BaseURL:  "http://127.0.0.1:9001/v1",
+			},
+			APIKeyPlain: "sk-new-assistant-secret",
+		}, nil
+	}
+	if _, err := resolveLLMRequestForStep(context.Background(), def, cw.ModelRef, cw.AssistantRef, "", nil, false); err == nil || !strings.Contains(err.Error(), "mismatch") {
+		t.Fatalf("[R56] expected credentials mismatch when assistant ID changed, got %v", err)
+	}
+
+	resolveAssistantRuntime = func(_ context.Context, key string) (assistantsvc.RuntimeConfig, error) {
+		return assistantsvc.RuntimeConfig{
+			Assistant: assistantsvc.Assistant{
+				ID:       42,
+				Key:      key,
+				Provider: "openai_compatible",
+				BaseURL:  "http://127.0.0.1:9999/v1", // Endpoint mutated!
+			},
+			APIKeyPlain: "sk-same-id-different-endpoint",
+		}, nil
+	}
+	if _, err := resolveLLMRequestForStep(context.Background(), def, cw.ModelRef, cw.AssistantRef, "", nil, false); err == nil || !strings.Contains(err.Error(), "mismatch") {
+		t.Fatalf("[R56] expected credentials mismatch when assistant BaseURL changed, got %v", err)
+	}
 }

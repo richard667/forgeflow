@@ -140,7 +140,7 @@ func (s *agentService) Create(ctx context.Context, in CreateInput) (Agent, error
 		return Agent{}, errcode.InvalidParam(err.Error())
 	}
 
-	if err := ensureWorkerHasCLI(ctx, *v.workerID, v.cliType); err != nil {
+	if err := ensureWorkerHasCLI(ctx, *v.workerID, v.cliType, true); err != nil {
 		return Agent{}, err
 	}
 
@@ -307,7 +307,17 @@ func (s *agentService) Update(ctx context.Context, in UpdateInput) (Agent, error
 		return Agent{}, errcode.InvalidParam(err.Error())
 	}
 
-	if err := ensureWorkerHasCLI(ctx, *v.workerID, v.cliType); err != nil {
+	existing, err := dal.Get().GetAgentByID(ctx, in.ID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return Agent{}, errcode.NotFound("agent not found")
+		}
+		return Agent{}, fmt.Errorf("get existing agent %d: %w", in.ID, err)
+	}
+
+	// F11: 若 worker_id 与 cli_type 与原记录完全一致，仅校验节点未吊销，不因心跳短暂抖动阻塞改名或改提示词。
+	sameBinding := existing.WorkerID != nil && *existing.WorkerID == *v.workerID && existing.CliType == v.cliType
+	if err := ensureWorkerHasCLI(ctx, *v.workerID, v.cliType, !sameBinding); err != nil {
 		return Agent{}, err
 	}
 
@@ -501,13 +511,19 @@ func validateFields(
 	}, nil
 }
 
-func ensureWorkerHasCLI(ctx context.Context, workerID int64, cliType string) error {
+func ensureWorkerHasCLI(ctx context.Context, workerID int64, cliType string, requireLiveCLI bool) error {
 	w, err := dal.Get().GetWorkerByID(ctx, workerID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return errcode.InvalidParam(fmt.Sprintf("worker_id %d not found", workerID))
 		}
 		return fmt.Errorf("lookup worker %d: %w", workerID, err)
+	}
+	if w.Revoked {
+		return errcode.InvalidParam(fmt.Sprintf("worker %q (id=%d) is revoked", w.Name, w.ID))
+	}
+	if !requireLiveCLI {
+		return nil
 	}
 	var runtimes []discovery.RuntimeInfo
 	if len(w.Runtimes) > 0 {

@@ -29,6 +29,26 @@ for file in "$MIGRATIONS_DIR"/*.sql; do
     echo "skip: $version (already applied)"
     continue
   fi
+  # R46: 应用 0010 原地互斥唯一索引前扫描历史冲突记录并列出具体 Run ID，由运维显式决定保留或取消，避免静默删历史或半途回滚。
+  if [ "$version" = "0010_p0_hardening.sql" ]; then
+    conflicts="$(psql "$DSN" -tA -F '|' -c "
+      SELECT worker_id, workspace_dir, string_agg(id::text, ',' ORDER BY id) AS run_ids, COUNT(*)
+      FROM workflow_runs
+      WHERE worker_id IS NOT NULL
+        AND workspace_mode = 'in_place'
+        AND workspace_dir <> ''
+        AND status IN (1, 2, 3, 7)
+      GROUP BY worker_id, workspace_dir
+      HAVING COUNT(*) > 1;
+    ")"
+    if [ -n "$conflicts" ]; then
+      echo "error: cannot apply $version because duplicate active in_place workflow_runs exist:" >&2
+      echo "  worker_id | workspace_dir | conflicting_run_ids | count" >&2
+      echo "$conflicts" | sed 's/^/  /' >&2
+      echo "action required: cancel or finish duplicate active runs via POST /api/v1/runs/:id/cancel (or mark obsolete runs status=6 cancelled) so at most one active in_place run remains per (worker_id, workspace_dir), then re-run scripts/migrate.sh." >&2
+      exit 1
+    fi
+  fi
   echo "apply: $version"
   {
     cat "$file"

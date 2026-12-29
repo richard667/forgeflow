@@ -439,4 +439,34 @@ func TestSpec004_B5_AutoGenerateKeyWhenOmitted(t *testing.T) {
 	if a1.Data.BindingMode != "pinned" || a2.Data.BindingMode != "pinned" {
 		t.Fatalf("expected binding_mode=pinned, got %q and %q", a1.Data.BindingMode, a2.Data.BindingMode)
 	}
+
+	// F11: If worker heartbeat temporarily drops claude CLI, renaming existing agent with unchanged (worker_id, cli_type) MUST still succeed (200)
+	hbEmpty, _ := json.Marshal(map[string]any{"runtimes": []map[string]any{}})
+	stHB, _, rawHB := srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/workers/%d/heartbeat", enrolled.Data.WorkerID), enrolled.Data.WorkerToken, hbEmpty)
+	if stHB != http.StatusOK {
+		t.Fatalf("heartbeat empty runtimes: %d %s", stHB, string(rawHB))
+	}
+	renameBody, _ := json.Marshal(map[string]any{
+		"name":      "心跳抖动期间改名成功",
+		"worker_id": enrolled.Data.WorkerID,
+		"cli_type":  "claude",
+	})
+	stUpd, _, rawUpd := srv.DoJSON(t, http.MethodPut, fmt.Sprintf("/api/v1/agents/%d", a1.Data.ID), userToken, renameBody)
+	if stUpd != http.StatusOK {
+		t.Fatalf("[F11] renaming agent with unchanged binding during heartbeat jitter expected 200, got %d body=%s", stUpd, string(rawUpd))
+	}
+
+	// F11: Revoking worker MUST reject both creating new agents AND updating existing agents on that revoked worker (400)
+	stRev, _, rawRev := srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/workers/%d/revoke", enrolled.Data.WorkerID), userToken, []byte(`{}`))
+	if stRev != http.StatusOK {
+		t.Fatalf("revoke worker: %d %s", stRev, string(rawRev))
+	}
+	stCreateRev, _, rawCreateRev := srv.DoJSON(t, http.MethodPost, "/api/v1/agents", userToken, body)
+	if stCreateRev != http.StatusBadRequest {
+		t.Fatalf("[F11] creating agent on revoked worker expected 400, got %d body=%s", stCreateRev, string(rawCreateRev))
+	}
+	stUpdRev, _, rawUpdRev := srv.DoJSON(t, http.MethodPut, fmt.Sprintf("/api/v1/agents/%d", a1.Data.ID), userToken, renameBody)
+	if stUpdRev != http.StatusBadRequest {
+		t.Fatalf("[F11] updating agent on revoked worker expected 400, got %d body=%s", stUpdRev, string(rawUpdRev))
+	}
 }

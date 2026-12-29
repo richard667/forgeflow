@@ -1174,3 +1174,351 @@ func TestSpec003_B8_F03_PushBackWithParallelStepDoesNotDeadlock(t *testing.T) {
 		t.Fatalf("[F03] expected slow_cmd revision=2 succeeded, got %+v", slow)
 	}
 }
+
+func TestSpec003_B4_B5_F09_WorkflowSyncChatNotCutByShortGlobalTimeout(t *testing.T) {
+	harness.ResetDB(t, "")
+	ws := t.TempDir()
+
+	var calls int32
+	slowLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := atomic.AddInt32(&calls, 1)
+		if n >= 2 {
+			// Delay sync /messages and /confirm calls beyond the 1s global timeout
+			time.Sleep(1500 * time.Millisecond)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		var content string
+		switch n {
+		case 1:
+			content = `{"assistant_message":"initial prompt","ready_to_complete":false}`
+		case 2:
+			content = `{"assistant_message":"delayed reply ok","ready_to_complete":false}`
+		default:
+			content = "# Final Spec From Slow Confirm"
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]string{"role": "assistant", "content": content}}},
+		})
+	}))
+	defer slowLLM.Close()
+
+	srv := harness.StartServerWithOptions(t, harness.ServerOptions{
+		Env:               []string{"TEST_LLM_KEY=sk-f09-wf"},
+		RequestTimeoutSec: 1,
+		WriteTimeoutSec:   1,
+	})
+	token := srv.SignToken(t, "admin")
+
+	def := map[string]any{
+		"schema_version": "v1",
+		"workspace":      ws,
+		"models": map[string]any{
+			"m1": map[string]any{
+				"provider":    "openai_compatible",
+				"model":       "gpt-4o-mini",
+				"base_url":    slowLLM.URL + "/v1",
+				"api_key_env": "TEST_LLM_KEY",
+			},
+		},
+		"steps": []map[string]any{
+			{
+				"key":  "clarify",
+				"name": "Clarify",
+				"type": "chat",
+				"with": map[string]any{
+					"model_ref":     "m1",
+					"system_prompt": "Clarify",
+					"output_file":   "artifacts/spec.md",
+				},
+			},
+		},
+	}
+
+	wfBody, _ := json.Marshal(map[string]any{"name": "F09 Sync Chat WF", "definition": def})
+	st, _, raw := srv.DoJSON(t, http.MethodPost, "/api/v1/workflows", token, wfBody)
+	if st != http.StatusCreated {
+		t.Fatalf("create wf: %d %s", st, string(raw))
+	}
+	var wf apiEnvelope[workflowDTO]
+	harness.MustDecodeJSON(t, raw, &wf)
+	actBody, _ := json.Marshal(map[string]any{"name": "F09 Sync Chat WF", "status": "active", "definition": def})
+	st, _, raw = srv.DoJSON(t, http.MethodPut, fmt.Sprintf("/api/v1/workflows/%d", wf.Data.ID), token, actBody)
+	if st != http.StatusOK {
+		t.Fatalf("activate wf: %d %s", st, string(raw))
+	}
+
+	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/workflows/%d/runs", wf.Data.ID), token, []byte(`{}`))
+	if st != http.StatusCreated {
+		t.Fatalf("create run: %d %s", st, string(raw))
+	}
+	var run apiEnvelope[runDTO]
+	harness.MustDecodeJSON(t, raw, &run)
+
+	pollRunStatus(t, srv, token, run.Data.ID, "waiting_input")
+
+	// Sync /messages taking 1.5s > 1s global timeout MUST succeed
+	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/runs/%d/steps/clarify/messages", run.Data.ID), token, []byte(`{"content":"please elaborate"}`))
+	if st != http.StatusOK || !strings.Contains(string(raw), "delayed reply ok") {
+		t.Fatalf("[F09] workflow sync chat /messages cut off by global timeout: %d %s", st, string(raw))
+	}
+
+	// Sync /confirm summarizing via LLM taking 1.5s > 1s global timeout MUST succeed
+	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/runs/%d/steps/clarify/confirm", run.Data.ID), token, []byte(`{}`))
+	if st != http.StatusOK {
+		t.Fatalf("[F09] workflow sync chat /confirm cut off by global timeout: %d %s", st, string(raw))
+	}
+	pollRunStatus(t, srv, token, run.Data.ID, "succeeded")
+}
+
+func TestSpec003_B8_E5_R50_R51_InvalidReviewBlockedAndIndependentBranchUntouched(t *testing.T) {
+	harness.ResetDB(t, "")
+
+	var reviewCalls int32
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Messages []struct {
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		all := ""
+		for _, m := range body.Messages {
+			all += m.Content + "\n"
+		}
+		w.Header().Set("Content-Type", "application/json")
+		var content string
+		switch {
+		case strings.Contains(all, "StringFalseReview"):
+			// R51: Non-boolean string "false" MUST NOT pass review gate!
+			content = `{"approved":"false","comments":"string false must fail"}`
+		case strings.Contains(all, "PushBackReview"):
+			if atomic.AddInt32(&reviewCalls, 1) == 1 {
+				content = `{"approved":false,"comments":"push back only chat branch"}`
+			} else {
+				content = `{"approved":true,"comments":"ok"}`
+			}
+		default:
+			content = `{"assistant_message":"draft ready","ready_to_complete":true,"draft_spec":"# Spec"}`
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]string{"role": "assistant", "content": content}}},
+		})
+	}))
+	defer mockLLM.Close()
+
+	srv := harness.StartServerWithOptions(t, harness.ServerOptions{
+		Env: []string{"TEST_LLM_KEY=sk-r50-r51"},
+	})
+	token := srv.SignToken(t, "admin")
+
+	// Enroll remote worker
+	st, _, raw := srv.DoJSON(t, http.MethodPost, "/api/v1/workers/enroll-tokens", token, []byte(`{"note":"r50"}`))
+	if st != http.StatusCreated {
+		t.Fatalf("enroll token: %d %s", st, string(raw))
+	}
+	var et struct {
+		Data struct {
+			Token string `json:"token"`
+		} `json:"data"`
+	}
+	harness.MustDecodeJSON(t, raw, &et)
+	regBody, _ := json.Marshal(map[string]any{"enroll_token": et.Data.Token, "name": "r50-worker", "runtimes": []map[string]any{}})
+	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workers/enroll", "", regBody)
+	if st != http.StatusCreated {
+		t.Fatalf("enroll worker: %d %s", st, string(raw))
+	}
+	var enrolled struct {
+		Data struct {
+			WorkerID    int64  `json:"worker_id"`
+			WorkerToken string `json:"worker_token"`
+		} `json:"data"`
+	}
+	harness.MustDecodeJSON(t, raw, &enrolled)
+
+	// Part 1 (R51): on_reject review returning string "false" MUST fail and NEVER dispatch downstream deploy!
+	r51Def := map[string]any{
+		"schema_version": "v1",
+		"models": map[string]any{
+			"m1": map[string]any{"provider": "openai_compatible", "model": "gpt-4o-mini", "base_url": mockLLM.URL + "/v1", "api_key_env": "TEST_LLM_KEY"},
+		},
+		"steps": []map[string]any{
+			{
+				"key": "clarify", "name": "Clarify", "type": "chat",
+				"with":    map[string]any{"model_ref": "m1", "system_prompt": "Clarify", "output_file": "artifacts/spec.md"},
+				"outputs": map[string]any{"spec": map[string]any{"from": "file", "path": "artifacts/spec.md"}},
+			},
+			{
+				"key": "review", "name": "Review", "type": "agent", "depends_on": []string{"clarify"},
+				"with": map[string]any{
+					"model_ref": "m1", "system_prompt": "Review", "prompt": "StringFalseReview",
+					"output_format": "json",
+					"on_reject":     map[string]any{"target_step_key": "clarify", "max_revisions": 3},
+				},
+				"outputs": map[string]any{
+					"approved": map[string]any{"from": "json", "path": "$.approved"},
+					"comments": map[string]any{"from": "json", "path": "$.comments"},
+				},
+			},
+			{
+				"key": "deploy", "name": "Deploy", "type": "command", "depends_on": []string{"review"},
+				"with": map[string]any{"cmd": "echo must-not-run"},
+			},
+		},
+	}
+	wf1Body, _ := json.Marshal(map[string]any{"name": "R51 NonBool Review WF", "worker_id": enrolled.Data.WorkerID, "workspace_path": t.TempDir(), "definition": r51Def})
+	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workflows", token, wf1Body)
+	if st != http.StatusCreated {
+		t.Fatalf("create r51 wf: %d %s", st, string(raw))
+	}
+	var wf1 apiEnvelope[workflowDTO]
+	harness.MustDecodeJSON(t, raw, &wf1)
+	act1Body, _ := json.Marshal(map[string]any{"name": "R51 NonBool Review WF", "status": "active", "worker_id": enrolled.Data.WorkerID, "workspace_path": t.TempDir(), "definition": r51Def})
+	st, _, raw = srv.DoJSON(t, http.MethodPut, fmt.Sprintf("/api/v1/workflows/%d", wf1.Data.ID), token, act1Body)
+	if st != http.StatusOK {
+		t.Fatalf("activate r51 wf: %d %s", st, string(raw))
+	}
+	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/workflows/%d/runs", wf1.Data.ID), token, []byte(`{}`))
+	if st != http.StatusCreated {
+		t.Fatalf("run r51: %d %s", st, string(raw))
+	}
+	var run1 apiEnvelope[runDTO]
+	harness.MustDecodeJSON(t, raw, &run1)
+
+	pollRunStatus(t, srv, token, run1.Data.ID, "waiting_input")
+	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/runs/%d/steps/clarify/confirm", run1.Data.ID), token, []byte(`{"spec_content":"# Spec"}`))
+	if st != http.StatusOK {
+		t.Fatalf("confirm r51: %d %s", st, string(raw))
+	}
+	done1 := pollRunStatus(t, srv, token, run1.Data.ID, "failed")
+	if findStep(t, done1, "review").Status != "failed" {
+		t.Fatalf("[R51] expected review failed on string 'false', got %+v", done1.Steps)
+	}
+	if dep := findStep(t, done1, "deploy"); dep.Status != "skipped" || dep.Attempt != 0 {
+		t.Fatalf("[R51] expected downstream deploy skipped (attempt=0), got %+v", dep)
+	}
+
+	// Part 2 (R50): Independent parallel worker command MUST NOT be cancelled when review pushes back clarify!
+	r50Def := map[string]any{
+		"schema_version": "v1",
+		"models": map[string]any{
+			"m1": map[string]any{"provider": "openai_compatible", "model": "gpt-4o-mini", "base_url": mockLLM.URL + "/v1", "api_key_env": "TEST_LLM_KEY"},
+		},
+		"steps": []map[string]any{
+			{
+				"key": "independent_cmd", "name": "Independent", "type": "command",
+				"with": map[string]any{"cmd": "echo independent"},
+			},
+			{
+				"key": "clarify", "name": "Clarify", "type": "chat",
+				"with": map[string]any{"model_ref": "m1", "system_prompt": "Clarify", "output_file": "artifacts/spec.md"},
+			},
+			{
+				"key": "review", "name": "Review", "type": "agent", "depends_on": []string{"clarify"},
+				"with": map[string]any{
+					"model_ref": "m1", "system_prompt": "Review", "prompt": "PushBackReview",
+					"output_format": "json",
+					"on_reject":     map[string]any{"target_step_key": "clarify", "max_revisions": 3},
+				},
+				"outputs": map[string]any{
+					"approved": map[string]any{"from": "json", "path": "$.approved"},
+					"comments": map[string]any{"from": "json", "path": "$.comments"},
+				},
+			},
+		},
+	}
+	wf2Body, _ := json.Marshal(map[string]any{"name": "R50 Independent Branch WF", "worker_id": enrolled.Data.WorkerID, "workspace_path": t.TempDir(), "definition": r50Def})
+	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workflows", token, wf2Body)
+	if st != http.StatusCreated {
+		t.Fatalf("create r50 wf: %d %s", st, string(raw))
+	}
+	var wf2 apiEnvelope[workflowDTO]
+	harness.MustDecodeJSON(t, raw, &wf2)
+	act2Body, _ := json.Marshal(map[string]any{"name": "R50 Independent Branch WF", "status": "active", "worker_id": enrolled.Data.WorkerID, "workspace_path": t.TempDir(), "definition": r50Def})
+	st, _, raw = srv.DoJSON(t, http.MethodPut, fmt.Sprintf("/api/v1/workflows/%d", wf2.Data.ID), token, act2Body)
+	if st != http.StatusOK {
+		t.Fatalf("activate r50 wf: %d %s", st, string(raw))
+	}
+	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/workflows/%d/runs", wf2.Data.ID), token, []byte(`{}`))
+	if st != http.StatusCreated {
+		t.Fatalf("run r50: %d %s", st, string(raw))
+	}
+	var run2 apiEnvelope[runDTO]
+	harness.MustDecodeJSON(t, raw, &run2)
+
+	// Worker claims independent_cmd task
+	pollPath := fmt.Sprintf("/api/v1/workers/%d/poll", enrolled.Data.WorkerID)
+	st, _, raw = srv.DoJSON(t, http.MethodPost, pollPath, enrolled.Data.WorkerToken, []byte(`{"timeout_sec":5}`))
+	if st != http.StatusOK {
+		t.Fatalf("poll independent_cmd: %d %s", st, string(raw))
+	}
+	var indPoll struct {
+		Data struct {
+			Task *struct {
+				ID      int64  `json:"id"`
+				StepKey string `json:"step_key"`
+			} `json:"task"`
+		} `json:"data"`
+	}
+	harness.MustDecodeJSON(t, raw, &indPoll)
+	if indPoll.Data.Task == nil || indPoll.Data.Task.StepKey != "independent_cmd" {
+		t.Fatalf("expected independent_cmd task, got %s", string(raw))
+	}
+
+	// Wait for clarify to enter waiting_input, then confirm rev 1 -> review pushes back clarify to rev 2
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		st, _, raw = srv.DoJSON(t, http.MethodGet, fmt.Sprintf("/api/v1/runs/%d", run2.Data.ID), token, nil)
+		if st == http.StatusOK {
+			var d apiEnvelope[runDTO]
+			harness.MustDecodeJSON(t, raw, &d)
+			if findStep(t, d.Data, "clarify").Status == "waiting_input" {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for clarify waiting_input")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/runs/%d/steps/clarify/confirm", run2.Data.ID), token, []byte(`{"spec_content":"# Rev 1"}`))
+	if st != http.StatusOK {
+		t.Fatalf("confirm r50 rev1: %d %s", st, string(raw))
+	}
+
+	// Wait for clarify to be pushed back to revision=2
+	deadline = time.Now().Add(10 * time.Second)
+	for {
+		st, _, raw = srv.DoJSON(t, http.MethodGet, fmt.Sprintf("/api/v1/runs/%d", run2.Data.ID), token, nil)
+		if st == http.StatusOK {
+			var d apiEnvelope[runDTO]
+			harness.MustDecodeJSON(t, raw, &d)
+			if c := findStep(t, d.Data, "clarify"); c.Revision == 2 && c.Status == "waiting_input" {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for clarify rev 2")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	// R50: Verify independent_cmd worker task is STILL "running" (NOT cancelled by push_back!)
+	st, _, raw = srv.DoJSON(t, http.MethodGet, fmt.Sprintf("/api/v1/workers/%d/tasks/%d/status", enrolled.Data.WorkerID, indPoll.Data.Task.ID), enrolled.Data.WorkerToken, nil)
+	if st != http.StatusOK || !strings.Contains(string(raw), `"status":"running"`) {
+		t.Fatalf("[R50] push_back cancelled unrelated parallel worker task! status=%d body=%s", st, string(raw))
+	}
+
+	// Complete independent_cmd and confirm rev 2 -> entire run succeeds!
+	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/workers/%d/tasks/%d/complete", enrolled.Data.WorkerID, indPoll.Data.Task.ID), enrolled.Data.WorkerToken, []byte(`{"status":"succeeded","exit_code":0,"stdout":"ind-ok"}`))
+	if st != http.StatusOK {
+		t.Fatalf("complete independent_cmd: %d %s", st, string(raw))
+	}
+	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/runs/%d/steps/clarify/confirm", run2.Data.ID), token, []byte(`{"spec_content":"# Rev 2"}`))
+	if st != http.StatusOK {
+		t.Fatalf("confirm r50 rev2: %d %s", st, string(raw))
+	}
+	done2 := pollRunStatus(t, srv, token, run2.Data.ID, "succeeded")
+	if ind := findStep(t, done2, "independent_cmd"); ind.Status != "succeeded" || ind.Attempt != 1 {
+		t.Fatalf("[R50] expected independent_cmd succeeded once (attempt=1), got %+v", ind)
+	}
+}

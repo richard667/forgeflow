@@ -15,10 +15,14 @@ const TEST_DB_URL =
   'postgres://postgres:postgres@127.0.0.1:5433/forgeflow_test?sslmode=disable'
 
 const dbName = new URL(TEST_DB_URL).pathname.replace(/^\//, '')
-if (!dbName.toLowerCase().includes('test')) {
+if (!/^(test|test_.+|.+_test)$/i.test(dbName)) {
   console.error(`[e2e-server] REFUSING to run against non-test DB "${dbName}"`)
   process.exit(1)
 }
+
+const cleanBaseEnv = { ...process.env }
+delete cleanBaseEnv.FORGEFLOW_DB_DSN
+delete cleanBaseEnv.FORGEFLOW_DATABASE_DSN
 
 const mockServer = await startMockLLMServer(LLM_PORT)
 console.log(`[e2e-server] Mock SSE LLM listening on http://127.0.0.1:${LLM_PORT}`)
@@ -26,7 +30,7 @@ console.log(`[e2e-server] Mock SSE LLM listening on http://127.0.0.1:${LLM_PORT}
 // Reset isolated forgeflow_test database before starting server
 execFileSync('go', ['run', './scripts/e2e_db_reset'], {
   cwd: repoRoot,
-  env: { ...process.env, TEST_DATABASE_URL: TEST_DB_URL },
+  env: { ...cleanBaseEnv, TEST_DATABASE_URL: TEST_DB_URL },
   stdio: 'inherit',
 })
 
@@ -68,7 +72,7 @@ if (!fs.existsSync(serverBin)) {
 const child = spawn(serverBin, ['-config', cfgPath], {
   cwd: repoRoot,
   env: {
-    ...process.env,
+    ...cleanBaseEnv,
     FORGEFLOW_JWT_SECRET: 'e2e-test-jwt-secret',
     FORGEFLOW_MASTER_KEY: 'e2e-test-master-key-for-aes-256-gcm',
   },

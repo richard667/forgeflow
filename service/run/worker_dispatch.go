@@ -5,12 +5,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/richard667/forgeflow/config"
 	"github.com/richard667/forgeflow/consts"
 	"github.com/richard667/forgeflow/consts/errcode"
 	"github.com/richard667/forgeflow/dal"
@@ -34,47 +37,53 @@ type WorkerArtifactUpload struct {
 
 // WorkerTaskPayload 表示 Server 下发给 Worker 的自包含步骤执行载荷（Spec 002 B14 / Spec 003 B12）。
 type WorkerTaskPayload struct {
-	WorkspacePath string                       `json:"workspace_path"`
-	WorkspaceMode string                       `json:"workspace_mode"`
-	Cmd           string                       `json:"cmd,omitempty"`
-	Env           map[string]string            `json:"env,omitempty"`
-	Prompt        string                       `json:"prompt,omitempty"`
-	SystemPrompt  string                       `json:"system_prompt,omitempty"`
-	InputFiles    []string                     `json:"input_files,omitempty"`
-	WritePaths    []string                     `json:"write_paths,omitempty"`
-	OutputFile    string                       `json:"output_file,omitempty"`
-	OutputFiles   []string                     `json:"output_files,omitempty"`
-	OutputFormat  string                       `json:"output_format,omitempty"`
-	SessionID     string                       `json:"session_id,omitempty"`
-	History       []WorkerChatTurn             `json:"history,omitempty"`
-	TimeoutSec    int                          `json:"timeout_sec,omitempty"`
-	AgentProfile  *ir.MaterializedAgentProfile `json:"agent_profile,omitempty"`
+	WorkspacePath    string                       `json:"workspace_path"`
+	WorkspaceMode    string                       `json:"workspace_mode"`
+	Cmd              string                       `json:"cmd,omitempty"`
+	Env              map[string]string            `json:"env,omitempty"`
+	Prompt           string                       `json:"prompt,omitempty"`
+	SystemPrompt     string                       `json:"system_prompt,omitempty"`
+	InputFiles       []string                     `json:"input_files,omitempty"`
+	InlineInputFiles map[string]string            `json:"inline_input_files,omitempty"`
+	WritePaths       []string                     `json:"write_paths,omitempty"`
+	OutputFile       string                       `json:"output_file,omitempty"`
+	OutputFiles      []string                     `json:"output_files,omitempty"`
+	OutputFormat     string                       `json:"output_format,omitempty"`
+	SessionID        string                       `json:"session_id,omitempty"`
+	History          []WorkerChatTurn             `json:"history,omitempty"`
+	FallbackCLIs     []string                     `json:"fallback_clis,omitempty"`
+	TimeoutSec       int                          `json:"timeout_sec,omitempty"`
+	Revision         int32                        `json:"revision,omitempty"`
+	Attempt          int32                        `json:"attempt,omitempty"`
+	AgentProfile     *ir.MaterializedAgentProfile `json:"agent_profile,omitempty"`
 }
 
 // WorkerTaskDTO 表示 Worker 长轮询领取到的任务对象。
 type WorkerTaskDTO struct {
-	ID            int64                        `json:"id"`
-	WorkerID      int64                        `json:"worker_id"`
-	RunID         int64                        `json:"run_id"`
-	StepRunID     int64                        `json:"step_run_id"`
-	StepKey       string                       `json:"step_key"`
-	Type          string                       `json:"type"`
-	Status        string                       `json:"status"`
-	WorkspacePath string                       `json:"workspace_path"`
-	WorkspaceMode string                       `json:"workspace_mode"`
-	Cmd           string                       `json:"cmd,omitempty"`
-	Env           map[string]string            `json:"env,omitempty"`
-	Prompt        string                       `json:"prompt,omitempty"`
-	SystemPrompt  string                       `json:"system_prompt,omitempty"`
-	InputFiles    []string                     `json:"input_files,omitempty"`
-	WritePaths    []string                     `json:"write_paths,omitempty"`
-	OutputFile    string                       `json:"output_file,omitempty"`
-	OutputFiles   []string                     `json:"output_files,omitempty"`
-	OutputFormat  string                       `json:"output_format,omitempty"`
-	SessionID     string                       `json:"session_id,omitempty"`
-	History       []WorkerChatTurn             `json:"history,omitempty"`
-	TimeoutSec    int                          `json:"timeout_sec,omitempty"`
-	AgentProfile  *ir.MaterializedAgentProfile `json:"agent_profile,omitempty"`
+	ID               int64                        `json:"id"`
+	WorkerID         int64                        `json:"worker_id"`
+	RunID            int64                        `json:"run_id"`
+	StepRunID        int64                        `json:"step_run_id"`
+	StepKey          string                       `json:"step_key"`
+	Type             string                       `json:"type"`
+	Status           string                       `json:"status"`
+	WorkspacePath    string                       `json:"workspace_path"`
+	WorkspaceMode    string                       `json:"workspace_mode"`
+	Cmd              string                       `json:"cmd,omitempty"`
+	Env              map[string]string            `json:"env,omitempty"`
+	Prompt           string                       `json:"prompt,omitempty"`
+	SystemPrompt     string                       `json:"system_prompt,omitempty"`
+	InputFiles       []string                     `json:"input_files,omitempty"`
+	InlineInputFiles map[string]string            `json:"inline_input_files,omitempty"`
+	WritePaths       []string                     `json:"write_paths,omitempty"`
+	OutputFile       string                       `json:"output_file,omitempty"`
+	OutputFiles      []string                     `json:"output_files,omitempty"`
+	OutputFormat     string                       `json:"output_format,omitempty"`
+	SessionID        string                       `json:"session_id,omitempty"`
+	History          []WorkerChatTurn             `json:"history,omitempty"`
+	FallbackCLIs     []string                     `json:"fallback_clis,omitempty"`
+	TimeoutSec       int                          `json:"timeout_sec,omitempty"`
+	AgentProfile     *ir.MaterializedAgentProfile `json:"agent_profile,omitempty"`
 }
 
 // WorkerTaskCompletion 表示 Worker 上报的任务终态结果。
@@ -162,15 +171,24 @@ func (s *runService) dispatchWorkerTask(
 		return WorkerTaskCompletion{}, fmt.Errorf("marshal worker task payload: %w", err)
 	}
 
+	// R05/R55: 原子入队（SQL 层面校验 workers.revoked = FALSE），并显式写入 >= 1 的 revision 与 attempt。
 	taskRow, err := dal.Get().CreateWorkerTask(ctx, gen.CreateWorkerTaskParams{
-		WorkerID:  workerID,
+		ID:        workerID,
 		RunID:     runID,
 		StepRunID: stepRunID,
 		StepKey:   stepKey,
 		TaskType:  taskType,
 		Payload:   payloadBytes,
+		Revision:  maxInt32(payload.Revision, 1),
+		Attempt:   maxInt32(payload.Attempt, 1),
 	})
 	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return WorkerTaskCompletion{
+				Status:       "failed",
+				ErrorMessage: fmt.Sprintf("bound worker (id=%d) is revoked or unavailable", workerID),
+			}, nil
+		}
 		return WorkerTaskCompletion{}, fmt.Errorf("create worker task: %w", err)
 	}
 
@@ -222,6 +240,34 @@ func (s *runService) dispatchWorkerTask(
 			}
 			return WorkerTaskCompletion{Status: "cancelled", ErrorMessage: "worker task cancelled"}, true
 		default:
+			// R05/R16: 若绑定节点已被吊销，或在执行期间心跳超时失联，主动收敛任务为失败避免永久挂起。
+			if w, wErr := dal.Get().GetWorkerByID(waitCtx, workerID); wErr == nil {
+				if w.Revoked {
+					_ = dal.Get().CancelWorkerTask(waitCtx, taskRow.ID)
+					return WorkerTaskCompletion{
+						Status:       "failed",
+						ErrorMessage: fmt.Sprintf("bound worker %q (id=%d) was revoked", w.Name, w.ID),
+					}, true
+				}
+				hbTimeout := 45 * time.Second
+				if cfg := config.Get(); cfg != nil {
+					hbTimeout = cfg.Worker.HeartbeatTimeout()
+				}
+				if row.Status == "running" && time.Since(w.LastHeartbeatAt) > hbTimeout && time.Since(row.UpdatedAt) > hbTimeout {
+					_ = dal.Get().CancelWorkerTask(waitCtx, taskRow.ID)
+					return WorkerTaskCompletion{
+						Status:       "failed",
+						ErrorMessage: fmt.Sprintf("bound worker %q (id=%d) went offline while running task", w.Name, w.ID),
+					}, true
+				}
+				if row.Status == "queued" && time.Since(w.LastHeartbeatAt) > 2*hbTimeout && time.Since(row.CreatedAt) > 2*hbTimeout {
+					_ = dal.Get().CancelWorkerTask(waitCtx, taskRow.ID)
+					return WorkerTaskCompletion{
+						Status:       "failed",
+						ErrorMessage: fmt.Sprintf("bound worker %q (id=%d) stayed offline before claiming task", w.Name, w.ID),
+					}, true
+				}
+			}
 			return WorkerTaskCompletion{}, false
 		}
 	}
@@ -312,8 +358,11 @@ func (s *runService) PollWorkerTask(ctx context.Context, workerID int64, timeout
 	}
 }
 
-// AppendWorkerTaskLogs 接收 Worker 分批上传的日志并实时同步到 step_attempts 供前端和日志接口可读（R17 / Spec 002 B14）。
+// AppendWorkerTaskLogs 接收 Worker 分批上传的日志并实时同步到 step_attempts 供前端和日志接口可读（R17 / R48 / Spec 002 B14）。
 func (s *runService) AppendWorkerTaskLogs(ctx context.Context, workerID, taskID int64, stdout, stderr string) error {
+	if err := s.ensureRecovered(ctx); err != nil {
+		return errcode.ServiceUnavailable("startup orphan recovery not completed", err)
+	}
 	row, err := dal.Get().AppendWorkerTaskLogs(ctx, gen.AppendWorkerTaskLogsParams{
 		ID:       taskID,
 		WorkerID: workerID,
@@ -327,17 +376,17 @@ func (s *runService) AppendWorkerTaskLogs(ctx context.Context, workerID, taskID 
 		return fmt.Errorf("append worker task logs: %w", err)
 	}
 
-	// 同步写入最新 step_attempt，保证 GET /api/v1/runs/:id/steps/:step_key/logs 实时可见。
+	// F08: 严格按 worker_tasks 绑定的 (revision, attempt) 写入 step_attempts，杜绝重试互相覆写或跨修订污染。
 	if sr, sErr := dal.Get().GetStepRun(ctx, gen.GetStepRunParams{
 		RunID:   row.RunID,
 		StepKey: row.StepKey,
-	}); sErr == nil {
+	}); sErr == nil && sr.Revision == row.Revision {
 		now := time.Now().UTC()
 		_, _ = dal.Get().UpsertStepAttempt(ctx, gen.UpsertStepAttemptParams{
 			RunID:        row.RunID,
 			StepKey:      row.StepKey,
-			Revision:     sr.Revision,
-			Attempt:      maxInt32(sr.Attempt, 1),
+			Revision:     row.Revision,
+			Attempt:      maxInt32(row.Attempt, 1),
 			Status:       sr.Status,
 			Stdout:       row.Stdout,
 			Stderr:       row.Stderr,
@@ -367,16 +416,17 @@ func (s *runService) GetWorkerTaskStatus(ctx context.Context, workerID, taskID i
 	return row.Status, nil
 }
 
-// CompleteWorkerTask 接收 Worker 上报的任务终态结果：先校验并落盘产物、合并流式日志，再原子提交 DB 终态（支持幂等重报，F04 / Spec 002 B14）。
+// CompleteWorkerTask 接收 Worker 上报的任务终态结果：先校验路径冲突并在独立暂存目录落盘、合并流式日志，再原子提交 DB 终态（F04 / R10 / R48 / R52 / R53）。
 func (s *runService) CompleteWorkerTask(ctx context.Context, workerID, taskID int64, comp WorkerTaskCompletion) error {
-	st := strings.TrimSpace(comp.Status)
-	if st == "" {
-		st = "succeeded"
+	if err := s.ensureRecovered(ctx); err != nil {
+		return errcode.ServiceUnavailable("startup orphan recovery not completed", err)
 	}
+	// R10: 强制要求显式 status（不再将空 status 默认为 succeeded）。
+	st := strings.TrimSpace(comp.Status)
 	switch st {
 	case "succeeded", "failed", "cancelled":
 	default:
-		return errcode.InvalidParam(fmt.Sprintf("invalid completion status: %q", st))
+		return errcode.InvalidParam(fmt.Sprintf("invalid completion status: %q (must be succeeded, failed, or cancelled)", st))
 	}
 	comp.Status = st
 
@@ -391,12 +441,15 @@ func (s *runService) CompleteWorkerTask(ctx context.Context, workerID, taskID in
 		return fmt.Errorf("load worker task: %w", err)
 	}
 
-	// F04: 若任务已终态，相同终态视为幂等重报（200），冲突终态返回 409。
+	// F04/R52: 任务已终态时，仅当状态与核心载荷一致时视为幂等重报（200），状态或内容冲突返回 409。
 	if existing.Status == "succeeded" || existing.Status == "failed" || existing.Status == "cancelled" {
 		if existing.Status == st {
 			stored := decodeStoredWorkerCompletion(existing)
-			s.notifyTaskWaiter(existing.ID, stored)
-			return nil
+			if completionsEquivalent(stored, mergeWorkerTaskLogs(comp, existing.Stdout, existing.Stderr)) {
+				s.notifyTaskWaiter(existing.ID, stored)
+				return nil
+			}
+			return errcode.Conflict("worker task already completed with different payload")
 		}
 		return errcode.Conflict(fmt.Sprintf("worker task already terminal with status %q", existing.Status))
 	}
@@ -412,7 +465,8 @@ func (s *runService) CompleteWorkerTask(ctx context.Context, workerID, taskID in
 		return errcode.Conflict("run is already in terminal state")
 	}
 
-	// F04/R15: 先校验全部产物路径并落盘，再提交 DB 终态，杜绝 checkDBTerminal 抢读到未落盘产物或失败后不可重试。
+	// F04/R52/R53: 校验全部产物路径（含大小写无关路径树前缀冲突），仅当任务成功且退出码为 0 时才在独立暂存目录落盘后原子发布，失败绝不留半成品！
+	shouldPublishArtifacts := st == "succeeded" && (comp.ExitCode == nil || *comp.ExitCode == 0)
 	if len(comp.Artifacts) > 0 {
 		targetRoot := runArtifactRoot(runRow.ID, runRow.WorkspaceDir, runRow.WorkspaceMode, runRow.WorkerID != nil)
 		if targetRoot != "" {
@@ -422,23 +476,67 @@ func (s *runService) CompleteWorkerTask(ctx context.Context, workerID, taskID in
 				content  string
 			}
 			resolved := make([]resolvedArtifact, 0, len(comp.Artifacts))
+			seenLower := make(map[string]string, len(comp.Artifacts))
 			for _, art := range comp.Artifacts {
 				fullPath, cleaned, pErr := ir.ResolveWorkspaceWritePath(targetRoot, art.Path)
 				if pErr != nil {
 					return errcode.InvalidParam(fmt.Sprintf("invalid uploaded artifact path %q: %v", art.Path, pErr))
 				}
+				lower := strings.ToLower(cleaned)
+				if orig, dup := seenLower[lower]; dup {
+					return errcode.InvalidParam(fmt.Sprintf("duplicate artifact path %q (conflicts with %q)", cleaned, orig))
+				}
+				for existingLower, orig := range seenLower {
+					if strings.HasPrefix(lower, existingLower+"/") || strings.HasPrefix(existingLower, lower+"/") {
+						return errcode.InvalidParam(fmt.Sprintf("artifact path %q conflicts with %q", cleaned, orig))
+					}
+				}
+				seenLower[lower] = cleaned
 				resolved = append(resolved, resolvedArtifact{
 					fullPath: fullPath,
 					relPath:  cleaned,
 					content:  art.Content,
 				})
 			}
-			for _, art := range resolved {
-				if mkErr := os.MkdirAll(filepath.Dir(art.fullPath), 0o750); mkErr != nil {
-					return fmt.Errorf("mkdir for uploaded artifact %q: %w", art.relPath, mkErr)
+
+			if shouldPublishArtifacts {
+				if mkErr := os.MkdirAll(targetRoot, 0o750); mkErr != nil {
+					return fmt.Errorf("mkdir artifact root: %w", mkErr)
 				}
-				if wErr := os.WriteFile(art.fullPath, []byte(art.content), 0o600); wErr != nil {
-					return fmt.Errorf("write uploaded artifact %q: %w", art.relPath, wErr)
+				stageDir, sErr := os.MkdirTemp(targetRoot, fmt.Sprintf(".ff-stage-%d-*", taskID))
+				if sErr != nil {
+					return fmt.Errorf("create artifact staging dir: %w", sErr)
+				}
+				defer func() { _ = os.RemoveAll(stageDir) }()
+
+				stagedFiles := make([]struct {
+					stagePath string
+					finalPath string
+					relPath   string
+				}, 0, len(resolved))
+
+				for _, art := range resolved {
+					stPath := filepath.Join(stageDir, filepath.FromSlash(art.relPath))
+					if mkErr := os.MkdirAll(filepath.Dir(stPath), 0o750); mkErr != nil {
+						return fmt.Errorf("stage mkdir for artifact %q: %w", art.relPath, mkErr)
+					}
+					if wErr := os.WriteFile(stPath, []byte(art.content), 0o600); wErr != nil {
+						return fmt.Errorf("stage write artifact %q: %w", art.relPath, wErr)
+					}
+					stagedFiles = append(stagedFiles, struct {
+						stagePath string
+						finalPath string
+						relPath   string
+					}{stagePath: stPath, finalPath: art.fullPath, relPath: art.relPath})
+				}
+
+				for _, sf := range stagedFiles {
+					if mkErr := os.MkdirAll(filepath.Dir(sf.finalPath), 0o750); mkErr != nil {
+						return fmt.Errorf("mkdir for uploaded artifact %q: %w", sf.relPath, mkErr)
+					}
+					if rErr := os.Rename(sf.stagePath, sf.finalPath); rErr != nil {
+						return fmt.Errorf("publish uploaded artifact %q: %w", sf.relPath, rErr)
+					}
 				}
 			}
 		}
@@ -458,8 +556,12 @@ func (s *runService) CompleteWorkerTask(ctx context.Context, workerID, taskID in
 		}
 		if fresh.Status == "succeeded" || fresh.Status == "failed" || fresh.Status == "cancelled" {
 			if fresh.Status == st {
-				finalComp = decodeStoredWorkerCompletion(fresh)
-				return nil
+				stored := decodeStoredWorkerCompletion(fresh)
+				if completionsEquivalent(stored, mergeWorkerTaskLogs(comp, fresh.Stdout, fresh.Stderr)) {
+					finalComp = stored
+					return nil
+				}
+				return errcode.Conflict("worker task already completed with different payload")
 			}
 			return errcode.Conflict(fmt.Sprintf("worker task already terminal with status %q", fresh.Status))
 		}
@@ -492,6 +594,38 @@ func (s *runService) CompleteWorkerTask(ctx context.Context, workerID, taskID in
 	return nil
 }
 
+func completionsEquivalent(a, b WorkerTaskCompletion) bool {
+	if a.Status != b.Status || a.OutputText != b.OutputText || a.ErrorMessage != b.ErrorMessage {
+		return false
+	}
+	if (a.ExitCode == nil) != (b.ExitCode == nil) {
+		return false
+	}
+	if a.ExitCode != nil && *a.ExitCode != *b.ExitCode {
+		return false
+	}
+	return reflect.DeepEqual(a.Artifacts, b.Artifacts)
+}
+
+// verifyUploadedArtifacts 校验远程非 in_place 步骤所需的全部 file 类型产物均由本次尝试上传，杜绝沿用先前失败尝试残留文件（R53）。
+func verifyUploadedArtifacts(required []string, uploaded []WorkerArtifactUpload) error {
+	if len(required) == 0 {
+		return nil
+	}
+	present := make(map[string]bool, len(uploaded))
+	for _, u := range uploaded {
+		if cleaned, err := ir.ValidateSafeRelPath(u.Path); err == nil {
+			present[cleaned] = true
+		}
+	}
+	for _, req := range required {
+		if !present[req] {
+			return fmt.Errorf("required artifact file %q was not produced by this attempt", req)
+		}
+	}
+	return nil
+}
+
 func mergeWorkerTaskLogs(comp WorkerTaskCompletion, streamedStdout, streamedStderr string) WorkerTaskCompletion {
 	if comp.Stdout == "" && streamedStdout != "" {
 		comp.Stdout = streamedStdout
@@ -517,12 +651,73 @@ func decodeStoredWorkerCompletion(row gen.WorkerTask) WorkerTaskCompletion {
 	return mergeWorkerTaskLogs(comp, row.Stdout, row.Stderr)
 }
 
-// runArtifactRoot 返回服务端存放/校验 Run 产物的目录：非 in_place 的 Worker Run 使用独立归档目录，避免污染源仓库且隔离并发运行（R15）。
+// runArtifactRoot 返回服务端存放/校验 Run 产物的目录：非 in_place 的 Worker Run 使用独立归档目录，避免污染源仓库且隔离并发运行（R15/F08）。
 func runArtifactRoot(runID int64, workspaceDir, workspaceMode string, hasWorker bool) string {
 	if hasWorker && strings.TrimSpace(workspaceMode) != "in_place" {
 		return filepath.Join(os.TempDir(), "forgeflow-run-artifacts", fmt.Sprintf("run-%d", runID))
 	}
 	return workspaceDir
+}
+
+// resolveStepInputFile 在非 in_place Worker Run 中优先读取 Server 独立归档目录中的上游产物，再回退读取工作区源码（F08）。
+func resolveStepInputFile(runID int64, workspaceDir, workspaceMode string, hasWorker bool, relPath string) (string, string, error) {
+	if hasWorker && strings.TrimSpace(workspaceMode) != "in_place" {
+		artRoot := runArtifactRoot(runID, workspaceDir, workspaceMode, true)
+		if full, cleaned, err := ir.ResolveWorkspacePath(artRoot, relPath); err == nil {
+			if info, sErr := os.Stat(full); sErr == nil && !info.IsDir() {
+				return full, cleaned, nil
+			}
+		}
+	}
+	return ir.ResolveWorkspacePath(workspaceDir, relPath)
+}
+
+// collectRunArchiveInlineFiles 收集服务端独立归档目录中的所有上游产物文件，下发给远程 Worker 隔离副本（覆盖 command/agent/harness，R15/F08）。
+func collectRunArchiveInlineFiles(runID int64, workspaceDir, workspaceMode string, hasWorker bool) map[string]string {
+	if !hasWorker || strings.TrimSpace(workspaceMode) == "in_place" {
+		return nil
+	}
+	artRoot := runArtifactRoot(runID, workspaceDir, workspaceMode, true)
+	if _, err := os.Stat(artRoot); err != nil {
+		return nil
+	}
+	out := make(map[string]string)
+	const maxFiles = 64
+	const maxFileBytes = 2 << 20
+	_ = filepath.WalkDir(artRoot, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			if strings.HasPrefix(d.Name(), ".ff-stage-") {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if len(out) >= maxFiles || d.Type()&os.ModeSymlink != 0 || !d.Type().IsRegular() {
+			return nil
+		}
+		info, iErr := d.Info()
+		if iErr != nil || info.Size() > maxFileBytes {
+			return nil
+		}
+		rel, rErr := filepath.Rel(artRoot, p)
+		if rErr != nil {
+			return nil
+		}
+		cleaned, vErr := ir.ValidateSafeRelPath(filepath.ToSlash(rel))
+		if vErr != nil {
+			return nil
+		}
+		if data, rdErr := os.ReadFile(p); rdErr == nil {
+			out[cleaned] = string(data)
+		}
+		return nil
+	})
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func toWorkerTaskDTO(r gen.WorkerTask) *WorkerTaskDTO {
@@ -531,28 +726,30 @@ func toWorkerTaskDTO(r gen.WorkerTask) *WorkerTaskDTO {
 		_ = json.Unmarshal(r.Payload, &p)
 	}
 	return &WorkerTaskDTO{
-		ID:            r.ID,
-		WorkerID:      r.WorkerID,
-		RunID:         r.RunID,
-		StepRunID:     r.StepRunID,
-		StepKey:       r.StepKey,
-		Type:          r.TaskType,
-		Status:        r.Status,
-		WorkspacePath: p.WorkspacePath,
-		WorkspaceMode: p.WorkspaceMode,
-		Cmd:           p.Cmd,
-		Env:           p.Env,
-		Prompt:        p.Prompt,
-		SystemPrompt:  p.SystemPrompt,
-		InputFiles:    p.InputFiles,
-		WritePaths:    p.WritePaths,
-		OutputFile:    p.OutputFile,
-		OutputFiles:   p.OutputFiles,
-		OutputFormat:  p.OutputFormat,
-		SessionID:     p.SessionID,
-		History:       p.History,
-		TimeoutSec:    p.TimeoutSec,
-		AgentProfile:  p.AgentProfile,
+		ID:               r.ID,
+		WorkerID:         r.WorkerID,
+		RunID:            r.RunID,
+		StepRunID:        r.StepRunID,
+		StepKey:          r.StepKey,
+		Type:             r.TaskType,
+		Status:           r.Status,
+		WorkspacePath:    p.WorkspacePath,
+		WorkspaceMode:    p.WorkspaceMode,
+		Cmd:              p.Cmd,
+		Env:              p.Env,
+		Prompt:           p.Prompt,
+		SystemPrompt:     p.SystemPrompt,
+		InputFiles:       p.InputFiles,
+		InlineInputFiles: p.InlineInputFiles,
+		WritePaths:       p.WritePaths,
+		OutputFile:       p.OutputFile,
+		OutputFiles:      p.OutputFiles,
+		OutputFormat:     p.OutputFormat,
+		SessionID:        p.SessionID,
+		History:          p.History,
+		FallbackCLIs:     p.FallbackCLIs,
+		TimeoutSec:       p.TimeoutSec,
+		AgentProfile:     p.AgentProfile,
 	}
 }
 
@@ -603,6 +800,14 @@ func resolveLLMRequestForStep(
 			plainKey := ""
 			apiKeyEnv := frozen.APIKeyEnv
 			if rtCfg, rErr := resolveAssistantRuntime(ctx, ref); rErr == nil {
+				// R56: 校验不可复用的 AssistantID 与冻结端点一致，防止删除重建同名助手后将新凭据错发至旧端点。
+				if frozen.AssistantID > 0 {
+					if rtCfg.Assistant.ID != frozen.AssistantID ||
+						strings.TrimSpace(rtCfg.Assistant.Provider) != strings.TrimSpace(frozen.Provider) ||
+						strings.TrimSpace(rtCfg.Assistant.BaseURL) != strings.TrimSpace(frozen.BaseURL) {
+						return llm.Request{}, errcode.ServiceUnavailable("assistant credentials mismatch: assistant was recreated or endpoint changed since run started", nil)
+					}
+				}
 				plainKey = rtCfg.APIKeyPlain
 				if apiKeyEnv == "" {
 					apiKeyEnv = rtCfg.Assistant.APIKeyEnv

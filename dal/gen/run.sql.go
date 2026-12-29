@@ -437,6 +437,37 @@ func (q *Queries) GetRunByID(ctx context.Context, id int64) (WorkflowRun, error)
 	return i, err
 }
 
+const getRunByIDForUpdate = `-- name: GetRunByIDForUpdate :one
+SELECT id, workflow_id, workflow_version, status, trigger_type, triggered_by, params, started_at, finished_at, created_at, definition_snapshot, workspace_dir, outputs, error_message, worker_id, workspace_mode
+FROM workflow_runs
+WHERE id = $1
+FOR UPDATE
+`
+
+func (q *Queries) GetRunByIDForUpdate(ctx context.Context, id int64) (WorkflowRun, error) {
+	row := q.db.QueryRow(ctx, getRunByIDForUpdate, id)
+	var i WorkflowRun
+	err := row.Scan(
+		&i.ID,
+		&i.WorkflowID,
+		&i.WorkflowVersion,
+		&i.Status,
+		&i.TriggerType,
+		&i.TriggeredBy,
+		&i.Params,
+		&i.StartedAt,
+		&i.FinishedAt,
+		&i.CreatedAt,
+		&i.DefinitionSnapshot,
+		&i.WorkspaceDir,
+		&i.Outputs,
+		&i.ErrorMessage,
+		&i.WorkerID,
+		&i.WorkspaceMode,
+	)
+	return i, err
+}
+
 const getStepAttemptByRevisionAndAttempt = `-- name: GetStepAttemptByRevisionAndAttempt :one
 SELECT id, run_id, step_key, revision, attempt, status, stdout, stderr, exit_code, artifacts, outputs, error_message, started_at, finished_at, created_at
 FROM workflow_step_attempts

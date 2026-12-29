@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/richard667/forgeflow/conformance/harness"
 )
@@ -795,5 +796,128 @@ func TestSpec006_B6_WorkspaceSpecListAndWrite(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(outsideDir, "specs", "escape.md")); !os.IsNotExist(err) {
 		t.Fatalf("[F02] spec file escaped workspace via symlink!")
+	}
+
+	// R26: Enroll remote worker, bind session to it -> WriteSpec returns 400, deleting worker returns 409 (cannot redirect session to local!),
+	// and WriteSpec without session_id but with explicit remote worker_id also returns 400 with zero local write!
+	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workers/enroll-tokens", token, []byte(`{"note":"r26"}`))
+	if st != http.StatusCreated {
+		t.Fatalf("enroll token: %d %s", st, string(raw))
+	}
+	var et struct {
+		Data struct {
+			Token string `json:"token"`
+		} `json:"data"`
+	}
+	harness.MustDecodeJSON(t, raw, &et)
+	regBody, _ := json.Marshal(map[string]any{"enroll_token": et.Data.Token, "name": "r26-remote-worker", "runtimes": []map[string]any{}})
+	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workers/enroll", "", regBody)
+	if st != http.StatusCreated {
+		t.Fatalf("enroll remote worker: %d %s", st, string(raw))
+	}
+	var remoteW struct {
+		Data struct {
+			WorkerID int64 `json:"worker_id"`
+		} `json:"data"`
+	}
+	harness.MustDecodeJSON(t, raw, &remoteW)
+
+	remoteLocalDir := t.TempDir()
+	// 1. WriteSpec without session_id passing explicit remote worker_id -> 400
+	directRemoteWrite, _ := json.Marshal(map[string]any{
+		"worker_id":      remoteW.Data.WorkerID,
+		"workspace_path": remoteLocalDir,
+		"filename":       "should-not-exist.md",
+		"content":        "# Nope",
+	})
+	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/assistants/%d/specs", customAsst.Data.ID), token, directRemoteWrite)
+	if st != http.StatusBadRequest {
+		t.Fatalf("[R26] explicit remote worker_id without session expected 400, got %d body=%s", st, string(raw))
+	}
+
+	// 2. Bind session to remote worker -> WriteSpec returns 400, DELETE worker returns 409 Conflict!
+	remSessBody, _ := json.Marshal(map[string]any{
+		"title":          "远程会话",
+		"worker_id":      remoteW.Data.WorkerID,
+		"workspace_path": remoteLocalDir,
+	})
+	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/assistants/%d/sessions", customAsst.Data.ID), token, remSessBody)
+	if st != http.StatusCreated {
+		t.Fatalf("create remote session: %d %s", st, string(raw))
+	}
+	var remSess struct {
+		Data struct {
+			ID int64 `json:"id"`
+		} `json:"data"`
+	}
+	harness.MustDecodeJSON(t, raw, &remSess)
+
+	remSessWrite, _ := json.Marshal(map[string]any{
+		"session_id": remSess.Data.ID,
+		"filename":   "should-not-exist.md",
+		"content":    "# Nope",
+	})
+	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/assistants/%d/specs", customAsst.Data.ID), token, remSessWrite)
+	if st != http.StatusBadRequest {
+		t.Fatalf("[R26] remote session WriteSpec expected 400, got %d body=%s", st, string(raw))
+	}
+	st, _, raw = srv.DoJSON(t, http.MethodDelete, fmt.Sprintf("/api/v1/workers/%d", remoteW.Data.WorkerID), token, nil)
+	if st != http.StatusConflict {
+		t.Fatalf("[R26] deleting worker referenced by assistant session expected 409, got %d body=%s", st, string(raw))
+	}
+	if _, err := os.Stat(filepath.Join(remoteLocalDir, "docs", "specs", "should-not-exist.md")); !os.IsNotExist(err) {
+		t.Fatalf("[R26] local file must not be created for remote worker target!")
+	}
+}
+
+func TestSpec006_B4_F09_NonStreamingAssistantNotCutByShortGlobalTimeout(t *testing.T) {
+	harness.ResetDB(t, "")
+	slowLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(1500 * time.Millisecond)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{
+				{"message": map[string]any{"role": "assistant", "content": "slow non-stream ok"}},
+			},
+		})
+	}))
+	defer slowLLM.Close()
+
+	// Configure very short global 1s RequestTimeout and 1s WriteTimeout -> non-streaming assistant call taking 1.5s MUST still succeed!
+	srv := harness.StartServerWithOptions(t, harness.ServerOptions{
+		RequestTimeoutSec: 1,
+		WriteTimeoutSec:   1,
+	})
+	token := srv.SignToken(t, "admin")
+
+	createBody, _ := json.Marshal(map[string]any{
+		"name":     "F09 慢推理小助手",
+		"provider": "openai_compatible",
+		"base_url": slowLLM.URL + "/v1",
+		"model":    "gpt-4o-mini",
+		"api_key":  "sk-f09-test",
+	})
+	st, _, raw := srv.DoJSON(t, http.MethodPost, "/api/v1/assistants", token, createBody)
+	if st != http.StatusCreated {
+		t.Fatalf("create assistant: %d %s", st, string(raw))
+	}
+	var created assistantSingleResp
+	harness.MustDecodeJSON(t, raw, &created)
+
+	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/assistants/%d/sessions", created.Data.ID), token, []byte(`{"title":"f09"}`))
+	if st != http.StatusCreated {
+		t.Fatalf("create session: %d %s", st, string(raw))
+	}
+	var sess struct {
+		Data struct {
+			ID int64 `json:"id"`
+		} `json:"data"`
+	}
+	harness.MustDecodeJSON(t, raw, &sess)
+
+	// stream=false taking 1.5s > 1s global write/request timeout MUST succeed with 200
+	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/assistants/%d/sessions/%d/messages", created.Data.ID, sess.Data.ID), token, []byte(`{"content":"take your time","stream":false}`))
+	if st != http.StatusOK || !strings.Contains(string(raw), "slow non-stream ok") {
+		t.Fatalf("[F09] non-streaming assistant call cut off by global timeout: status=%d body=%s", st, string(raw))
 	}
 }

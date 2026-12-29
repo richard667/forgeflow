@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/richard667/forgeflow/pkg/discovery"
 )
 
 func TestInjectAgentOverlayAndCleanup(t *testing.T) {
@@ -288,7 +290,7 @@ func TestF01_WorkerCommandAndCLIStripPlatformSecrets(t *testing.T) {
 		t.Fatalf("[F01] worker command dropped normal env")
 	}
 
-	cliOut, _, code, _, err := invokeCLI(context.Background(), workDir, "", "env", &AgentProfile{CLIType: "claude"}, "", "hi", "")
+	cliOut, _, code, _, _, _, err := invokeCLI(context.Background(), workDir, "", "env", &AgentProfile{CLIType: "claude"}, "", "hi", "", false)
 	if err != nil || code != 0 {
 		t.Fatalf("[F01] worker invokeCLI failed: code=%d err=%v", code, err)
 	}
@@ -349,5 +351,156 @@ func TestF02_WorkerSymlinkSafety(t *testing.T) {
 	}
 	if _, statErr := os.Stat(filepath.Join(outside, "SKILL.md")); !os.IsNotExist(statErr) {
 		t.Fatalf("[F02] InjectAgentOverlay wrote SKILL.md outside workspace!")
+	}
+}
+
+func TestF07_CLITimeoutIsFailedAndSessionResumeWorks(t *testing.T) {
+	workDir := t.TempDir()
+	binDir := t.TempDir()
+
+	// 1. Slow CLI script spawning child sleep holding stdout -> timeout MUST kill group promptly and report failed (NOT cancelled)
+	slowBin := filepath.Join(binDir, "slow-cli.sh")
+	slowScript := "#!/bin/sh\nsleep 5 & wait\n"
+	if err := os.WriteFile(slowBin, []byte(slowScript), 0o755); err != nil {
+		t.Fatalf("write slow script: %v", err)
+	}
+	rSlow := &Runner{
+		WorkRoot: t.TempDir(),
+		CustomSpecs: []discovery.CustomSpec{
+			{CLIType: "claude", BinaryPath: slowBin},
+		},
+	}
+	tCtx, tCancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	defer tCancel()
+	start := time.Now()
+	tComp := rSlow.runCLIAgentTask(tCtx, workDir, &TaskPayload{
+		Type:         "agent",
+		Prompt:       "hang",
+		AgentProfile: &AgentProfile{Key: "p1", CLIType: "claude", PermissionMode: "write_paths"},
+	})
+	elapsed := time.Since(start)
+	if tComp.Status != "failed" || !strings.Contains(tComp.ErrorMessage, "timed out") {
+		t.Fatalf("[F07] expected CLI timeout to report failed+timed out (not cancelled), got %+v", tComp)
+	}
+	if elapsed > 1500*time.Millisecond {
+		t.Fatalf("[F07] CLI timeout took too long (%v); process group was not killed promptly", elapsed)
+	}
+
+	// 2. Fake claude binary testing session_id capture, --resume propagation, and single history fallback
+	fakeBin := filepath.Join(binDir, "fake-claude.sh")
+	argsLog := filepath.Join(binDir, "args.log")
+	fakeScript := `#!/bin/sh
+echo "CALL: $*" >> "` + argsLog + `"
+case "$*" in
+  *"--resume sess-expired"*)
+    echo "session expired" >&2
+    exit 1
+    ;;
+  *"--resume sess-123"*)
+    printf '{"session_id":"sess-123","result":"resumed-reply"}\n'
+    exit 0
+    ;;
+  *"Conversation History"*)
+    printf '{"session_id":"sess-456","result":"fallback-reply"}\n'
+    exit 0
+    ;;
+  *)
+    printf '{"session_id":"sess-123","result":"turn1-reply"}\n'
+    exit 0
+    ;;
+esac
+`
+	if err := os.WriteFile(fakeBin, []byte(fakeScript), 0o755); err != nil {
+		t.Fatalf("write fake claude: %v", err)
+	}
+	r := &Runner{
+		WorkRoot: t.TempDir(),
+		CustomSpecs: []discovery.CustomSpec{
+			{CLIType: "claude", BinaryPath: fakeBin},
+		},
+	}
+
+	// Turn 1: captures session_id and unwraps result
+	c1 := r.runCLIAgentTask(context.Background(), workDir, &TaskPayload{
+		Type:         "chat_turn",
+		Prompt:       "hello turn 1",
+		AgentProfile: &AgentProfile{Key: "c1", CLIType: "claude", PermissionMode: "readonly"},
+	})
+	if c1.Status != "succeeded" || c1.SessionID != "sess-123" || c1.OutputText != "turn1-reply" {
+		t.Fatalf("[F07] turn 1 expected session_id=sess-123 and result=turn1-reply, got %+v", c1)
+	}
+
+	// Turn 2: passes --resume sess-123
+	c2 := r.runCLIAgentTask(context.Background(), workDir, &TaskPayload{
+		Type:         "chat_turn",
+		Prompt:       "hello turn 2",
+		SessionID:    "sess-123",
+		History:      []ChatTurn{{Role: "user", Content: "old"}},
+		AgentProfile: &AgentProfile{Key: "c1", CLIType: "claude", PermissionMode: "readonly"},
+	})
+	if c2.Status != "succeeded" || c2.SessionID != "sess-123" || c2.OutputText != "resumed-reply" {
+		t.Fatalf("[F07] turn 2 expected resumed-reply, got %+v", c2)
+	}
+
+	// Turn 3: expired session fails --resume and falls back ONCE to history concatenation
+	c3 := r.runCLIAgentTask(context.Background(), workDir, &TaskPayload{
+		Type:         "chat_turn",
+		Prompt:       "hello turn 3",
+		SessionID:    "sess-expired",
+		History:      []ChatTurn{{Role: "user", Content: "earlier question"}},
+		AgentProfile: &AgentProfile{Key: "c1", CLIType: "claude", PermissionMode: "readonly"},
+	})
+	if c3.Status != "succeeded" || c3.SessionID != "sess-456" || c3.OutputText != "fallback-reply" {
+		t.Fatalf("[F07] turn 3 expected fallback-reply with new session_id=sess-456, got %+v", c3)
+	}
+}
+
+func TestF08_WorkerReadonlyOutputFileWritePathsAndCleanCopy(t *testing.T) {
+	// 1. matchesWritePaths must reject empty / "/" / "." prefixes
+	if matchesWritePaths("cmd/main.go", []string{"/", "", "."}) {
+		t.Fatalf("[F08] matchesWritePaths allowed write via empty or root prefix")
+	}
+	if !matchesWritePaths("cmd/server/main.go", []string{"cmd/"}) {
+		t.Fatalf("[F08] matchesWritePaths should allow cmd/server/main.go under cmd/")
+	}
+
+	// 2. copyDirClean must remove stale files in existing dst
+	src := t.TempDir()
+	dst := t.TempDir()
+	if err := os.WriteFile(filepath.Join(src, "fresh.txt"), []byte("fresh"), 0o600); err != nil {
+		t.Fatalf("write fresh: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dst, "stale.txt"), []byte("stale"), 0o600); err != nil {
+		t.Fatalf("write stale: %v", err)
+	}
+	if err := copyDirClean(src, dst); err != nil {
+		t.Fatalf("copyDirClean: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dst, "stale.txt")); !os.IsNotExist(err) {
+		t.Fatalf("[F08] expected stale.txt removed by copyDirClean")
+	}
+
+	// 3. readonly agent with OutputFile must NOT write to workDir but still uploads artifact in memory
+	workDir := t.TempDir()
+	r := &Runner{
+		WorkRoot: t.TempDir(),
+		CustomSpecs: []discovery.CustomSpec{
+			{CLIType: "claude", CustomCommand: "printf 'readonly-report'"},
+		},
+	}
+	comp := r.runCLIAgentTask(context.Background(), workDir, &TaskPayload{
+		Type:         "agent",
+		Prompt:       "review",
+		OutputFile:   "artifacts/review.md",
+		AgentProfile: &AgentProfile{Key: "ro", CLIType: "claude", PermissionMode: "readonly"},
+	})
+	if comp.Status != "succeeded" {
+		t.Fatalf("[F08] readonly task failed: %+v", comp)
+	}
+	if _, err := os.Stat(filepath.Join(workDir, "artifacts", "review.md")); !os.IsNotExist(err) {
+		t.Fatalf("[F08] readonly agent must not create output_file on disk in workDir")
+	}
+	if len(comp.Artifacts) != 1 || comp.Artifacts[0].Path != "artifacts/review.md" || comp.Artifacts[0].Content != "readonly-report" {
+		t.Fatalf("[F08] expected in-memory artifact upload, got %+v", comp.Artifacts)
 	}
 }

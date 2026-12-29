@@ -154,6 +154,8 @@ type WorkerTask struct {
 	Result    []byte
 	CreatedAt time.Time
 	UpdatedAt time.Time
+	Revision  int32
+	Attempt   int32
 }
 
 type Workflow struct {

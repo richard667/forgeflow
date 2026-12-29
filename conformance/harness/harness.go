@@ -254,10 +254,14 @@ auth:
 		close(exited)
 	}()
 
+	clientTimeout := time.Duration(writeTimeout) * time.Second
+	if clientTimeout < 15*time.Second {
+		clientTimeout = 15 * time.Second
+	}
 	inst := &ServerInstance{
 		BaseURL:   "http://" + addr,
 		JWTSecret: jwtSecret,
-		Client:    &http.Client{Timeout: time.Duration(writeTimeout) * time.Second},
+		Client:    &http.Client{Timeout: clientTimeout},
 		WorkDir:   workDir,
 		cmd:       cmd,
 		cancel:    runCancel,

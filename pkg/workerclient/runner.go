@@ -59,25 +59,27 @@ type ChatTurn struct {
 
 // TaskPayload 表示从 Server 长轮询领取到的任务对象。
 type TaskPayload struct {
-	ID            int64             `json:"id"`
-	RunID         int64             `json:"run_id"`
-	StepKey       string            `json:"step_key"`
-	Type          string            `json:"type"`
-	WorkspacePath string            `json:"workspace_path"`
-	WorkspaceMode string            `json:"workspace_mode"`
-	Cmd           string            `json:"cmd,omitempty"`
-	Env           map[string]string `json:"env,omitempty"`
-	Prompt        string            `json:"prompt,omitempty"`
-	SystemPrompt  string            `json:"system_prompt,omitempty"`
-	InputFiles    []string          `json:"input_files,omitempty"`
-	WritePaths    []string          `json:"write_paths,omitempty"`
-	OutputFile    string            `json:"output_file,omitempty"`
-	OutputFiles   []string          `json:"output_files,omitempty"`
-	OutputFormat  string            `json:"output_format,omitempty"`
-	SessionID     string            `json:"session_id,omitempty"`
-	History       []ChatTurn        `json:"history,omitempty"`
-	TimeoutSec    int               `json:"timeout_sec,omitempty"`
-	AgentProfile  *AgentProfile     `json:"agent_profile,omitempty"`
+	ID               int64             `json:"id"`
+	RunID            int64             `json:"run_id"`
+	StepKey          string            `json:"step_key"`
+	Type             string            `json:"type"`
+	WorkspacePath    string            `json:"workspace_path"`
+	WorkspaceMode    string            `json:"workspace_mode"`
+	Cmd              string            `json:"cmd,omitempty"`
+	Env              map[string]string `json:"env,omitempty"`
+	Prompt           string            `json:"prompt,omitempty"`
+	SystemPrompt     string            `json:"system_prompt,omitempty"`
+	InputFiles       []string          `json:"input_files,omitempty"`
+	InlineInputFiles map[string]string `json:"inline_input_files,omitempty"`
+	WritePaths       []string          `json:"write_paths,omitempty"`
+	OutputFile       string            `json:"output_file,omitempty"`
+	OutputFiles      []string          `json:"output_files,omitempty"`
+	OutputFormat     string            `json:"output_format,omitempty"`
+	SessionID        string            `json:"session_id,omitempty"`
+	History          []ChatTurn        `json:"history,omitempty"`
+	FallbackCLIs     []string          `json:"fallback_clis,omitempty"`
+	TimeoutSec       int               `json:"timeout_sec,omitempty"`
+	AgentProfile     *AgentProfile     `json:"agent_profile,omitempty"`
 }
 
 // ArtifactUpload 表示任务完成后回传给 Server 的产物文件。
@@ -99,6 +101,13 @@ type TaskCompletion struct {
 	Artifacts    []ArtifactUpload `json:"artifacts,omitempty"`
 }
 
+type runDirEntry struct {
+	path     string
+	basePath string
+	mode     string
+	lastUsed time.Time
+}
+
 // Runner 驱动本地或远程 Worker 的长轮询任务领取与隔离工作区执行循环。
 type Runner struct {
 	ServerURL   string
@@ -109,26 +118,30 @@ type Runner struct {
 	HTTPClient  *http.Client
 
 	runDirsMu sync.Mutex
-	runDirs   map[int64]string
+	runDirs   map[int64]runDirEntry
 }
 
-// RunPollLoop 持续长轮询领取并执行任务，直至 ctx 取消。
+// RunPollLoop 持续长轮询领取并执行任务，直至 ctx 取消（退出时自动回收所有隔离副本与 git worktree，F08）。
 func (r *Runner) RunPollLoop(ctx context.Context) {
 	if r.HTTPClient == nil {
 		r.HTTPClient = &http.Client{Timeout: 30 * time.Second}
 	}
+	r.runDirsMu.Lock()
 	if r.runDirs == nil {
-		r.runDirs = make(map[int64]string)
+		r.runDirs = make(map[int64]runDirEntry)
 	}
+	r.runDirsMu.Unlock()
 	if r.WorkRoot == "" {
 		r.WorkRoot = filepath.Join(os.TempDir(), "forgeflow-worker-runs")
 	}
 	_ = os.MkdirAll(r.WorkRoot, 0o755)
+	defer r.CleanupAllWorkspaces()
 
 	for {
 		if ctx.Err() != nil {
 			return
 		}
+		r.evictStaleWorkspaces(30*time.Minute, 32)
 		task, err := r.pollOnce(ctx)
 		if err != nil {
 			select {
@@ -143,6 +156,77 @@ func (r *Runner) RunPollLoop(ctx context.Context) {
 		}
 		r.executeAndReport(ctx, task)
 	}
+}
+
+// CleanupRunWorkspace 清理单个 Run 在本地创建的隔离工作副本或 git worktree（in_place 模式绝不删除源目录，F08）。
+func (r *Runner) CleanupRunWorkspace(runID int64) {
+	r.runDirsMu.Lock()
+	entry, ok := r.runDirs[runID]
+	if ok {
+		delete(r.runDirs, runID)
+	}
+	r.runDirsMu.Unlock()
+	if !ok {
+		return
+	}
+	cleanupRunDirEntry(entry)
+}
+
+// CleanupAllWorkspaces 在 Worker 关闭时回收所有已分配的临时副本目录与 git worktree（F08）。
+func (r *Runner) CleanupAllWorkspaces() {
+	r.runDirsMu.Lock()
+	entries := make([]runDirEntry, 0, len(r.runDirs))
+	for id, e := range r.runDirs {
+		entries = append(entries, e)
+		delete(r.runDirs, id)
+	}
+	r.runDirsMu.Unlock()
+	for _, e := range entries {
+		cleanupRunDirEntry(e)
+	}
+}
+
+func (r *Runner) evictStaleWorkspaces(maxIdle time.Duration, maxEntries int) {
+	now := time.Now()
+	var evicted []runDirEntry
+	r.runDirsMu.Lock()
+	for id, e := range r.runDirs {
+		if now.Sub(e.lastUsed) > maxIdle {
+			evicted = append(evicted, e)
+			delete(r.runDirs, id)
+		}
+	}
+	if maxEntries > 0 && len(r.runDirs) > maxEntries {
+		type idEntry struct {
+			id    int64
+			entry runDirEntry
+		}
+		all := make([]idEntry, 0, len(r.runDirs))
+		for id, e := range r.runDirs {
+			all = append(all, idEntry{id: id, entry: e})
+		}
+		sort.Slice(all, func(i, j int) bool {
+			return all[i].entry.lastUsed.Before(all[j].entry.lastUsed)
+		})
+		for i := 0; i < len(all)-maxEntries; i++ {
+			evicted = append(evicted, all[i].entry)
+			delete(r.runDirs, all[i].id)
+		}
+	}
+	r.runDirsMu.Unlock()
+	for _, e := range evicted {
+		cleanupRunDirEntry(e)
+	}
+}
+
+func cleanupRunDirEntry(e runDirEntry) {
+	if e.mode == "in_place" || strings.TrimSpace(e.path) == "" {
+		return
+	}
+	if e.mode == "git_worktree" && strings.TrimSpace(e.basePath) != "" {
+		_ = exec.Command("git", "-C", e.basePath, "worktree", "remove", "--force", e.path).Run()
+	}
+	_ = os.RemoveAll(e.path)
 }
 
 func (r *Runner) pollOnce(ctx context.Context) (*TaskPayload, error) {
@@ -200,19 +284,38 @@ func (r *Runner) executeAndReport(parentCtx context.Context, task *TaskPayload) 
 	}()
 
 	comp := r.ExecuteTask(execCtx, task)
+	// F07: 即使 Worker 收到 SIGTERM 取消了 parentCtx，也使用独立的短超时上下文完成日志与终态上报。
+	reportCtx, reportCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer reportCancel()
 	if comp.Stdout != "" || comp.Stderr != "" {
-		_ = r.uploadLogs(parentCtx, task.ID, comp.Stdout, comp.Stderr)
+		_ = r.uploadLogs(reportCtx, task.ID, comp.Stdout, comp.Stderr)
 	}
-	if err := r.reportCompletion(parentCtx, task.ID, comp); err != nil {
+	if err := r.reportCompletion(reportCtx, task.ID, comp); err != nil {
 		log.Printf("worker %d report completion for task %d failed: %v", r.WorkerID, task.ID, err)
 	}
 }
 
-// ExecuteTask 在准备好的工作区中执行单个任务（支持 command / agent / harness / chat_turn），并在退出前清理注入的 Skills/AGENTS.md。
+// ExecuteTask 在准备好的工作区中执行单个任务（支持 command / agent / harness / chat_turn），先同步服务端归档输入文件，并在退出前清理注入的 Skills/AGENTS.md（R15）。
 func (r *Runner) ExecuteTask(ctx context.Context, task *TaskPayload) TaskCompletion {
 	workDir, err := r.prepareWorkspace(task.RunID, task.WorkspacePath, task.WorkspaceMode)
 	if err != nil {
 		return TaskCompletion{Status: "failed", ErrorMessage: fmt.Sprintf("prepare workspace: %v", err)}
+	}
+
+	// R15/F08: 将服务端随任务下发的上游归档文件（如 Server chat 定稿 Spec）物化到隔离副本，覆盖 command/agent/harness/chat_turn 全部任务类型。
+	if len(task.InlineInputFiles) > 0 && strings.TrimSpace(task.WorkspaceMode) != "in_place" {
+		for rel, content := range task.InlineInputFiles {
+			full, _, pErr := resolveSafeWorkPath(workDir, rel, true)
+			if pErr != nil {
+				return TaskCompletion{Status: "failed", ErrorMessage: fmt.Sprintf("invalid inline_input_file %q: %v", rel, pErr)}
+			}
+			if mkErr := os.MkdirAll(filepath.Dir(full), 0o750); mkErr != nil {
+				return TaskCompletion{Status: "failed", ErrorMessage: fmt.Sprintf("mkdir inline_input_file %q: %v", rel, mkErr)}
+			}
+			if wErr := os.WriteFile(full, []byte(content), 0o600); wErr != nil {
+				return TaskCompletion{Status: "failed", ErrorMessage: fmt.Sprintf("write inline_input_file %q: %v", rel, wErr)}
+			}
+		}
 	}
 
 	if task.Type == "command" {
@@ -223,9 +326,14 @@ func (r *Runner) ExecuteTask(ctx context.Context, task *TaskPayload) TaskComplet
 
 func (r *Runner) prepareWorkspace(runID int64, basePath, mode string) (string, error) {
 	r.runDirsMu.Lock()
+	if r.runDirs == nil {
+		r.runDirs = make(map[int64]runDirEntry)
+	}
 	if existing, ok := r.runDirs[runID]; ok {
+		existing.lastUsed = time.Now()
+		r.runDirs[runID] = existing
 		r.runDirsMu.Unlock()
-		return existing, nil
+		return existing.path, nil
 	}
 	r.runDirsMu.Unlock()
 
@@ -236,8 +344,10 @@ func (r *Runner) prepareWorkspace(runID int64, basePath, mode string) (string, e
 	}
 
 	var target string
+	effectiveMode := m
 	switch {
 	case base == "":
+		effectiveMode = "isolated_copy"
 		target = filepath.Join(r.WorkRoot, fmt.Sprintf("run-%d", runID))
 		if err := os.MkdirAll(target, 0o750); err != nil {
 			return "", err
@@ -250,26 +360,32 @@ func (r *Runner) prepareWorkspace(runID int64, basePath, mode string) (string, e
 	case m == "git_worktree":
 		target = filepath.Join(r.WorkRoot, fmt.Sprintf("run-%d-wt", runID))
 		if _, err := os.Stat(filepath.Join(base, ".git")); err == nil {
+			_ = exec.Command("git", "-C", base, "worktree", "remove", "--force", target).Run()
+			_ = os.RemoveAll(target)
 			cmd := exec.Command("git", "-C", base, "worktree", "add", "--detach", target, "HEAD")
 			if out, wErr := cmd.CombinedOutput(); wErr != nil {
 				// 若非合法 git 仓或 worktree 失败，平滑降级为 isolated_copy
 				log.Printf("git worktree add failed (%v: %s), falling back to isolated_copy", wErr, string(out))
+				effectiveMode = "isolated_copy"
 				if cErr := copyDirClean(base, target); cErr != nil {
 					return "", cErr
 				}
 			}
 		} else {
+			effectiveMode = "isolated_copy"
 			if err := copyDirClean(base, target); err != nil {
 				return "", err
 			}
 		}
 	default: // isolated_copy
+		effectiveMode = "isolated_copy"
 		target = filepath.Join(r.WorkRoot, fmt.Sprintf("run-%d-copy", runID))
 		if _, err := os.Stat(base); err == nil {
 			if err := copyDirClean(base, target); err != nil {
 				return "", err
 			}
 		} else {
+			_ = os.RemoveAll(target)
 			if err := os.MkdirAll(target, 0o750); err != nil {
 				return "", err
 			}
@@ -277,7 +393,12 @@ func (r *Runner) prepareWorkspace(runID int64, basePath, mode string) (string, e
 	}
 
 	r.runDirsMu.Lock()
-	r.runDirs[runID] = target
+	r.runDirs[runID] = runDirEntry{
+		path:     target,
+		basePath: base,
+		mode:     effectiveMode,
+		lastUsed: time.Now(),
+	}
 	r.runDirsMu.Unlock()
 	return target, nil
 }
@@ -714,7 +835,7 @@ func (r *Runner) runCLIAgentTask(ctx context.Context, workDir string, task *Task
 		return TaskCompletion{Status: "failed", ErrorMessage: "missing materialized agent profile"}
 	}
 
-	// 1. 注入前对工作区文件做指纹快照，用于精确计算 changed_files（排除注入文件）。
+	// 1. 注入前对工作区文件做指纹快照，用于精确计算 changed_files（排除注入文件与预置输入文件）。
 	beforeSnap := snapshotDirHashes(workDir)
 
 	// 2. 按次隔离注入 Skills & AGENTS.md，并保证无论成功/失败/取消都无痕清理！
@@ -738,34 +859,68 @@ func (r *Runner) runCLIAgentTask(ctx context.Context, workDir string, task *Task
 		}
 	}
 
-	// 4. 定位本机已发现的 CLI 二进制，直接复用宿主机 CLI 登录环境。
-	binPath, customCmd := r.resolveCLIBinary(ctx, prof.CLIType)
-	if binPath == "" && customCmd == "" {
-		return TaskCompletion{Status: "failed", ErrorMessage: fmt.Sprintf("CLI runtime %q not found on worker", prof.CLIType)}
+	// 4. F08: 按主 CLI + FallbackCLIs 顺序尝试本机已发现的 CLI 二进制，直接复用宿主机 CLI 登录环境。
+	candidates := make([]string, 0, 1+len(task.FallbackCLIs))
+	seenCLI := make(map[string]bool)
+	for _, ct := range append([]string{prof.CLIType}, task.FallbackCLIs...) {
+		trimmed := strings.TrimSpace(ct)
+		if trimmed == "" || seenCLI[trimmed] {
+			continue
+		}
+		seenCLI[trimmed] = true
+		candidates = append(candidates, trimmed)
 	}
 
-	// 5. 若是 chat_turn 且有既有 session_id，优先尝试原生 Session Resume；失败则平滑回退历史拼接！
 	var stdout, stderr string
 	var exitCode int32
 	var newSessionID string
+	var timedOut, cancelled bool
 	var runErr error
+	usedCLI := prof.CLIType
+	captureSession := task.Type == "chat_turn"
 
-	if task.Type == "chat_turn" && strings.TrimSpace(task.SessionID) != "" && prof.CLIType == "claude" {
-		stdout, stderr, exitCode, newSessionID, runErr = invokeCLI(ctx, workDir, binPath, customCmd, prof, sysPrompt, prompt, task.SessionID)
-		if runErr != nil && ctx.Err() == nil && len(task.History) > 0 {
-			fallbackPrompt := buildHistoryConcatPrompt(task.History, prompt)
-			stdout, stderr, exitCode, newSessionID, runErr = invokeCLI(ctx, workDir, binPath, customCmd, prof, sysPrompt, fallbackPrompt, "")
+	for idx, candCLI := range candidates {
+		binPath, customCmd := r.resolveCLIBinary(ctx, candCLI)
+		if binPath == "" && customCmd == "" {
+			runErr = fmt.Errorf("CLI runtime %q not found on worker", candCLI)
+			exitCode = 1
+			continue
 		}
-	} else {
-		effectivePrompt := prompt
-		if task.Type == "chat_turn" && len(task.History) > 0 {
-			effectivePrompt = buildHistoryConcatPrompt(task.History, prompt)
+		usedCLI = candCLI
+		candProf := *prof
+		candProf.CLIType = candCLI
+
+		// 5. F07: 若是 chat_turn 且有既有 session_id，优先尝试原生 Session Resume；仅失败（非超时/取消）时平滑回退历史拼接一次！
+		if task.Type == "chat_turn" && strings.TrimSpace(task.SessionID) != "" && candCLI == "claude" {
+			stdout, stderr, exitCode, newSessionID, timedOut, cancelled, runErr = invokeCLI(ctx, workDir, binPath, customCmd, &candProf, sysPrompt, prompt, task.SessionID, captureSession)
+			if runErr != nil && !timedOut && !cancelled && len(task.History) > 0 {
+				fallbackPrompt := buildHistoryConcatPrompt(task.History, prompt)
+				stdout, stderr, exitCode, newSessionID, timedOut, cancelled, runErr = invokeCLI(ctx, workDir, binPath, customCmd, &candProf, sysPrompt, fallbackPrompt, "", captureSession)
+			}
+		} else {
+			effectivePrompt := prompt
+			if task.Type == "chat_turn" && len(task.History) > 0 {
+				effectivePrompt = buildHistoryConcatPrompt(task.History, prompt)
+			}
+			stdout, stderr, exitCode, newSessionID, timedOut, cancelled, runErr = invokeCLI(ctx, workDir, binPath, customCmd, &candProf, sysPrompt, effectivePrompt, "", captureSession)
 		}
-		stdout, stderr, exitCode, newSessionID, runErr = invokeCLI(ctx, workDir, binPath, customCmd, prof, sysPrompt, effectivePrompt, "")
+
+		if cancelled || timedOut || runErr == nil || idx == len(candidates)-1 {
+			break
+		}
 	}
 
-	if ctx.Err() != nil {
+	// F07: 区分外部取消与超时——超时必须上报 failed（可触发重试），绝不误判为 cancelled。
+	if cancelled {
 		return TaskCompletion{Status: "cancelled", Stdout: stdout, Stderr: stderr}
+	}
+	if timedOut {
+		return TaskCompletion{
+			Status:       "failed",
+			Stdout:       stdout,
+			Stderr:       stderr,
+			ErrorMessage: "CLI execution timed out",
+		}
 	}
 	if runErr != nil {
 		return TaskCompletion{
@@ -773,7 +928,7 @@ func (r *Runner) runCLIAgentTask(ctx context.Context, workDir string, task *Task
 			ExitCode:     &exitCode,
 			Stdout:       stdout,
 			Stderr:       stderr,
-			ErrorMessage: fmt.Sprintf("CLI %s exited %d: %v", prof.CLIType, exitCode, runErr),
+			ErrorMessage: fmt.Sprintf("CLI %s exited %d: %v", usedCLI, exitCode, runErr),
 		}
 	}
 
@@ -874,11 +1029,13 @@ func invokeCLI(
 	workDir, binPath, customCmd string,
 	prof *AgentProfile,
 	sysPrompt, prompt, resumeSessionID string,
-) (string, string, int32, string, error) {
+	captureSession bool,
+) (string, string, int32, string, bool, bool, error) {
 	var cmd *exec.Cmd
+	// F07: 全部使用 exec.Command（禁止混用 CommandContext），统一交由 runCmdWithProcessGroup 优雅终止整个进程组。
 	switch {
 	case customCmd != "":
-		cmd = exec.CommandContext(ctx, "sh", "-c", customCmd)
+		cmd = exec.Command("sh", "-c", customCmd)
 		cmd.Stdin = strings.NewReader(prompt)
 	case prof.CLIType == "claude":
 		args := []string{"-p", prompt}
@@ -888,6 +1045,9 @@ func invokeCLI(
 		if resumeSessionID != "" {
 			args = append(args, "--resume", resumeSessionID)
 		}
+		if captureSession && !hasCLIArg(prof.ExtraArgs, "--output-format") {
+			args = append(args, "--output-format", "json")
+		}
 		switch prof.PermissionMode {
 		case "full_auto":
 			args = append(args, "--dangerously-skip-permissions")
@@ -895,7 +1055,7 @@ func invokeCLI(
 			args = append(args, "--permission-mode", "plan")
 		}
 		args = append(args, prof.ExtraArgs...)
-		cmd = exec.CommandContext(ctx, binPath, args...)
+		cmd = exec.Command(binPath, args...)
 	case prof.CLIType == "codex":
 		combined := prompt
 		if sysPrompt != "" {
@@ -906,29 +1066,88 @@ func invokeCLI(
 			args = append(args, "--full-auto")
 		}
 		args = append(args, prof.ExtraArgs...)
-		cmd = exec.CommandContext(ctx, binPath, args...)
+		cmd = exec.Command(binPath, args...)
 	case prof.CLIType == "opencode":
 		combined := prompt
 		if sysPrompt != "" {
 			combined = sysPrompt + "\n\n" + prompt
 		}
 		args := append([]string{"run", combined}, prof.ExtraArgs...)
-		cmd = exec.CommandContext(ctx, binPath, args...)
+		cmd = exec.Command(binPath, args...)
 	default: // gemini or other CLI supporting -p
 		combined := prompt
 		if sysPrompt != "" {
 			combined = sysPrompt + "\n\n" + prompt
 		}
 		args := append([]string{"-p", combined}, prof.ExtraArgs...)
-		cmd = exec.CommandContext(ctx, binPath, args...)
+		cmd = exec.Command(binPath, args...)
 	}
 
 	cmd.Dir = workDir
-	// 复用宿主机 CLI 登录态同时剥离平台服务端敏感配置（R40）。
+	// 复用宿主机 CLI 登录态同时剥离平台服务端敏感配置（F01 / R40）。
 	cmd.Env = sanitizeChildEnv(os.Environ())
 
-	stdoutStr, stderrStr, code, _, _, err := runCmdWithProcessGroup(ctx, cmd)
-	return stdoutStr, stderrStr, code, resumeSessionID, err
+	stdoutStr, stderrStr, code, timedOut, cancelled, err := runCmdWithProcessGroup(ctx, cmd)
+	parsedOut, newSessionID := extractCLISessionOutput(stdoutStr, resumeSessionID, captureSession)
+	return parsedOut, stderrStr, code, newSessionID, timedOut, cancelled, err
+}
+
+func hasCLIArg(args []string, flag string) bool {
+	for _, a := range args {
+		if a == flag || strings.HasPrefix(a, flag+"=") {
+			return true
+		}
+	}
+	return false
+}
+
+// extractCLISessionOutput 解析 CLI 返回的 JSON session_id/result 或约定标记（F07），解析失败时平滑回退原文。
+func extractCLISessionOutput(rawOut, fallbackSessionID string, captureSession bool) (string, string) {
+	if !captureSession {
+		return rawOut, fallbackSessionID
+	}
+	trimmed := strings.TrimSpace(rawOut)
+	if trimmed == "" {
+		return rawOut, fallbackSessionID
+	}
+	tryParseJSON := func(candidate string) (string, string, bool) {
+		var obj map[string]any
+		if err := json.Unmarshal([]byte(candidate), &obj); err != nil || obj == nil {
+			return "", "", false
+		}
+		sid, _ := obj["session_id"].(string)
+		sid = strings.TrimSpace(sid)
+		if sid == "" {
+			return "", "", false
+		}
+		for _, field := range []string{"result", "content", "output"} {
+			if txt, ok := obj[field].(string); ok {
+				return txt, sid, true
+			}
+		}
+		return rawOut, sid, true
+	}
+	if txt, sid, ok := tryParseJSON(trimmed); ok {
+		return txt, sid
+	}
+	// 兼容 CLI 输出多行日志后最后一行打印 JSON 的情况
+	lines := strings.Split(trimmed, "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(lines[i])
+		if strings.HasPrefix(line, "{") {
+			if txt, sid, ok := tryParseJSON(line); ok {
+				return txt, sid
+			}
+		}
+		if strings.HasPrefix(line, "FORGEFLOW_SESSION_ID=") {
+			sid := strings.TrimSpace(strings.TrimPrefix(line, "FORGEFLOW_SESSION_ID="))
+			if sid != "" {
+				remaining := append(append([]string{}, lines[:i]...), lines[i+1:]...)
+				return strings.TrimSpace(strings.Join(remaining, "\n")), sid
+			}
+		}
+	}
+	return rawOut, fallbackSessionID
 }
 
 func buildCLITaskPrompt(workDir string, task *TaskPayload) (string, error) {
@@ -992,6 +1211,10 @@ func (r *Runner) getTaskStatus(ctx context.Context, taskID int64) (string, error
 		return "", err
 	}
 	defer func() { _ = resp.Body.Close() }()
+	// R05: 节点被吊销后状态查询会返回 401/403，立即将其视为取消信号以终止正在执行的本地子进程。
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return "cancelled", nil
+	}
 	raw, _ := io.ReadAll(resp.Body)
 	var parsed struct {
 		Data struct {
@@ -1038,6 +1261,10 @@ func (r *Runner) reportCompletion(ctx context.Context, taskID int64, comp TaskCo
 }
 
 func copyDirClean(src, dst string) error {
+	// F08: 先清空可能已存在的目标副本目录，避免重启或复用路径时残留陈旧文件。
+	if err := os.RemoveAll(dst); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(dst, 0o750); err != nil {
 		return err
 	}
@@ -1126,9 +1353,18 @@ func diffSnapshots(before, after map[string]string) []string {
 }
 
 func matchesWritePaths(rel string, allowed []string) bool {
+	cleanRel, err := validateSafeRelPath(rel)
+	if err != nil {
+		return false
+	}
 	for _, prefix := range allowed {
-		p := strings.TrimSuffix(filepath.ToSlash(strings.TrimSpace(prefix)), "/")
-		if p == "" || rel == p || strings.HasPrefix(rel, p+"/") {
+		// F08: 拒绝空串、"." 或 "/" 放行整个工作区写入，规范化前缀后按目录边界匹配。
+		trimmed := strings.TrimSuffix(strings.TrimSpace(prefix), "/")
+		cleanPrefix, pErr := validateSafeRelPath(trimmed)
+		if pErr != nil {
+			continue
+		}
+		if cleanRel == cleanPrefix || strings.HasPrefix(cleanRel, cleanPrefix+"/") {
 			return true
 		}
 	}

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/richard667/forgeflow/consts"
 	"github.com/richard667/forgeflow/dal"
 	"github.com/richard667/forgeflow/dal/gen"
@@ -82,28 +83,50 @@ func (e *agentExecutor) Execute(ctx context.Context, ec *StepExecContext) StepEx
 				return StepExecResult{Status: consts.StepStatusCancelled}
 			}
 			attemptNum := baseAttempt + int32(retryIdx)
-			if retryIdx > 0 && retryInterval > 0 {
-				timer := time.NewTimer(retryInterval)
-				select {
-				case <-ctx.Done():
-					timer.Stop()
+			if retryIdx > 0 {
+				if retryInterval > 0 {
+					timer := time.NewTimer(retryInterval)
+					select {
+					case <-ctx.Done():
+						timer.Stop()
+						return StepExecResult{Status: consts.StepStatusCancelled}
+					case <-timer.C:
+					}
+				}
+				// F08: 重试时先同步更新 workflow_step_runs.attempt（并校验 Run/revision 仍活跃）。
+				now := time.Now().UTC()
+				if _, uErr := dal.Get().UpdateStepRunStateIfActive(context.Background(), gen.UpdateStepRunStateIfActiveParams{
+					RunID:        ec.RunID,
+					StepKey:      ec.Step.Key,
+					Status:       int16(consts.StepStatusRunning),
+					Revision:     ec.Revision,
+					Attempt:      attemptNum,
+					ExitCode:     nil,
+					Output:       []byte(`{}`),
+					ErrorMessage: nil,
+					StartedAt:    &now,
+					FinishedAt:   nil,
+				}); errors.Is(uErr, pgx.ErrNoRows) {
 					return StepExecResult{Status: consts.StepStatusCancelled}
-				case <-timer.C:
 				}
 			}
+			inlineInputs := collectRunArchiveInlineFiles(ec.RunID, ec.WorkspaceDir, ec.WorkspaceMode, true)
 			started := time.Now().UTC()
 			comp, dErr := ec.DispatchTask(ctx, *ec.WorkerID, ec.RunID, ec.StepRunID, ec.Step.Key, "agent", WorkerTaskPayload{
-				WorkspacePath: ec.WorkspaceDir,
-				WorkspaceMode: ec.WorkspaceMode,
-				Prompt:        userPrompt,
-				SystemPrompt:  sysPrompt,
-				InputFiles:    renderedInputs,
-				WritePaths:    aw.WritePaths,
-				OutputFile:    renderedOutFile,
-				OutputFiles:   declaredOutFiles,
-				OutputFormat:  aw.OutputFormat,
-				TimeoutSec:    timeoutSec,
-				AgentProfile:  aw.MaterializedAgent,
+				WorkspacePath:    ec.WorkspaceDir,
+				WorkspaceMode:    ec.WorkspaceMode,
+				Prompt:           userPrompt,
+				SystemPrompt:     sysPrompt,
+				InputFiles:       renderedInputs,
+				InlineInputFiles: inlineInputs,
+				WritePaths:       aw.WritePaths,
+				OutputFile:       renderedOutFile,
+				OutputFiles:      declaredOutFiles,
+				OutputFormat:     aw.OutputFormat,
+				TimeoutSec:       timeoutSec,
+				Revision:         ec.Revision,
+				Attempt:          attemptNum,
+				AgentProfile:     aw.MaterializedAgent,
 			})
 			if dErr != nil {
 				if ctx.Err() != nil {
@@ -167,6 +190,9 @@ func (e *agentExecutor) Execute(ctx context.Context, ec *StepExecContext) StepEx
 			outputs, artifacts, outErr := extractStepOutputs(ec.Step, artifactDir, ec.Params, ec.StepOutputs, candidate, map[string]any{
 				"changed_files": comp.ChangedFiles,
 			})
+			if outErr == nil && strings.TrimSpace(ec.WorkspaceMode) != "in_place" {
+				outErr = verifyUploadedArtifacts(artifacts, comp.Artifacts)
+			}
 			if outErr != nil {
 				lastRes = StepExecResult{Status: consts.StepStatusFailed, Stdout: rawOut, Stderr: outErr.Error(), ErrorMessage: outErr.Error()}
 				ec.Attempt = attemptNum
@@ -176,8 +202,55 @@ func (e *agentExecutor) Execute(ctx context.Context, ec *StepExecContext) StepEx
 				}
 				return lastRes
 			}
+
+			// R51: 评审门禁（on_reject / fail_on_reject）必须严格提取到布尔型 approved；仅 true 放行，false 拒绝，非布尔/缺失按无效评审重试或失败。
+			if aw.OnReject != nil || aw.FailOnReject {
+				approved, hasApproved := extractApprovedBool(outputs, parsedJSON)
+				if !hasApproved {
+					msg := "review output missing valid boolean 'approved' field"
+					lastRes = StepExecResult{
+						Status:       consts.StepStatusFailed,
+						Stdout:       rawOut,
+						Stderr:       msg,
+						ErrorMessage: msg,
+					}
+					ec.Attempt = attemptNum
+					if retryIdx < maxRetries {
+						recordFailedAttempt(ec, attemptNum, started, rawOut, msg, msg)
+						continue
+					}
+					return lastRes
+				}
+				ec.Attempt = attemptNum
+				res := StepExecResult{
+					Status:    consts.StepStatusSucceeded,
+					Stdout:    rawOut,
+					Stderr:    comp.Stderr,
+					ExitCode:  comp.ExitCode,
+					Outputs:   outputs,
+					Artifacts: artifacts,
+				}
+				if !approved {
+					comments := extractCommentsString(outputs, parsedJSON)
+					res.Status = consts.StepStatusFailed
+					res.ErrorMessage = comments
+					if aw.OnReject != nil {
+						maxRev := aw.OnReject.MaxRevisions
+						if maxRev <= 0 {
+							maxRev = 3
+						}
+						res.PushBack = &PushBackAction{
+							TargetStepKey: aw.OnReject.TargetStepKey,
+							MaxRevisions:  maxRev,
+							Comments:      comments,
+						}
+					}
+				}
+				return res
+			}
+
 			ec.Attempt = attemptNum
-			res := StepExecResult{
+			return StepExecResult{
 				Status:    consts.StepStatusSucceeded,
 				Stdout:    rawOut,
 				Stderr:    comp.Stderr,
@@ -185,42 +258,20 @@ func (e *agentExecutor) Execute(ctx context.Context, ec *StepExecContext) StepEx
 				Outputs:   outputs,
 				Artifacts: artifacts,
 			}
-			if aw.OnReject != nil {
-				approved, hasApproved := extractApprovedBool(outputs, parsedJSON)
-				if hasApproved && !approved {
-					comments := extractCommentsString(outputs, parsedJSON)
-					maxRev := aw.OnReject.MaxRevisions
-					if maxRev <= 0 {
-						maxRev = 3
-					}
-					res.Status = consts.StepStatusFailed
-					res.ErrorMessage = comments
-					res.PushBack = &PushBackAction{
-						TargetStepKey: aw.OnReject.TargetStepKey,
-						MaxRevisions:  maxRev,
-						Comments:      comments,
-					}
-				}
-			} else if aw.FailOnReject {
-				approved, hasApproved := extractApprovedBool(outputs, parsedJSON)
-				if !hasApproved || !approved {
-					res.Status = consts.StepStatusFailed
-					res.ErrorMessage = extractCommentsString(outputs, parsedJSON)
-				}
-			}
-			return res
 		}
 		return lastRes
 	}
 
-	// 读取全部声明的 input_files 拼接至上下文（独立无共享会话状态）。
+	// F08: 读取全部声明的 input_files（非 in_place Worker Run 优先读取独立归档目录再回退源码目录）。
+	hasWorker := ec.WorkerID != nil && *ec.WorkerID > 0
+	targetDir := runArtifactRoot(ec.RunID, ec.WorkspaceDir, ec.WorkspaceMode, hasWorker)
 	var inputSection strings.Builder
 	for _, rawFile := range aw.InputFiles {
 		renderedPath, rErr := ir.RenderTemplate(rawFile, ec.Params, ec.StepOutputs)
 		if rErr != nil {
 			return StepExecResult{Status: consts.StepStatusFailed, ErrorMessage: fmt.Sprintf("render input_file %q: %v", rawFile, rErr)}
 		}
-		fullPath, cleaned, pErr := ir.ResolveWorkspacePath(ec.WorkspaceDir, renderedPath)
+		fullPath, cleaned, pErr := resolveStepInputFile(ec.RunID, ec.WorkspaceDir, ec.WorkspaceMode, hasWorker, renderedPath)
 		if pErr != nil {
 			return StepExecResult{Status: consts.StepStatusFailed, ErrorMessage: fmt.Sprintf("resolve input_file %q: %v", rawFile, pErr)}
 		}
@@ -275,7 +326,7 @@ func (e *agentExecutor) Execute(ctx context.Context, ec *StepExecContext) StepEx
 				}
 			}
 			now := time.Now().UTC()
-			_, _ = dal.Get().UpdateStepRunState(context.Background(), gen.UpdateStepRunStateParams{
+			if _, uErr := dal.Get().UpdateStepRunStateIfActive(context.Background(), gen.UpdateStepRunStateIfActiveParams{
 				RunID:        ec.RunID,
 				StepKey:      ec.Step.Key,
 				Status:       int16(consts.StepStatusRunning),
@@ -286,7 +337,9 @@ func (e *agentExecutor) Execute(ctx context.Context, ec *StepExecContext) StepEx
 				ErrorMessage: nil,
 				StartedAt:    &now,
 				FinishedAt:   nil,
-			})
+			}); errors.Is(uErr, pgx.ErrNoRows) {
+				return StepExecResult{Status: consts.StepStatusCancelled}
+			}
 		}
 
 		callCtx := ctx
@@ -345,7 +398,7 @@ func (e *agentExecutor) Execute(ctx context.Context, ec *StepExecContext) StepEx
 				ec.Attempt = attemptNum
 				return StepExecResult{Status: consts.StepStatusFailed, ErrorMessage: fmt.Sprintf("render output_file: %v", rErr)}
 			}
-			fullOut, cleanedOut, pErr := ir.ResolveWorkspaceWritePath(ec.WorkspaceDir, renderedOut)
+			fullOut, cleanedOut, pErr := ir.ResolveWorkspaceWritePath(targetDir, renderedOut)
 			if pErr != nil {
 				ec.Attempt = attemptNum
 				return StepExecResult{Status: consts.StepStatusFailed, ErrorMessage: fmt.Sprintf("resolve output_file: %v", pErr)}
@@ -361,8 +414,8 @@ func (e *agentExecutor) Execute(ctx context.Context, ec *StepExecContext) StepEx
 			writtenRel = cleanedOut
 		}
 
-		// 按 Spec 002 B3 提取 outputs（含 JSONPath 校验）。
-		outputs, artifacts, outErr := extractStepOutputs(ec.Step, ec.WorkspaceDir, ec.Params, ec.StepOutputs, candidate, map[string]any{})
+		// 按 Spec 002 B3 提取 outputs（含 JSONPath 校验；非 in_place Worker Run 从独立归档目录提取）。
+		outputs, artifacts, outErr := extractStepOutputs(ec.Step, targetDir, ec.Params, ec.StepOutputs, candidate, map[string]any{})
 		if outErr != nil {
 			lastErr = outErr
 			if retryIdx < maxRetries {
@@ -376,40 +429,52 @@ func (e *agentExecutor) Execute(ctx context.Context, ec *StepExecContext) StepEx
 			artifacts = []string{writtenRel}
 		}
 
+		// Spec 003 B8 / R09 / R14 / R51: 评审门禁（on_reject / fail_on_reject）必须严格提取布尔型 approved，非布尔/缺失绝不可放行下游。
+		if aw.OnReject != nil || aw.FailOnReject {
+			approved, hasApproved := extractApprovedBool(outputs, parsedJSON)
+			if !hasApproved {
+				lastErr = errors.New("review output missing valid boolean 'approved' field")
+				if retryIdx < maxRetries {
+					recordFailedAttempt(ec, attemptNum, started, resp.Content, lastErr.Error(), lastErr.Error())
+					continue
+				}
+				ec.Attempt = attemptNum
+				return StepExecResult{Status: consts.StepStatusFailed, Stdout: resp.Content, Stderr: lastErr.Error(), ErrorMessage: lastErr.Error()}
+			}
+			ec.Attempt = attemptNum
+			res := StepExecResult{
+				Status:    consts.StepStatusSucceeded,
+				Stdout:    resp.Content,
+				Outputs:   outputs,
+				Artifacts: artifacts,
+			}
+			if !approved {
+				comments := extractCommentsString(outputs, parsedJSON)
+				// R09: 默认置为 Failed，即使 handlePushBack 异常失败也绝不会误放行下游。
+				res.Status = consts.StepStatusFailed
+				res.ErrorMessage = comments
+				if aw.OnReject != nil {
+					maxRev := aw.OnReject.MaxRevisions
+					if maxRev <= 0 {
+						maxRev = 3
+					}
+					res.PushBack = &PushBackAction{
+						TargetStepKey: aw.OnReject.TargetStepKey,
+						MaxRevisions:  maxRev,
+						Comments:      comments,
+					}
+				}
+			}
+			return res
+		}
+
 		ec.Attempt = attemptNum
-		res := StepExecResult{
+		return StepExecResult{
 			Status:    consts.StepStatusSucceeded,
 			Stdout:    resp.Content,
 			Outputs:   outputs,
 			Artifacts: artifacts,
 		}
-
-		// Spec 003 B8 / R09 / R14: 评审拒绝处理（打回续聊或独立门禁阻断）。
-		if aw.OnReject != nil {
-			approved, hasApproved := extractApprovedBool(outputs, parsedJSON)
-			if hasApproved && !approved {
-				comments := extractCommentsString(outputs, parsedJSON)
-				maxRev := aw.OnReject.MaxRevisions
-				if maxRev <= 0 {
-					maxRev = 3
-				}
-				// R09: 默认置为 Failed，即使 handlePushBack 异常失败也绝不会误放行下游。
-				res.Status = consts.StepStatusFailed
-				res.ErrorMessage = comments
-				res.PushBack = &PushBackAction{
-					TargetStepKey: aw.OnReject.TargetStepKey,
-					MaxRevisions:  maxRev,
-					Comments:      comments,
-				}
-			}
-		} else if aw.FailOnReject {
-			approved, hasApproved := extractApprovedBool(outputs, parsedJSON)
-			if !hasApproved || !approved {
-				res.Status = consts.StepStatusFailed
-				res.ErrorMessage = extractCommentsString(outputs, parsedJSON)
-			}
-		}
-		return res
 	}
 
 	errText := "agent step failed"
@@ -515,7 +580,7 @@ func (s *runService) handlePushBack(
 			StartedAt:    derefTime(reviewRow.StartedAt, now),
 			FinishedAt:   &now,
 		})
-		_, _ = dal.Get().UpdateStepRunState(ctx, gen.UpdateStepRunStateParams{
+		_, _ = dal.Get().UpdateStepRunStateIfActive(ctx, gen.UpdateStepRunStateIfActiveParams{
 			RunID:        runRow.ID,
 			StepKey:      reviewStep.Key,
 			Status:       int16(consts.StepStatusFailed),
@@ -531,7 +596,7 @@ func (s *runService) handlePushBack(
 		return true
 	}
 
-	// R08/R09: 未达上限时，在同一事务内原子写入 review_feedback、递增 revision、重置受影响下游并取消旧修订遗留的 worker_tasks。
+	// R08/R09/F06: 未达上限时，在同一事务内先锁 workflow_runs 行（与 CancelRun 严格串行化），原子写入 review_feedback、递增 revision、重置受影响下游并取消旧修订 worker_tasks。
 	newRev := targetRow.Revision + 1
 	descKeys := make([]string, 0, len(def.Descendants[pb.TargetStepKey]))
 	for k := range def.Descendants[pb.TargetStepKey] {
@@ -539,8 +604,14 @@ func (s *runService) handlePushBack(
 	}
 	sort.Strings(descKeys)
 
-	var feedbackTurn int32
 	err = dal.WithTx(ctx, func(q gen.Querier) error {
+		lockedRun, lErr := q.GetRunByIDForUpdate(ctx, runRow.ID)
+		if lErr != nil {
+			return fmt.Errorf("lock run for push_back: %w", lErr)
+		}
+		if consts.RunStatus(lockedRun.Status).IsTerminal() {
+			return pgx.ErrNoRows
+		}
 		maxTurn, tErr := q.GetMaxChatTurn(ctx, gen.GetMaxChatTurnParams{
 			RunID:   runRow.ID,
 			StepKey: pb.TargetStepKey,
@@ -548,12 +619,11 @@ func (s *runService) handlePushBack(
 		if tErr != nil {
 			return fmt.Errorf("get max chat turn: %w", tErr)
 		}
-		feedbackTurn = maxTurn + 1
 		if _, fErr := q.CreateChatMessage(ctx, gen.CreateChatMessageParams{
 			RunID:           runRow.ID,
 			StepKey:         pb.TargetStepKey,
 			Revision:        newRev,
-			Turn:            feedbackTurn,
+			Turn:            maxTurn + 1,
 			Role:            "review_feedback",
 			Content:         pb.Comments,
 			ReadyToComplete: false,
@@ -599,13 +669,20 @@ func (s *runService) handlePushBack(
 				return fmt.Errorf("reset downstream step %q: %w", dk, txErr)
 			}
 		}
-		// R08: 取消上一修订可能仍在排队的 Worker 任务，防止旧修订结果干扰新修订。
-		if cErr := q.CancelWorkerTasksByRunID(ctx, runRow.ID); cErr != nil {
+		// R08/R50: 仅取消受本次打回影响的目标步骤及后代步骤的排队/在途 Worker 任务，绝不误伤并行独立分支。
+		affectedStepKeys := append([]string{pb.TargetStepKey}, descKeys...)
+		if cErr := q.CancelWorkerTasksByRunAndStepKeys(ctx, gen.CancelWorkerTasksByRunAndStepKeysParams{
+			RunID:   runRow.ID,
+			Column2: affectedStepKeys,
+		}); cErr != nil {
 			return fmt.Errorf("cancel stale worker tasks on push_back: %w", cErr)
 		}
 		return nil
 	})
 	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return true
+		}
 		logger.Error(ctx, "push_back transaction failed", zap.Int64("run_id", runRow.ID), zap.Error(err))
 		return false
 	}
@@ -621,9 +698,11 @@ func (s *runService) handlePushBack(
 	}
 	ctrl.mu.Unlock()
 
-	// R09: 使用独立预算上下文尝试生成澄清追问（支持 model_ref 与 assistant_ref），失败不回滚已提交的打回状态。
-	if targetDef, ok := def.StepMap[pb.TargetStepKey]; ok && targetDef.ChatWith != nil {
-		followCtx, followCancel := context.WithTimeout(context.Background(), 20*time.Second)
+	// R09/F06: 使用关联 Run 取消信号的独立预算上下文生成澄清追问（覆盖 model_ref / assistant_ref / agent_ref），
+	// 并在事务内动态读取最新 MaxChatTurn + 校验 Run 非终态及 revision 未变更后安全写入。
+	if targetDef, ok := def.StepMap[pb.TargetStepKey]; ok && targetDef.ChatWith != nil && ctrl.ctx.Err() == nil {
+		baseFollowCtx, baseCancel := context.WithTimeout(context.Background(), 20*time.Second)
+		followCtx, followCancel := mergeCancelContexts(baseFollowCtx, ctrl.ctx)
 		history, hErr := dal.Get().ListChatMessages(followCtx, gen.ListChatMessagesParams{
 			RunID:   runRow.ID,
 			StepKey: pb.TargetStepKey,
@@ -632,32 +711,109 @@ func (s *runService) handlePushBack(
 			params := decodeJSONMap(runRow.Params)
 			stepOutputs := loadStepOutputsMap(followCtx, runRow.ID)
 			sysPrompt, _ := ir.RenderTemplate(targetDef.ChatWith.SystemPrompt, params, stepOutputs)
-			msgs := toLLMMessages(history)
-			msgs = append(msgs, llm.Message{
-				Role:    "user",
-				Content: "Spec 评审未通过，请结合上述评审反馈，向用户提出针对性的澄清追问以修订 Spec。",
-			})
-			if req, rErr := resolveLLMRequestForStep(followCtx, def, targetDef.ChatWith.ModelRef, targetDef.ChatWith.AssistantRef, sysPrompt+chatFormatInstruction, msgs, false); rErr == nil {
-				followResp, fErr := llm.Get().Chat(followCtx, req)
-				if fErr != nil {
-					logger.Warn(followCtx, "push_back follow-up question generation failed, keeping review_feedback",
-						zap.Int64("run_id", runRow.ID), zap.String("target", pb.TargetStepKey), zap.Error(fErr))
+			followPrompt := "Spec 评审未通过，请结合上述评审反馈，向用户提出针对性的澄清追问以修订 Spec。"
+
+			var followRaw string
+			var followErr error
+			if isCLIAgentChat(targetDef.ChatWith) {
+				if runRow.WorkerID != nil && *runRow.WorkerID > 0 {
+					workerHist := make([]WorkerChatTurn, 0, len(history))
+					for _, m := range history {
+						workerHist = append(workerHist, WorkerChatTurn{Role: m.Role, Content: m.Content})
+					}
+					comp, dErr := s.dispatchWorkerTask(followCtx, *runRow.WorkerID, runRow.ID, targetRow.ID, pb.TargetStepKey, "chat_turn", WorkerTaskPayload{
+						WorkspacePath: runRow.WorkspaceDir,
+						WorkspaceMode: runRow.WorkspaceMode,
+						Prompt:        followPrompt,
+						SystemPrompt:  sysPrompt + chatFormatInstruction,
+						SessionID:     targetRow.CliSessionID,
+						History:       workerHist,
+						TimeoutSec:    20,
+						Revision:      newRev,
+						Attempt:       maxInt32(targetRow.Attempt, 1),
+						AgentProfile:  targetDef.ChatWith.MaterializedAgent,
+					})
+					if dErr != nil {
+						followErr = dErr
+					} else if comp.Status != "succeeded" || (comp.ExitCode != nil && *comp.ExitCode != 0) {
+						msg := comp.ErrorMessage
+						if msg == "" {
+							msg = "worker CLI follow-up failed"
+						}
+						followErr = errors.New(msg)
+					} else {
+						followRaw = comp.OutputText
+						if followRaw == "" {
+							followRaw = comp.Stdout
+						}
+						if strings.TrimSpace(comp.SessionID) != "" {
+							_ = dal.Get().UpdateStepRunCLISessionID(followCtx, gen.UpdateStepRunCLISessionIDParams{
+								RunID:        runRow.ID,
+								StepKey:      pb.TargetStepKey,
+								CliSessionID: strings.TrimSpace(comp.SessionID),
+							})
+						}
+					}
+				}
+			} else {
+				msgs := toLLMMessages(history)
+				msgs = append(msgs, llm.Message{
+					Role:    "user",
+					Content: followPrompt,
+				})
+				req, rErr := resolveLLMRequestForStep(followCtx, def, targetDef.ChatWith.ModelRef, targetDef.ChatWith.AssistantRef, sysPrompt+chatFormatInstruction, msgs, false)
+				if rErr != nil {
+					followErr = rErr
 				} else {
-					parsed := parseChatReply(followResp.Content)
-					_, _ = dal.Get().CreateChatMessage(followCtx, gen.CreateChatMessageParams{
+					followResp, fErr := llm.Get().Chat(followCtx, req)
+					if fErr != nil {
+						followErr = fErr
+					} else {
+						followRaw = followResp.Content
+					}
+				}
+			}
+
+			if followErr != nil {
+				logger.Warn(followCtx, "push_back follow-up question generation failed, keeping review_feedback",
+					zap.Int64("run_id", runRow.ID), zap.String("target", pb.TargetStepKey), zap.Error(followErr))
+			} else if strings.TrimSpace(followRaw) != "" && ctrl.ctx.Err() == nil {
+				parsed := parseChatReply(followRaw)
+				_ = dal.WithTx(followCtx, func(q gen.Querier) error {
+					lockedRun, lErr := q.GetRunByIDForUpdate(followCtx, runRow.ID)
+					if lErr != nil || consts.RunStatus(lockedRun.Status).IsTerminal() {
+						return nil
+					}
+					curStep, sErr := q.GetStepRun(followCtx, gen.GetStepRunParams{
+						RunID:   runRow.ID,
+						StepKey: pb.TargetStepKey,
+					})
+					if sErr != nil || curStep.Revision != newRev || consts.StepStatus(curStep.Status) != consts.StepStatusWaitingInput {
+						return nil
+					}
+					latestTurn, tErr := q.GetMaxChatTurn(followCtx, gen.GetMaxChatTurnParams{
+						RunID:   runRow.ID,
+						StepKey: pb.TargetStepKey,
+					})
+					if tErr != nil {
+						return tErr
+					}
+					_, cErr := q.CreateChatMessage(followCtx, gen.CreateChatMessageParams{
 						RunID:           runRow.ID,
 						StepKey:         pb.TargetStepKey,
 						Revision:        newRev,
-						Turn:            feedbackTurn + 1,
+						Turn:            latestTurn + 1,
 						Role:            "assistant",
 						Content:         parsed.AssistantMessage,
 						ReadyToComplete: parsed.ReadyToComplete,
 						DraftSpec:       parsed.DraftSpec,
 					})
-				}
+					return cErr
+				})
 			}
 		}
 		followCancel()
+		baseCancel()
 	}
 
 	s.dispatch(runRow.ID)
