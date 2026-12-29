@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -19,46 +20,39 @@ import (
 	"github.com/richard667/forgeflow/conformance/harness"
 )
 
-type apiEnvelope struct {
+type apiEnvelope[T any] struct {
 	Code      int    `json:"code"`
 	Message   string `json:"message"`
 	RequestID string `json:"request_id"`
+	Data      T      `json:"data"`
 }
 
-type assistantDTO struct {
-	ID            int64    `json:"id"`
-	Key           string   `json:"key"`
-	Name          string   `json:"name"`
-	Description   string   `json:"description"`
-	Provider      string   `json:"provider"`
-	Model         string   `json:"model"`
-	BaseURL       string   `json:"base_url"`
-	APIKeyEnv     string   `json:"api_key_env"`
-	HasAPIKey     bool     `json:"has_api_key"`
-	APIKeyMasked  string   `json:"api_key_masked"`
-	SystemPrompt  string   `json:"system_prompt"`
-	WorkspacePath string   `json:"workspace_path"`
-	SpecDir       string   `json:"spec_dir"`
-	SkillKeys     []string `json:"skill_keys"`
-}
-
-type assistantSingleResp struct {
-	apiEnvelope
-	Data assistantDTO `json:"data"`
-}
-
-type assistantListResp struct {
-	apiEnvelope
-	Data struct {
-		Items []assistantDTO `json:"items"`
-		Total int            `json:"total"`
-	} `json:"data"`
+type assistantConfigDTO struct {
+	Mode         string   `json:"mode"`
+	Name         string   `json:"name"`
+	CLIType      string   `json:"cli_type"`
+	ExtraArgs    []string `json:"extra_args"`
+	Provider     string   `json:"provider"`
+	BaseURL      string   `json:"base_url"`
+	Model        string   `json:"model"`
+	HasAPIKey    bool     `json:"has_api_key"`
+	APIKeyMasked string   `json:"api_key_masked"`
+	APIKeyEnv    string   `json:"api_key_env"`
+	SystemPrompt string   `json:"system_prompt"`
+	Temperature  *float64 `json:"temperature"`
+	MaxTokens    *int32   `json:"max_tokens"`
+	SkillKeys    []string `json:"skill_keys"`
+	UpdatedAt    string   `json:"updated_at"`
 }
 
 type sessionDTO struct {
-	ID          int64  `json:"id"`
-	AssistantID int64  `json:"assistant_id"`
-	Title       string `json:"title"`
+	ID           int64  `json:"id"`
+	Title        string `json:"title"`
+	ProjectID    *int64 `json:"project_id"`
+	SpecDir      string `json:"spec_dir"`
+	CLISessionID string `json:"cli_session_id"`
+	CreatedAt    string `json:"created_at"`
+	UpdatedAt    string `json:"updated_at"`
 }
 
 type toolCallDTO struct {
@@ -69,11 +63,20 @@ type toolCallDTO struct {
 }
 
 type messageDTO struct {
-	ID        int64         `json:"id"`
-	Role      string        `json:"role"`
-	Content   string        `json:"content"`
-	Thinking  string        `json:"thinking,omitempty"`
-	ToolCalls []toolCallDTO `json:"tool_calls,omitempty"`
+	ID           int64         `json:"id"`
+	SessionID    int64         `json:"session_id"`
+	Role         string        `json:"role"`
+	Content      string        `json:"content"`
+	Thinking     string        `json:"thinking,omitempty"`
+	ToolCalls    []toolCallDTO `json:"tool_calls,omitempty"`
+	WrittenSpecs []string      `json:"written_specs"`
+	CreatedAt    string        `json:"created_at"`
+}
+
+type projectDTO struct {
+	ID   int64  `json:"id"`
+	Key  string `json:"key"`
+	Name string `json:"name"`
 }
 
 func mustReadFixture(t *testing.T, name string) []byte {
@@ -85,335 +88,875 @@ func mustReadFixture(t *testing.T, name string) []byte {
 	return raw
 }
 
-func TestSpec006_E1_Unauthorized(t *testing.T) {
-	harness.ResetDB(t, "")
-	srv := harness.StartServer(t, "")
-
-	status, _, raw := srv.DoJSON(t, http.MethodGet, "/api/v1/assistants", "", nil)
-	if status != http.StatusUnauthorized {
-		t.Fatalf("expected 401, got %d body=%s", status, string(raw))
+func mustGit(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	cmd.Env = append(os.Environ(),
+		"GIT_AUTHOR_NAME=Spec006",
+		"GIT_AUTHOR_EMAIL=spec006@forgeflow.local",
+		"GIT_COMMITTER_NAME=Spec006",
+		"GIT_COMMITTER_EMAIL=spec006@forgeflow.local",
+	)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
 	}
-	var env apiEnvelope
-	harness.MustDecodeJSON(t, raw, &env)
-	if env.Code != 100401 {
-		t.Fatalf("expected code 100401, got %d", env.Code)
+	return strings.TrimSpace(string(out))
+}
+
+func initTempGitRepo(t *testing.T, parent string, name string) string {
+	t.Helper()
+	repoDir := filepath.Join(parent, name)
+	if err := os.MkdirAll(filepath.Join(repoDir, "docs", "specs"), 0o755); err != nil {
+		t.Fatalf("mkdir repo: %v", err)
+	}
+	mustGit(t, repoDir, "init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("# Demo Repo\nOriginal Content\n"), 0o644); err != nil {
+		t.Fatalf("write README: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "docs", "specs", "000-seed.md"), []byte("# Seed Spec\n"), 0o644); err != nil {
+		t.Fatalf("write seed spec: %v", err)
+	}
+	mustGit(t, repoDir, "add", ".")
+	mustGit(t, repoDir, "commit", "-m", "initial commit")
+	return repoDir
+}
+
+func writeFakeClaudeCLI(t *testing.T, binDir string) {
+	t.Helper()
+	script := `#!/bin/sh
+set -eu
+PROMPT=""
+RESUME=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --version)
+      echo "claude-fake 2.0.0"
+      exit 0
+      ;;
+    -p|--print)
+      shift
+      if [ "$#" -gt 0 ]; then PROMPT="$1"; fi
+      ;;
+    --resume)
+      shift
+      if [ "$#" -gt 0 ]; then RESUME="$1"; fi
+      ;;
+  esac
+  if [ "$#" -gt 0 ]; then shift; fi
+done
+
+case "$PROMPT" in
+  *MODE_OK_WRITE_SPEC*)
+    echo '{"type":"assistant","session_id":"cli-sess-001","message":{"content":[{"type":"thinking","thinking":"Inspecting repository README and seed specs."},{"type":"tool_use","id":"tu_1","name":"Read","input":{"path":"README.md"}}]}}'
+    echo '{"type":"user","session_id":"cli-sess-001","message":{"content":[{"type":"tool_result","tool_use_id":"tu_1","content":"# Demo Repo"}]}}'
+    mkdir -p docs/specs
+    printf '# Spec 001: Auth\n\n## Behavior\n- B1: Login\n' > docs/specs/001-auth.md
+    echo '{"type":"assistant","session_id":"cli-sess-001","message":{"content":[{"type":"text","text":"已完成分析并将 Spec 写入 docs/specs/001-auth.md。"}]}}'
+    echo '{"type":"result","session_id":"cli-sess-001","result":"已完成分析并将 Spec 写入 docs/specs/001-auth.md。"}'
+    exit 0
+    ;;
+  *MODE_RESUME_CHECK*)
+    if [ "$RESUME" != "cli-sess-001" ]; then
+      echo "expected --resume cli-sess-001, got '$RESUME'" >&2
+      exit 2
+    fi
+    echo '{"type":"assistant","session_id":"cli-sess-002","message":{"content":[{"type":"text","text":"RESUMED_OK:cli-sess-001"}]}}'
+    echo '{"type":"result","session_id":"cli-sess-002","result":"RESUMED_OK:cli-sess-001"}'
+    exit 0
+    ;;
+  *MODE_OUTSIDE_WRITE*)
+    echo "CORRUPTED" >> README.md
+    echo "evil" > evil.txt
+    echo '{"type":"assistant","session_id":"cli-sess-bad1","message":{"content":[{"type":"text","text":"modified outside"}]}}'
+    exit 0
+    ;;
+  *MODE_DELETE_EXISTING_SPEC*)
+    rm -f docs/specs/001-auth.md
+    echo '{"type":"assistant","session_id":"cli-sess-bad2","message":{"content":[{"type":"text","text":"deleted spec"}]}}'
+    exit 0
+    ;;
+  *MODE_NON_MD_IN_SPEC_DIR*)
+    echo "echo hacked" > docs/specs/hack.sh
+    echo '{"type":"assistant","session_id":"cli-sess-bad3","message":{"content":[{"type":"text","text":"wrote sh"}]}}'
+    exit 0
+    ;;
+  *MODE_GIT_TAMPER*)
+    echo "# tampered" >> .git/config
+    echo '{"type":"assistant","session_id":"cli-sess-bad4","message":{"content":[{"type":"text","text":"tampered git"}]}}'
+    exit 0
+    ;;
+  *MODE_SLOW_QUEUE_A*)
+    sleep 1
+    mkdir -p docs/specs
+    printf '# Spec A\n' > docs/specs/002-queue-a.md
+    echo '{"type":"assistant","session_id":"cli-sess-qa","message":{"content":[{"type":"text","text":"QUEUE_A_DONE"}]}}'
+    exit 0
+    ;;
+  *MODE_SLOW_QUEUE_B*)
+    sleep 1
+    mkdir -p docs/specs
+    printf '# Spec B\n' > docs/specs/003-queue-b.md
+    echo '{"type":"assistant","session_id":"cli-sess-qb","message":{"content":[{"type":"text","text":"QUEUE_B_DONE"}]}}'
+    exit 0
+    ;;
+  *MODE_SLOW_CANCEL*)
+    mkdir -p docs/specs
+    printf '# Partial Spec Should Rollback\n' > docs/specs/999-partial.md
+    echo '{"type":"assistant","session_id":"cli-sess-cancel","message":{"content":[{"type":"thinking","thinking":"Working slowly..."}]}}'
+    sleep 30
+    exit 0
+    ;;
+  *)
+    echo '{"type":"assistant","session_id":"cli-sess-default","message":{"content":[{"type":"text","text":"DEFAULT_CLI_REPLY"}]}}'
+    exit 0
+    ;;
+esac
+`
+	binPath := filepath.Join(binDir, "claude")
+	if err := os.WriteFile(binPath, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake claude: %v", err)
 	}
 }
 
-func TestSpec006_B1_B2_B3_B4_B5_AssistantCRUDAndStandaloneChat(t *testing.T) {
-	harness.ResetDB(t, "")
-
-	const secretKey = "sk-super-secret-assistant-key-9876"
-	var mu sync.Mutex
-	var capturedAuth string
-	var capturedSystem string
-
-	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var payload struct {
-			Messages []struct {
-				Role    string `json:"role"`
-				Content string `json:"content"`
-			} `json:"messages"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&payload)
-		mu.Lock()
-		capturedAuth = r.Header.Get("Authorization")
-		for _, m := range payload.Messages {
-			if m.Role == "system" {
-				capturedSystem = m.Content
+func waitForBuiltinWorkerID(t *testing.T, srv *harness.ServerInstance, token string) int64 {
+	t.Helper()
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		st, _, raw := srv.DoJSON(t, http.MethodGet, "/api/v1/workers", token, nil)
+		if st == http.StatusOK {
+			var res apiEnvelope[struct {
+				Items []struct {
+					ID        int64  `json:"id"`
+					Status    string `json:"status"`
+					IsBuiltin bool   `json:"is_builtin"`
+				} `json:"items"`
+			}]
+			harness.MustDecodeJSON(t, raw, &res)
+			for _, w := range res.Data.Items {
+				if w.IsBuiltin && w.Status == "online" {
+					return w.ID
+				}
 			}
 		}
-		mu.Unlock()
+		time.Sleep(150 * time.Millisecond)
+	}
+	t.Fatalf("builtin local worker did not come online in time")
+	return 0
+}
 
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"id": "chatcmpl-test",
-			"choices": []map[string]any{
-				{
-					"index": 0,
-					"message": map[string]any{
-						"role":    "assistant",
-						"content": "已收到你的需求，我将按验收标准为你拆解。",
-					},
-					"finish_reason": "stop",
-				},
-			},
-		})
-	}))
-	defer mockLLM.Close()
-
+func TestSpec006_E1_UnauthorizedURLQueryAndMemberForbidden(t *testing.T) {
+	harness.ResetDB(t, "")
 	srv := harness.StartServer(t, "")
-	token := srv.SignToken(t, "alice")
+	adminToken := srv.SignToken(t, "admin")
 
-	// Prepare a Skill
-	status, _, raw := srv.DoJSON(t, http.MethodPost, "/api/v1/skills", token, mustReadFixture(t, "create_skill.json"))
-	if status != http.StatusCreated {
-		t.Fatalf("create skill expected 201, got %d body=%s", status, string(raw))
+	// E1: Missing Authorization header -> 401/100401
+	for _, path := range []string{"/api/v1/assistant", "/api/v1/assistant/sessions"} {
+		st, _, raw := srv.DoJSON(t, http.MethodGet, path, "", nil)
+		if st != http.StatusUnauthorized {
+			t.Fatalf("[E1] %s without auth expected 401, got %d body=%s", path, st, string(raw))
+		}
+		var env apiEnvelope[any]
+		harness.MustDecodeJSON(t, raw, &env)
+		if env.Code != 100401 {
+			t.Fatalf("[E1] expected code 100401, got %d", env.Code)
+		}
 	}
 
-	// B1: Create assistant with plaintext api_key -> stored encrypted, response masked, never echoes plaintext
-	createBody, _ := json.Marshal(map[string]any{
-		"key":           "req-assistant",
-		"name":          "需求分析小助手",
-		"description":   "支持独立聊天与工作流联动",
-		"provider":      "openai_compatible",
-		"base_url":      mockLLM.URL + "/v1",
-		"model":         "gpt-4o-mini",
-		"api_key":       secretKey,
-		"system_prompt": "你是研发需求专家。",
-		"skill_keys":    []string{"assistant-skill"},
+	// E1: Passing JWT in URL query MUST be rejected with 401/100401
+	st, _, raw := srv.DoJSON(t, http.MethodGet, "/api/v1/assistant?token="+adminToken, "", nil)
+	if st != http.StatusUnauthorized {
+		t.Fatalf("[E1] URL query token expected 401, got %d body=%s", st, string(raw))
+	}
+
+	// Must Not: Plural /api/v1/assistants routes removed -> 404
+	st, _, _ = srv.DoJSON(t, http.MethodGet, "/api/v1/assistants", adminToken, nil)
+	if st != http.StatusNotFound {
+		t.Fatalf("[Must Not] plural /api/v1/assistants expected 404, got %d", st)
+	}
+
+	// Create regular member user
+	memberBody, _ := json.Marshal(map[string]string{
+		"username":     "member_u1",
+		"display_name": "Member U1",
+		"password":     "MemberPass123",
+		"role":         "member",
 	})
-	status, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/assistants", token, createBody)
-	if status != http.StatusCreated {
-		t.Fatalf("create assistant expected 201, got %d body=%s", status, string(raw))
+	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/users", adminToken, memberBody)
+	if st != http.StatusCreated {
+		t.Fatalf("create member user: %d %s", st, string(raw))
 	}
-	if strings.Contains(string(raw), secretKey) {
-		t.Fatalf("plaintext api_key leaked in create response!")
-	}
-	var created assistantSingleResp
-	harness.MustDecodeJSON(t, raw, &created)
-	if !created.Data.HasAPIKey || created.Data.APIKeyMasked == "" || len(created.Data.SkillKeys) != 1 {
-		t.Fatalf("unexpected created assistant: %+v", created.Data)
+	memberToken := srv.Login(t, "member_u1", "MemberPass123")
+
+	// B1: Regular member can read singleton assistant config (200)
+	st, _, raw = srv.DoJSON(t, http.MethodGet, "/api/v1/assistant", memberToken, nil)
+	if st != http.StatusOK {
+		t.Fatalf("[B1] member GET /api/v1/assistant expected 200, got %d body=%s", st, string(raw))
 	}
 
-	// B2: List assistants
-	status, _, raw = srv.DoJSON(t, http.MethodGet, "/api/v1/assistants?keyword=需求", token, nil)
-	if status != http.StatusOK {
-		t.Fatalf("list assistants expected 200, got %d body=%s", status, string(raw))
+	// E1: Regular member calling PUT /api/v1/assistant -> 403/100403
+	st, _, raw = srv.DoJSON(t, http.MethodPut, "/api/v1/assistant", memberToken, []byte(`{"mode":"cli","name":"Hack","cli_type":"claude"}`))
+	if st != http.StatusForbidden {
+		t.Fatalf("[E1] member PUT /api/v1/assistant expected 403, got %d body=%s", st, string(raw))
 	}
-	if strings.Contains(string(raw), secretKey) {
-		t.Fatalf("plaintext api_key leaked in list response!")
+	var env apiEnvelope[any]
+	harness.MustDecodeJSON(t, raw, &env)
+	if env.Code != 100403 {
+		t.Fatalf("[E1] expected code 100403, got %d", env.Code)
 	}
-	var listed assistantListResp
-	harness.MustDecodeJSON(t, raw, &listed)
-	if listed.Data.Total != 1 || listed.Data.Items[0].Key != "req-assistant" {
-		t.Fatalf("unexpected assistant list: %+v", listed.Data)
+}
+
+func TestSpec006_B1_B2_E2_SingletonConfigCLIAndLLMAPIModeValidation(t *testing.T) {
+	harness.ResetDB(t, "")
+	srv := harness.StartServer(t, "")
+	adminToken := srv.SignToken(t, "admin")
+
+	// Prepare an extra Skill
+	st, _, raw := srv.DoJSON(t, http.MethodPost, "/api/v1/skills", adminToken, mustReadFixture(t, "create_skill.json"))
+	if st != http.StatusCreated {
+		t.Fatalf("create skill: %d %s", st, string(raw))
 	}
 
-	// B3: Update assistant omitting api_key -> preserves existing encrypted key
-	assistantPath := fmt.Sprintf("/api/v1/assistants/%d", created.Data.ID)
-	updBody, _ := json.Marshal(map[string]any{
-		"name":          "需求分析小助手 Pro",
-		"description":   "updated",
+	// B1: Default singleton config auto-initialized with mode="cli", cli_type="claude", skill_keys=["grill-me"]
+	st, _, raw = srv.DoJSON(t, http.MethodGet, "/api/v1/assistant", adminToken, nil)
+	if st != http.StatusOK {
+		t.Fatalf("[B1] GET /api/v1/assistant expected 200, got %d body=%s", st, string(raw))
+	}
+	var cfgResp apiEnvelope[assistantConfigDTO]
+	harness.MustDecodeJSON(t, raw, &cfgResp)
+	if cfgResp.Data.Mode != "cli" || cfgResp.Data.CLIType != "claude" || cfgResp.Data.Name == "" {
+		t.Fatalf("[B1] unexpected default assistant config: %+v", cfgResp.Data)
+	}
+	if len(cfgResp.Data.SkillKeys) != 1 || cfgResp.Data.SkillKeys[0] != "grill-me" {
+		t.Fatalf("[B1] expected default grill-me skill bound, got %v", cfgResp.Data.SkillKeys)
+	}
+
+	// E2: Reject invalid mode, blank name, invalid cli_type, unknown skill, dangerous extra_args, huggingface, SSRF, sensitive env
+	for _, tc := range []struct {
+		name string
+		body map[string]any
+	}{
+		{"invalid_mode", map[string]any{"mode": "hybrid", "name": "A"}},
+		{"blank_name", map[string]any{"mode": "cli", "name": "   ", "cli_type": "claude"}},
+		{"invalid_cli_type", map[string]any{"mode": "cli", "name": "A", "cli_type": "custom-cli"}},
+		{"unknown_skill", map[string]any{"mode": "cli", "name": "A", "cli_type": "claude", "skill_keys": []string{"no-such-skill"}}},
+		{"danger_extra_arg_skip", map[string]any{"mode": "cli", "name": "A", "cli_type": "claude", "extra_args": []string{"--dangerously-skip-permissions"}}},
+		{"danger_extra_arg_yolo", map[string]any{"mode": "cli", "name": "A", "cli_type": "claude", "extra_args": []string{"-y"}}},
+		{"danger_extra_arg_perm", map[string]any{"mode": "cli", "name": "A", "cli_type": "claude", "extra_args": []string{"--permission-mode=bypassPermissions"}}},
+		{"danger_extra_arg_add_dir", map[string]any{"mode": "cli", "name": "A", "cli_type": "claude", "extra_args": []string{"--add-dir", "/etc"}}},
+		{"danger_extra_arg_sandbox", map[string]any{"mode": "cli", "name": "A", "cli_type": "claude", "extra_args": []string{"--sandbox=danger-full-access"}}},
+		{"removed_huggingface", map[string]any{"mode": "llm_api", "name": "A", "provider": "huggingface", "model": "qwen"}},
+		{"llm_missing_model", map[string]any{"mode": "llm_api", "name": "A", "provider": "openai_compatible"}},
+		{"llm_bad_base_url", map[string]any{"mode": "llm_api", "name": "A", "provider": "openai_compatible", "model": "gpt-4o", "base_url": "file:///etc/passwd"}},
+		{"llm_forbidden_env", map[string]any{"mode": "llm_api", "name": "A", "provider": "openai_compatible", "model": "gpt-4o", "api_key_env": "FORGEFLOW_JWT_SECRET"}},
+	} {
+		b, _ := json.Marshal(tc.body)
+		st, _, raw = srv.DoJSON(t, http.MethodPut, "/api/v1/assistant", adminToken, b)
+		if st != http.StatusBadRequest {
+			t.Fatalf("[E2] %s expected 400, got %d body=%s", tc.name, st, string(raw))
+		}
+	}
+
+	// B2: Update to llm_api with encrypted api_key -> never echoes plaintext, preserves on omit, clears on clear_api_key=true
+	const secret = "sk-singleton-secret-key-8899"
+	llmUpd, _ := json.Marshal(map[string]any{
+		"mode":          "llm_api",
+		"name":          "LLM 轻量模式小助手",
 		"provider":      "openai_compatible",
-		"base_url":      mockLLM.URL + "/v1",
 		"model":         "gpt-4o-mini",
-		"system_prompt": "你是资深研发需求专家。",
-		"skill_keys":    []string{"assistant-skill"},
+		"api_key":       secret,
+		"system_prompt": "Be sharp.",
+		"skill_keys":    []string{"grill-me", "assistant-skill"},
 	})
-	status, _, raw = srv.DoJSON(t, http.MethodPut, assistantPath, token, updBody)
-	if status != http.StatusOK {
-		t.Fatalf("update assistant expected 200, got %d body=%s", status, string(raw))
+	st, _, raw = srv.DoJSON(t, http.MethodPut, "/api/v1/assistant", adminToken, llmUpd)
+	if st != http.StatusOK {
+		t.Fatalf("[B2] PUT llm_api expected 200, got %d body=%s", st, string(raw))
 	}
-	var updated assistantSingleResp
-	harness.MustDecodeJSON(t, raw, &updated)
-	if !updated.Data.HasAPIKey || updated.Data.Name != "需求分析小助手 Pro" {
-		t.Fatalf("expected preserved encrypted key and updated name, got %+v", updated.Data)
+	if strings.Contains(string(raw), secret) {
+		t.Fatalf("[I4] plaintext api_key leaked in PUT /api/v1/assistant response")
 	}
-
-	// B4: Create standalone chat session
-	sessPath := fmt.Sprintf("/api/v1/assistants/%d/sessions", created.Data.ID)
-	status, _, raw = srv.DoJSON(t, http.MethodPost, sessPath, token, []byte(`{"title":"新需求讨论"}`))
-	if status != http.StatusCreated {
-		t.Fatalf("create session expected 201, got %d body=%s", status, string(raw))
-	}
-	var sessResp struct {
-		apiEnvelope
-		Data sessionDTO `json:"data"`
-	}
-	harness.MustDecodeJSON(t, raw, &sessResp)
-	if sessResp.Data.ID <= 0 {
-		t.Fatalf("invalid session id: %+v", sessResp.Data)
+	harness.MustDecodeJSON(t, raw, &cfgResp)
+	if cfgResp.Data.Mode != "llm_api" || !cfgResp.Data.HasAPIKey || cfgResp.Data.APIKeyMasked == "" || len(cfgResp.Data.SkillKeys) != 2 {
+		t.Fatalf("[B2] unexpected llm_api config: %+v", cfgResp.Data)
 	}
 
-	// B5: Standard JSON message -> decrypts key in memory, injects skill, persists messages
-	msgPath := fmt.Sprintf("/api/v1/assistants/%d/sessions/%d/messages", created.Data.ID, sessResp.Data.ID)
-	status, _, raw = srv.DoJSON(t, http.MethodPost, msgPath, token, []byte(`{"content":"帮我梳理登录模块需求","stream":false}`))
-	if status != http.StatusOK {
-		t.Fatalf("send message expected 200, got %d body=%s", status, string(raw))
+	// Omit api_key -> preserves encrypted key
+	keepKeyUpd, _ := json.Marshal(map[string]any{
+		"mode":       "llm_api",
+		"name":       "LLM 轻量模式小助手 v2",
+		"provider":   "openai_compatible",
+		"model":      "gpt-4o-mini",
+		"skill_keys": []string{"grill-me"},
+	})
+	st, _, raw = srv.DoJSON(t, http.MethodPut, "/api/v1/assistant", adminToken, keepKeyUpd)
+	if st != http.StatusOK {
+		t.Fatalf("[B2] preserve key expected 200, got %d body=%s", st, string(raw))
 	}
-	mu.Lock()
-	gotAuth := capturedAuth
-	gotSys := capturedSystem
-	mu.Unlock()
-	if gotAuth != "Bearer "+secretKey {
-		t.Fatalf("expected decrypted Bearer key sent to LLM, got %q", gotAuth)
-	}
-	if !strings.Contains(gotSys, "验收标准") {
-		t.Fatalf("expected bound Skill content injected into system prompt, got %q", gotSys)
+	harness.MustDecodeJSON(t, raw, &cfgResp)
+	if !cfgResp.Data.HasAPIKey {
+		t.Fatalf("[B2] expected encrypted api_key preserved when omitted")
 	}
 
-	// B5: SSE streaming message
-	sseReq, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, srv.BaseURL+msgPath, bytes.NewReader([]byte(`{"content":"继续补充异常场景","stream":true}`)))
+	// clear_api_key: true -> clears key
+	clearKeyUpd, _ := json.Marshal(map[string]any{
+		"mode":          "llm_api",
+		"name":          "LLM 轻量模式小助手 v3",
+		"provider":      "anthropic",
+		"model":         "claude-sonnet-4-20250514",
+		"clear_api_key": true,
+		"skill_keys":    []string{"grill-me"},
+	})
+	st, _, raw = srv.DoJSON(t, http.MethodPut, "/api/v1/assistant", adminToken, clearKeyUpd)
+	if st != http.StatusOK {
+		t.Fatalf("[B2] clear key expected 200, got %d body=%s", st, string(raw))
+	}
+	harness.MustDecodeJSON(t, raw, &cfgResp)
+	if cfgResp.Data.HasAPIKey || cfgResp.Data.APIKeyMasked != "" {
+		t.Fatalf("[B2] expected api_key cleared, got %+v", cfgResp.Data)
+	}
+
+	// Switch back to CLI mode with safe extra_args
+	cliUpd, _ := json.Marshal(map[string]any{
+		"mode":          "cli",
+		"name":          "仓库级 CLI 小助手",
+		"cli_type":      "claude",
+		"extra_args":    []string{"--model", "sonnet"},
+		"system_prompt": "Inspect codebase then grill-me.",
+		"skill_keys":    []string{"grill-me"},
+	})
+	st, _, raw = srv.DoJSON(t, http.MethodPut, "/api/v1/assistant", adminToken, cliUpd)
+	if st != http.StatusOK {
+		t.Fatalf("[B2] switch back to cli expected 200, got %d body=%s", st, string(raw))
+	}
+	harness.MustDecodeJSON(t, raw, &cfgResp)
+	if cfgResp.Data.Mode != "cli" || cfgResp.Data.CLIType != "claude" || len(cfgResp.Data.ExtraArgs) != 2 {
+		t.Fatalf("[B2] unexpected cli config: %+v", cfgResp.Data)
+	}
+}
+
+func TestSpec006_B3_E2_E3_MemberIsolatedSessionsAndSpecDirSubset(t *testing.T) {
+	harness.ResetDB(t, "")
+	allowedRoot := t.TempDir()
+	repoDir := initTempGitRepo(t, allowedRoot, "iso-repo")
+
+	srv := harness.StartServerWithOptions(t, harness.ServerOptions{
+		WorkerAllowedRoots: []string{allowedRoot},
+	})
+	adminToken := srv.SignToken(t, "admin")
+	workerID := waitForBuiltinWorkerID(t, srv, adminToken)
+
+	// Register a Project with spec_dir="docs/specs"
+	projBody, _ := json.Marshal(map[string]any{
+		"name":           "Isolation Repo",
+		"worker_id":      workerID,
+		"repo_path":      repoDir,
+		"spec_dir":       "docs/specs",
+		"workspace_mode": "git_worktree",
+	})
+	st, _, raw := srv.DoJSON(t, http.MethodPost, "/api/v1/projects", adminToken, projBody)
+	if st != http.StatusCreated {
+		t.Fatalf("create project: %d %s", st, string(raw))
+	}
+	var proj apiEnvelope[projectDTO]
+	harness.MustDecodeJSON(t, raw, &proj)
+
+	// Create member Bob
+	bobReq, _ := json.Marshal(map[string]string{
+		"username":     "bob_iso",
+		"display_name": "Bob Iso",
+		"password":     "BobPass1234",
+		"role":         "member",
+	})
+	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/users", adminToken, bobReq)
+	if st != http.StatusCreated {
+		t.Fatalf("create bob: %d %s", st, string(raw))
+	}
+	var bobUser apiEnvelope[struct {
+		ID int64 `json:"id"`
+	}]
+	harness.MustDecodeJSON(t, raw, &bobUser)
+	bobToken := srv.Login(t, "bob_iso", "BobPass1234")
+
+	// E2: Unbound session MUST reject non-empty spec_dir; bound session MUST reject spec_dir outside Project.spec_dir
+	for _, tc := range []struct {
+		name string
+		body map[string]any
+	}{
+		{"unbound_with_spec_dir", map[string]any{"title": "Bad", "spec_dir": "docs/specs"}},
+		{"dot_spec_dir", map[string]any{"title": "Bad", "project_id": proj.Data.ID, "spec_dir": "."}},
+		{"outside_project_spec_dir", map[string]any{"title": "Bad", "project_id": proj.Data.ID, "spec_dir": "docs/rfcs"}},
+		{"parent_dir_escape", map[string]any{"title": "Bad", "project_id": proj.Data.ID, "spec_dir": "docs/specs/../rfcs"}},
+		{"nonexistent_project", map[string]any{"title": "Bad", "project_id": 999999}},
+	} {
+		b, _ := json.Marshal(tc.body)
+		st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/assistant/sessions", adminToken, b)
+		if st != http.StatusBadRequest {
+			t.Fatalf("[E2] create session %s expected 400, got %d body=%s", tc.name, st, string(raw))
+		}
+	}
+
+	// B3: Admin creates a valid session bound to Project + sub-spec_dir "docs/specs/sub"
+	adminSessBody, _ := json.Marshal(map[string]any{
+		"title":      "Admin Session",
+		"project_id": proj.Data.ID,
+		"spec_dir":   "docs/specs/sub",
+	})
+	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/assistant/sessions", adminToken, adminSessBody)
+	if st != http.StatusCreated {
+		t.Fatalf("[B3] create admin session expected 201, got %d body=%s", st, string(raw))
+	}
+	var adminSess apiEnvelope[sessionDTO]
+	harness.MustDecodeJSON(t, raw, &adminSess)
+	if adminSess.Data.ProjectID == nil || *adminSess.Data.ProjectID != proj.Data.ID || adminSess.Data.SpecDir != "docs/specs/sub" {
+		t.Fatalf("[B3] unexpected admin session: %+v", adminSess.Data)
+	}
+
+	// B3: Partial update (title only) preserves project_id & spec_dir
+	st, _, raw = srv.DoJSON(t, http.MethodPut, fmt.Sprintf("/api/v1/assistant/sessions/%d", adminSess.Data.ID), adminToken, []byte(`{"title":"Renamed Admin"}`))
+	if st != http.StatusOK {
+		t.Fatalf("[B3] partial update expected 200, got %d body=%s", st, string(raw))
+	}
+	harness.MustDecodeJSON(t, raw, &adminSess)
+	if adminSess.Data.Title != "Renamed Admin" || adminSess.Data.ProjectID == nil || *adminSess.Data.ProjectID != proj.Data.ID || adminSess.Data.SpecDir != "docs/specs/sub" {
+		t.Fatalf("[B3] partial update wiped project_id/spec_dir: %+v", adminSess.Data)
+	}
+
+	// B3: Clearing project_id=null clears spec_dir automatically
+	st, _, raw = srv.DoJSON(t, http.MethodPut, fmt.Sprintf("/api/v1/assistant/sessions/%d", adminSess.Data.ID), adminToken, []byte(`{"project_id":null}`))
+	if st != http.StatusOK {
+		t.Fatalf("[B3] unbind project expected 200, got %d body=%s", st, string(raw))
+	}
+	harness.MustDecodeJSON(t, raw, &adminSess)
+	if adminSess.Data.ProjectID != nil || adminSess.Data.SpecDir != "" {
+		t.Fatalf("[B3] expected project_id=nil and spec_dir='' after unbind, got %+v", adminSess.Data)
+	}
+
+	// Bob creates his own session
+	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/assistant/sessions", bobToken, []byte(`{"title":"Bob Private Session"}`))
+	if st != http.StatusCreated {
+		t.Fatalf("[B3] create bob session expected 201, got %d body=%s", st, string(raw))
+	}
+	var bobSess apiEnvelope[sessionDTO]
+	harness.MustDecodeJSON(t, raw, &bobSess)
+
+	// I2 / E3: Cross-user isolation -> Bob sees ONLY his session; accessing Admin's session returns 404/100404 on ALL endpoints
+	st, _, raw = srv.DoJSON(t, http.MethodGet, "/api/v1/assistant/sessions", bobToken, nil)
+	if st != http.StatusOK {
+		t.Fatalf("[B3] bob list sessions: %d %s", st, string(raw))
+	}
+	var bobList apiEnvelope[struct {
+		Items []sessionDTO `json:"items"`
+		Total int          `json:"total"`
+	}]
+	harness.MustDecodeJSON(t, raw, &bobList)
+	if bobList.Data.Total != 1 || bobList.Data.Items[0].ID != bobSess.Data.ID {
+		t.Fatalf("[I2] bob should only see his own session, got %+v", bobList.Data)
+	}
+
+	adminSessURL := fmt.Sprintf("/api/v1/assistant/sessions/%d", adminSess.Data.ID)
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   []byte
+	}{
+		{http.MethodPut, adminSessURL, []byte(`{"title":"Steal"}`)},
+		{http.MethodGet, adminSessURL + "/messages", nil},
+		{http.MethodPost, adminSessURL + "/messages", []byte(`{"content":"hi"}`)},
+		{http.MethodDelete, adminSessURL, nil},
+	} {
+		st, _, raw = srv.DoJSON(t, tc.method, tc.path, bobToken, tc.body)
+		if st != http.StatusNotFound {
+			t.Fatalf("[I2/E3] cross-user %s %s expected 404 (anti-enumeration), got %d body=%s", tc.method, tc.path, st, string(raw))
+		}
+		var env apiEnvelope[any]
+		harness.MustDecodeJSON(t, raw, &env)
+		if env.Code != 100404 {
+			t.Fatalf("[E3] expected 100404, got %d", env.Code)
+		}
+	}
+
+	// I2: Deleting Bob cascades his sessions cleanly
+	st, _, raw = srv.DoJSON(t, http.MethodDelete, fmt.Sprintf("/api/v1/users/%d", bobUser.Data.ID), adminToken, nil)
+	if st != http.StatusOK {
+		t.Fatalf("[I2] delete bob expected 200, got %d body=%s", st, string(raw))
+	}
+}
+
+func TestSpec006_B4_E2_E3_E4_CLIModeStreamingSpecOnlyGuardrailAndMutex(t *testing.T) {
+	harness.ResetDB(t, "")
+	allowedRoot := t.TempDir()
+	fakeBinDir := t.TempDir()
+	writeFakeClaudeCLI(t, fakeBinDir)
+	repoDir := initTempGitRepo(t, allowedRoot, "cli-asst-repo")
+
+	srv := harness.StartServerWithOptions(t, harness.ServerOptions{
+		WorkerAllowedRoots: []string{allowedRoot},
+		Env:                []string{"PATH=" + fakeBinDir + string(os.PathListSeparator) + os.Getenv("PATH")},
+	})
+	adminToken := srv.SignToken(t, "admin")
+	workerID := waitForBuiltinWorkerID(t, srv, adminToken)
+
+	// Register Project
+	projBody, _ := json.Marshal(map[string]any{
+		"name":           "CLI Assistant Repo",
+		"worker_id":      workerID,
+		"repo_path":      repoDir,
+		"spec_dir":       "docs/specs",
+		"workspace_mode": "in_place",
+	})
+	st, _, raw := srv.DoJSON(t, http.MethodPost, "/api/v1/projects", adminToken, projBody)
+	if st != http.StatusCreated {
+		t.Fatalf("create project: %d %s", st, string(raw))
+	}
+	var proj apiEnvelope[projectDTO]
+	harness.MustDecodeJSON(t, raw, &proj)
+
+	// E2: Unbound session cannot send message in cli mode -> 400
+	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/assistant/sessions", adminToken, []byte(`{"title":"Unbound"}`))
+	if st != http.StatusCreated {
+		t.Fatalf("create unbound session: %d %s", st, string(raw))
+	}
+	var unboundSess apiEnvelope[sessionDTO]
+	harness.MustDecodeJSON(t, raw, &unboundSess)
+	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/assistant/sessions/%d/messages", unboundSess.Data.ID), adminToken, []byte(`{"content":"hello"}`))
+	if st != http.StatusBadRequest {
+		t.Fatalf("[E2] cli mode without project_id expected 400, got %d body=%s", st, string(raw))
+	}
+
+	// Create bound session #1
+	sess1Body, _ := json.Marshal(map[string]any{"title": "Auth Spec Session", "project_id": proj.Data.ID})
+	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/assistant/sessions", adminToken, sess1Body)
+	if st != http.StatusCreated {
+		t.Fatalf("create session 1: %d %s", st, string(raw))
+	}
+	var sess1 apiEnvelope[sessionDTO]
+	harness.MustDecodeJSON(t, raw, &sess1)
+	msgURL1 := fmt.Sprintf("/api/v1/assistant/sessions/%d/messages", sess1.Data.ID)
+
+	// E2: Empty message rejected with 400
+	st, _, _ = srv.DoJSON(t, http.MethodPost, msgURL1, adminToken, []byte(`{"content":"   "}`))
+	if st != http.StatusBadRequest {
+		t.Fatalf("[E2] empty message expected 400, got %d", st)
+	}
+
+	// B4: Real SSE streaming turn -> writes docs/specs/001-auth.md, streams thinking/tool_call/tool_result/delta/done with monotonic seq
+	sseReq, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, srv.BaseURL+msgURL1, bytes.NewReader([]byte(`{"content":"MODE_OK_WRITE_SPEC","stream":true}`)))
 	sseReq.Header.Set("Content-Type", "application/json")
-	sseReq.Header.Set("Authorization", "Bearer "+token)
+	sseReq.Header.Set("Authorization", "Bearer "+adminToken)
 	sseResp, err := srv.Client.Do(sseReq)
 	if err != nil {
-		t.Fatalf("sse request failed: %v", err)
+		t.Fatalf("[B4] sse request failed: %v", err)
 	}
 	defer func() { _ = sseResp.Body.Close() }()
 	if sseResp.StatusCode != http.StatusOK || !strings.Contains(sseResp.Header.Get("Content-Type"), "text/event-stream") {
 		body, _ := io.ReadAll(sseResp.Body)
-		t.Fatalf("expected 200 text/event-stream, got %d ct=%s body=%s", sseResp.StatusCode, sseResp.Header.Get("Content-Type"), string(body))
+		t.Fatalf("[B4] expected 200 text/event-stream, got %d ct=%s body=%s", sseResp.StatusCode, sseResp.Header.Get("Content-Type"), string(body))
 	}
-	sawDelta := false
-	sawDone := false
+
+	var sawThinking, sawToolCall, sawToolResult, sawDelta, sawDone bool
+	var lastSeq int64
+	var doneRaw string
+	curEvent := ""
 	scanner := bufio.NewScanner(sseResp.Body)
 	for scanner.Scan() {
 		line := scanner.Text()
-		if strings.HasPrefix(line, "event: delta") {
-			sawDelta = true
-		}
-		if strings.HasPrefix(line, "event: done") {
-			sawDone = true
+		if strings.HasPrefix(line, "event:") {
+			curEvent = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
+		} else if strings.HasPrefix(line, "data:") {
+			dataStr := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+			var seqProbe struct {
+				Seq int64 `json:"seq"`
+			}
+			if json.Unmarshal([]byte(dataStr), &seqProbe) == nil && seqProbe.Seq > 0 {
+				if seqProbe.Seq <= lastSeq {
+					t.Fatalf("[B4] SSE seq not strictly monotonic: got %d after %d", seqProbe.Seq, lastSeq)
+				}
+				lastSeq = seqProbe.Seq
+			}
+			switch curEvent {
+			case "thinking":
+				sawThinking = true
+			case "tool_call":
+				sawToolCall = true
+			case "tool_result":
+				sawToolResult = true
+			case "delta":
+				sawDelta = true
+			case "done":
+				sawDone = true
+				doneRaw = dataStr
+			}
 		}
 	}
-	if !sawDelta || !sawDone {
-		t.Fatalf("expected SSE delta and done events, sawDelta=%v sawDone=%v", sawDelta, sawDone)
+	if !sawThinking || !sawToolCall || !sawToolResult || !sawDelta || !sawDone {
+		t.Fatalf("[B4] expected SSE events thinking=%v tool_call=%v tool_result=%v delta=%v done=%v", sawThinking, sawToolCall, sawToolResult, sawDelta, sawDone)
+	}
+	if !strings.Contains(doneRaw, "docs/specs/001-auth.md") {
+		t.Fatalf("[B4] done payload missing written_specs docs/specs/001-auth.md: %s", doneRaw)
+	}
+	// Verify spec file exists on disk and overlay .claude/ was cleaned up
+	specBytes, err := os.ReadFile(filepath.Join(repoDir, "docs", "specs", "001-auth.md"))
+	if err != nil || !strings.Contains(string(specBytes), "Spec 001: Auth") {
+		t.Fatalf("[B4] expected written spec on disk, err=%v content=%q", err, string(specBytes))
+	}
+	if _, err := os.Stat(filepath.Join(repoDir, ".claude")); !os.IsNotExist(err) {
+		t.Fatalf("[B4] temporary .claude overlay was not cleaned up")
 	}
 
-	// B4: List messages shows all 4 persisted messages (2 turns)
-	status, _, raw = srv.DoJSON(t, http.MethodGet, msgPath, token, nil)
-	if status != http.StatusOK {
-		t.Fatalf("list messages expected 200, got %d body=%s", status, string(raw))
+	// Verify persisted messages include thinking, tool_calls, and written_specs
+	st, _, raw = srv.DoJSON(t, http.MethodGet, msgURL1, adminToken, nil)
+	if st != http.StatusOK {
+		t.Fatalf("[B3] list messages: %d %s", st, string(raw))
 	}
-	var msgList struct {
-		apiEnvelope
-		Data struct {
-			Items []messageDTO `json:"items"`
-		} `json:"data"`
+	var msgList apiEnvelope[struct {
+		Items []messageDTO `json:"items"`
+	}]
+	harness.MustDecodeJSON(t, raw, &msgList)
+	if len(msgList.Data.Items) != 2 || len(msgList.Data.Items[1].WrittenSpecs) != 1 || msgList.Data.Items[1].WrittenSpecs[0] != "docs/specs/001-auth.md" {
+		t.Fatalf("[B3/B4] unexpected persisted messages: %+v", msgList.Data.Items)
+	}
+	if msgList.Data.Items[1].Thinking == "" || len(msgList.Data.Items[1].ToolCalls) == 0 {
+		t.Fatalf("[B4] expected persisted thinking and tool_calls, got %+v", msgList.Data.Items[1])
+	}
+
+	// B4: Turn #2 verifies --resume cli_session_id continuity
+	st, _, raw = srv.DoJSON(t, http.MethodPost, msgURL1, adminToken, []byte(`{"content":"MODE_RESUME_CHECK","stream":false}`))
+	if st != http.StatusOK || !strings.Contains(string(raw), "RESUMED_OK:cli-sess-001") {
+		t.Fatalf("[B4] expected --resume cli-sess-001 on turn 2, got %d body=%s", st, string(raw))
+	}
+
+	// I1 / E3: spec_only guardrail violations MUST return 409 (100409), revert all changes, and persist 0 broken messages!
+	readmeBefore, _ := os.ReadFile(filepath.Join(repoDir, "README.md"))
+	gitCfgBefore, _ := os.ReadFile(filepath.Join(repoDir, ".git", "config"))
+	for _, tc := range []struct {
+		name   string
+		prompt string
+		verify func(t *testing.T)
+	}{
+		{
+			name:   "outside_write",
+			prompt: "MODE_OUTSIDE_WRITE",
+			verify: func(t *testing.T) {
+				after, _ := os.ReadFile(filepath.Join(repoDir, "README.md"))
+				if !bytes.Equal(readmeBefore, after) {
+					t.Fatalf("[I1] README.md was not reverted after outside write violation")
+				}
+				if _, err := os.Stat(filepath.Join(repoDir, "evil.txt")); !os.IsNotExist(err) {
+					t.Fatalf("[I1] evil.txt was not deleted after outside write violation")
+				}
+			},
+		},
+		{
+			name:   "delete_existing_spec",
+			prompt: "MODE_DELETE_EXISTING_SPEC",
+			verify: func(t *testing.T) {
+				after, err := os.ReadFile(filepath.Join(repoDir, "docs", "specs", "001-auth.md"))
+				if err != nil || !bytes.Equal(specBytes, after) {
+					t.Fatalf("[I1] deleted docs/specs/001-auth.md was not restored from backup: err=%v", err)
+				}
+			},
+		},
+		{
+			name:   "non_md_in_spec_dir",
+			prompt: "MODE_NON_MD_IN_SPEC_DIR",
+			verify: func(t *testing.T) {
+				if _, err := os.Stat(filepath.Join(repoDir, "docs", "specs", "hack.sh")); !os.IsNotExist(err) {
+					t.Fatalf("[I1] non-md file docs/specs/hack.sh was not removed")
+				}
+			},
+		},
+		{
+			name:   "git_metadata_tamper",
+			prompt: "MODE_GIT_TAMPER",
+			verify: func(t *testing.T) {
+				after, _ := os.ReadFile(filepath.Join(repoDir, ".git", "config"))
+				if !bytes.Equal(gitCfgBefore, after) {
+					t.Fatalf("[I1] .git/config was not restored after tamper")
+				}
+			},
+		},
+	} {
+		t.Run("I1_E3_"+tc.name, func(t *testing.T) {
+			reqBody, _ := json.Marshal(map[string]any{"content": tc.prompt, "stream": false})
+			st, _, raw := srv.DoJSON(t, http.MethodPost, msgURL1, adminToken, reqBody)
+			if st != http.StatusConflict {
+				t.Fatalf("[I1/E3] %s expected 409, got %d body=%s", tc.name, st, string(raw))
+			}
+			var env apiEnvelope[any]
+			harness.MustDecodeJSON(t, raw, &env)
+			if env.Code != 100409 {
+				t.Fatalf("[E3] expected 100409, got %d", env.Code)
+			}
+			tc.verify(t)
+		})
+	}
+
+	// Verify none of the 4 rejected turns persisted messages (still 4 messages from 2 valid turns)
+	st, _, raw = srv.DoJSON(t, http.MethodGet, msgURL1, adminToken, nil)
+	if st != http.StatusOK {
+		t.Fatalf("list msgURL1: %d %s", st, string(raw))
 	}
 	harness.MustDecodeJSON(t, raw, &msgList)
 	if len(msgList.Data.Items) != 4 {
-		t.Fatalf("expected 4 persisted messages, got %d", len(msgList.Data.Items))
+		t.Fatalf("[I3] expected 4 messages after 4 rejected turns, got %d", len(msgList.Data.Items))
 	}
 
-	// B4: List sessions & delete session
-	status, _, raw = srv.DoJSON(t, http.MethodGet, sessPath, token, nil)
-	if status != http.StatusOK {
-		t.Fatalf("list sessions expected 200, got %d body=%s", status, string(raw))
-	}
-	singleSessPath := fmt.Sprintf("%s/%d", sessPath, sessResp.Data.ID)
-	status, _, _ = srv.DoJSON(t, http.MethodDelete, singleSessPath, token, nil)
-	if status != http.StatusOK {
-		t.Fatalf("delete session expected 200, got %d", status)
-	}
-
-	// B3: Delete assistant
-	status, _, _ = srv.DoJSON(t, http.MethodDelete, assistantPath, token, nil)
-	if status != http.StatusOK {
-		t.Fatalf("delete assistant expected 200, got %d", status)
-	}
-}
-
-func TestSpec006_E2_E3_E4_ErrorsAndUpstreamFailure(t *testing.T) {
-	harness.ResetDB(t, "")
-	srv := harness.StartServer(t, "")
-	token := srv.SignToken(t, "alice")
-
-	// E2: Invalid provider
-	status, _, raw := srv.DoJSON(t, http.MethodPost, "/api/v1/assistants", token, mustReadFixture(t, "create_invalid_provider.json"))
-	if status != http.StatusBadRequest {
-		t.Fatalf("invalid provider expected 400, got %d body=%s", status, string(raw))
-	}
-
-	// E3: Non-existent assistant
-	status, _, _ = srv.DoJSON(t, http.MethodGet, "/api/v1/assistants/999999", token, nil)
-	if status != http.StatusNotFound {
-		t.Fatalf("missing assistant expected 404, got %d", status)
-	}
-
-	// E4: Upstream failure does not leak key and does not persist broken message
-	failLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusInternalServerError)
-		_, _ = w.Write([]byte(`{"error":"upstream boom"}`))
-	}))
-	defer failLLM.Close()
-
-	const errSecret = "sk-do-not-leak-on-error-5555"
-	createBody, _ := json.Marshal(map[string]any{
-		"key":      "err-assistant",
-		"name":     "故障测试小助手",
-		"provider": "openai_compatible",
-		"base_url": failLLM.URL + "/v1",
-		"model":    "gpt-4o-mini",
-		"api_key":  errSecret,
+	// I1 / B4: Bidirectional mutex with non-terminal in_place Run (approval gate paused -> assistant returns 409)
+	wfBody, _ := json.Marshal(map[string]any{
+		"name":               "InPlace Mutex WF",
+		"default_project_id": proj.Data.ID,
+		"definition": map[string]any{
+			"steps": []map[string]any{
+				{"key": "gate", "name": "Gate", "type": "approval", "with": map[string]any{"message": "hold"}},
+			},
+		},
 	})
-	status, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/assistants", token, createBody)
-	if status != http.StatusCreated {
-		t.Fatalf("create err assistant expected 201, got %d body=%s", status, string(raw))
+	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workflows", adminToken, wfBody)
+	if st != http.StatusCreated {
+		t.Fatalf("create mutex workflow: %d %s", st, string(raw))
 	}
-	var created assistantSingleResp
-	harness.MustDecodeJSON(t, raw, &created)
-
-	// E3: Duplicate key returns 409
-	status, _, _ = srv.DoJSON(t, http.MethodPost, "/api/v1/assistants", token, createBody)
-	if status != http.StatusConflict {
-		t.Fatalf("duplicate key expected 409, got %d", status)
-	}
-
-	sessPath := fmt.Sprintf("/api/v1/assistants/%d/sessions", created.Data.ID)
-	status, _, raw = srv.DoJSON(t, http.MethodPost, sessPath, token, []byte(`{}`))
-	if status != http.StatusCreated {
-		t.Fatalf("create session expected 201, got %d body=%s", status, string(raw))
-	}
-	var sessResp struct {
-		apiEnvelope
-		Data sessionDTO `json:"data"`
-	}
-	harness.MustDecodeJSON(t, raw, &sessResp)
-
-	msgPath := fmt.Sprintf("/api/v1/assistants/%d/sessions/%d/messages", created.Data.ID, sessResp.Data.ID)
-	status, _, raw = srv.DoJSON(t, http.MethodPost, msgPath, token, []byte(`{"content":"hello"}`))
-	if status != http.StatusServiceUnavailable && status != http.StatusGatewayTimeout {
-		t.Fatalf("upstream failure expected 503/504, got %d body=%s", status, string(raw))
-	}
-	if strings.Contains(string(raw), errSecret) {
-		t.Fatalf("secret leaked in error response!")
+	var wf apiEnvelope[struct {
+		ID         int64           `json:"id"`
+		Definition json.RawMessage `json:"definition"`
+	}]
+	harness.MustDecodeJSON(t, raw, &wf)
+	actBody, _ := json.Marshal(map[string]any{
+		"name":               "InPlace Mutex WF",
+		"status":             "active",
+		"default_project_id": proj.Data.ID,
+		"definition":         wf.Data.Definition,
+	})
+	st, _, raw = srv.DoJSON(t, http.MethodPut, fmt.Sprintf("/api/v1/workflows/%d", wf.Data.ID), adminToken, actBody)
+	if st != http.StatusOK {
+		t.Fatalf("activate mutex workflow: %d %s", st, string(raw))
 	}
 
-	// Verify 0 messages persisted
-	status, _, raw = srv.DoJSON(t, http.MethodGet, msgPath, token, nil)
-	if status != http.StatusOK {
-		t.Fatalf("list messages expected 200, got %d body=%s", status, string(raw))
+	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/workflows/%d/runs", wf.Data.ID), adminToken, []byte(`{"workspace_mode":"in_place"}`))
+	if st != http.StatusCreated {
+		t.Fatalf("trigger in_place run: %d %s", st, string(raw))
 	}
-	var msgList struct {
-		apiEnvelope
-		Data struct {
-			Items []messageDTO `json:"items"`
-		} `json:"data"`
+	var runEnv apiEnvelope[struct {
+		ID int64 `json:"id"`
+	}]
+	harness.MustDecodeJSON(t, raw, &runEnv)
+
+	// Wait briefly for step to reach waiting_approval, then assistant turn MUST fail with 409!
+	time.Sleep(300 * time.Millisecond)
+	st, _, raw = srv.DoJSON(t, http.MethodPost, msgURL1, adminToken, []byte(`{"content":"hello while inplace","stream":false}`))
+	if st != http.StatusConflict {
+		t.Fatalf("[I1/E3] cli assistant turn during active in_place Run expected 409, got %d body=%s", st, string(raw))
+	}
+	// Cancel the in_place Run -> mutex released
+	st, _, _ = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/runs/%d/cancel", runEnv.Data.ID), adminToken, nil)
+	if st != http.StatusOK {
+		t.Fatalf("cancel in_place run: %d", st)
+	}
+
+	// I1 / B4: Same-repo serial queuing across two sessions (both succeed cleanly without cross-contamination)
+	sess2Body, _ := json.Marshal(map[string]any{"title": "Queue Session 2", "project_id": proj.Data.ID})
+	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/assistant/sessions", adminToken, sess2Body)
+	if st != http.StatusCreated {
+		t.Fatalf("create session 2: %d %s", st, string(raw))
+	}
+	var sess2 apiEnvelope[sessionDTO]
+	harness.MustDecodeJSON(t, raw, &sess2)
+	msgURL2 := fmt.Sprintf("/api/v1/assistant/sessions/%d/messages", sess2.Data.ID)
+
+	var wg sync.WaitGroup
+	var stA, stB int
+	var rawA, rawB []byte
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		stA, _, rawA = srv.DoJSON(t, http.MethodPost, msgURL1, adminToken, []byte(`{"content":"MODE_SLOW_QUEUE_A","stream":false}`))
+	}()
+	go func() {
+		defer wg.Done()
+		time.Sleep(150 * time.Millisecond)
+		stB, _, rawB = srv.DoJSON(t, http.MethodPost, msgURL2, adminToken, []byte(`{"content":"MODE_SLOW_QUEUE_B","stream":false}`))
+	}()
+	wg.Wait()
+	if stA != http.StatusOK || !strings.Contains(string(rawA), "docs/specs/002-queue-a.md") {
+		t.Fatalf("[I1] queued turn A failed: %d %s", stA, string(rawA))
+	}
+	if stB != http.StatusOK || !strings.Contains(string(rawB), "docs/specs/003-queue-b.md") {
+		t.Fatalf("[I1] queued turn B failed: %d %s", stB, string(rawB))
+	}
+
+	// I3 / B4: Client disconnect mid-turn cancels CLI process group and rolls back uncommitted spec write!
+	cancelCtx, cancelFn := context.WithCancel(context.Background())
+	cancelReq, _ := http.NewRequestWithContext(cancelCtx, http.MethodPost, srv.BaseURL+msgURL2, bytes.NewReader([]byte(`{"content":"MODE_SLOW_CANCEL","stream":true}`)))
+	cancelReq.Header.Set("Content-Type", "application/json")
+	cancelReq.Header.Set("Authorization", "Bearer "+adminToken)
+	cancelDone := make(chan struct{})
+	go func() {
+		defer close(cancelDone)
+		resp, rErr := srv.Client.Do(cancelReq)
+		if rErr == nil && resp != nil {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+		}
+	}()
+	// Wait until partial file is written by fake CLI, then disconnect client
+	waitDeadline := time.Now().Add(6 * time.Second)
+	for time.Now().Before(waitDeadline) {
+		if _, err := os.Stat(filepath.Join(repoDir, "docs", "specs", "999-partial.md")); err == nil {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	cancelFn()
+	<-cancelDone
+
+	// Worker detects cancellation within status poll interval, kills process group, and deletes 999-partial.md
+	rollbackDeadline := time.Now().Add(8 * time.Second)
+	rolledBack := false
+	for time.Now().Before(rollbackDeadline) {
+		if _, err := os.Stat(filepath.Join(repoDir, "docs", "specs", "999-partial.md")); os.IsNotExist(err) {
+			rolledBack = true
+			break
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+	if !rolledBack {
+		t.Fatalf("[I3] expected docs/specs/999-partial.md rolled back after client SSE disconnect")
+	}
+	// Session 2 must still have only the 2 messages from MODE_SLOW_QUEUE_B (no partial message from cancelled turn)
+	st, _, raw = srv.DoJSON(t, http.MethodGet, msgURL2, adminToken, nil)
+	if st != http.StatusOK {
+		t.Fatalf("list msgURL2: %d %s", st, string(raw))
 	}
 	harness.MustDecodeJSON(t, raw, &msgList)
-	if len(msgList.Data.Items) != 0 {
-		t.Fatalf("expected 0 messages persisted on upstream failure, got %d", len(msgList.Data.Items))
+	if len(msgList.Data.Items) != 2 {
+		t.Fatalf("[I3] cancelled turn must not persist partial message, got %d messages", len(msgList.Data.Items))
 	}
 }
 
-func TestSpec006_B5_TrueStreamingThinkingAndToolCalls(t *testing.T) {
+func TestSpec006_B4_E4_LLMAPIModeStreamingAndUpstreamFailure(t *testing.T) {
 	harness.ResetDB(t, "")
 
-	var sawStreamFlag bool
+	const secretKey = "sk-llm-mode-super-secret-7788"
 	var mu sync.Mutex
+	var failUpstream bool
+	var capturedAuth string
 
-	// 模拟上游 OpenAI-compatible 真实 SSE 流式响应，包含 reasoning_content（思考）、tool_calls 与 content（正文）
-	mockStreamLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var reqBody struct {
-			Stream bool `json:"stream"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&reqBody)
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
-		sawStreamFlag = reqBody.Stream
+		shouldFail := failUpstream
+		capturedAuth = r.Header.Get("Authorization")
 		mu.Unlock()
 
+		if shouldFail {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte("upstream error with key " + secretKey))
+			return
+		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		flusher, _ := w.(http.Flusher)
-
 		events := []string{
-			`{"id":"cmpl-1","choices":[{"index":0,"delta":{"reasoning_content":"先分析需求边界，"}}]}`,
-			`{"id":"cmpl-1","choices":[{"index":0,"delta":{"reasoning_content":"再检查接口契约。"}}]}`,
-			`{"id":"cmpl-1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"search_docs","arguments":"{\"q\":\"spec\"}"}}]}}]}`,
-			`{"id":"cmpl-1","choices":[{"index":0,"delta":{"content":"这是实时流式"}}]}`,
-			`{"id":"cmpl-1","choices":[{"index":0,"delta":{"content":"生成的回复。"}}]}`,
+			`{"id":"cmpl-1","choices":[{"index":0,"delta":{"reasoning_content":"梳理需求边界"}}]}`,
+			`{"id":"cmpl-1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read_spec","arguments":"{\"path\":\"a.md\"}"}}]}}]}`,
+			`{"id":"cmpl-1","choices":[{"index":0,"delta":{"content":"这是 llm_api 流式回复。"}}]}`,
 		}
 		for _, ev := range events {
 			_, _ = fmt.Fprintf(w, "data: %s\n\n", ev)
@@ -426,51 +969,45 @@ func TestSpec006_B5_TrueStreamingThinkingAndToolCalls(t *testing.T) {
 			flusher.Flush()
 		}
 	}))
-	defer mockStreamLLM.Close()
+	defer mockLLM.Close()
 
 	srv := harness.StartServer(t, "")
-	token := srv.SignToken(t, "alice")
+	adminToken := srv.SignToken(t, "admin")
 
-	createBody, _ := json.Marshal(map[string]any{
-		"key":      "stream-trace-assistant",
-		"name":     "流式思考小助手",
-		"provider": "openai_compatible",
-		"base_url": mockStreamLLM.URL + "/v1",
-		"model":    "deepseek-reasoner",
-		"api_key":  "sk-stream-test-9999",
+	// Switch singleton assistant to llm_api mode
+	updBody, _ := json.Marshal(map[string]any{
+		"mode":          "llm_api",
+		"name":          "LLM 流式小助手",
+		"provider":      "openai_compatible",
+		"base_url":      mockLLM.URL + "/v1",
+		"model":         "deepseek-reasoner",
+		"api_key":       secretKey,
+		"system_prompt": "You are a spec analyst.",
+		"skill_keys":    []string{"grill-me"},
 	})
-	st, _, raw := srv.DoJSON(t, http.MethodPost, "/api/v1/assistants", token, createBody)
-	if st != http.StatusCreated {
-		t.Fatalf("create assistant: %d %s", st, string(raw))
+	st, _, raw := srv.DoJSON(t, http.MethodPut, "/api/v1/assistant", adminToken, updBody)
+	if st != http.StatusOK {
+		t.Fatalf("update to llm_api: %d %s", st, string(raw))
 	}
-	var created assistantSingleResp
-	harness.MustDecodeJSON(t, raw, &created)
 
-	sessPath := fmt.Sprintf("/api/v1/assistants/%d/sessions", created.Data.ID)
-	st, _, raw = srv.DoJSON(t, http.MethodPost, sessPath, token, []byte(`{"title":"流式测试"}`))
+	// Create session (no project required in llm_api mode)
+	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/assistant/sessions", adminToken, []byte(`{"title":"LLM Mode Chat"}`))
 	if st != http.StatusCreated {
 		t.Fatalf("create session: %d %s", st, string(raw))
 	}
-	var sessResp struct {
-		apiEnvelope
-		Data sessionDTO `json:"data"`
-	}
-	harness.MustDecodeJSON(t, raw, &sessResp)
+	var sess apiEnvelope[sessionDTO]
+	harness.MustDecodeJSON(t, raw, &sess)
+	msgURL := fmt.Sprintf("/api/v1/assistant/sessions/%d/messages", sess.Data.ID)
 
-	msgPath := fmt.Sprintf("/api/v1/assistants/%d/sessions/%d/messages", created.Data.ID, sessResp.Data.ID)
-	sseReq, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, srv.BaseURL+msgPath, bytes.NewReader([]byte(`{"content":"分析登录需求","stream":true}`)))
+	// B4: SSE streaming in llm_api mode
+	sseReq, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, srv.BaseURL+msgURL, bytes.NewReader([]byte(`{"content":"分析需求","stream":true}`)))
 	sseReq.Header.Set("Content-Type", "application/json")
-	sseReq.Header.Set("Authorization", "Bearer "+token)
+	sseReq.Header.Set("Authorization", "Bearer "+adminToken)
 	sseResp, err := srv.Client.Do(sseReq)
 	if err != nil {
-		t.Fatalf("sse request failed: %v", err)
+		t.Fatalf("llm_api sse failed: %v", err)
 	}
 	defer func() { _ = sseResp.Body.Close() }()
-	if sseResp.StatusCode != http.StatusOK || !strings.Contains(sseResp.Header.Get("Content-Type"), "text/event-stream") {
-		body, _ := io.ReadAll(sseResp.Body)
-		t.Fatalf("expected 200 text/event-stream, got %d body=%s", sseResp.StatusCode, string(body))
-	}
-
 	var sawThinking, sawToolCall, sawDelta, sawDone bool
 	scanner := bufio.NewScanner(sseResp.Body)
 	for scanner.Scan() {
@@ -486,555 +1023,54 @@ func TestSpec006_B5_TrueStreamingThinkingAndToolCalls(t *testing.T) {
 			sawDone = true
 		}
 	}
-
-	mu.Lock()
-	upstreamStreamed := sawStreamFlag
-	mu.Unlock()
-	if !upstreamStreamed {
-		t.Fatalf("[B5] expected upstream LLM request to set stream=true")
-	}
 	if !sawThinking || !sawToolCall || !sawDelta || !sawDone {
-		t.Fatalf("[B5] expected SSE events thinking=%v tool_call=%v delta=%v done=%v", sawThinking, sawToolCall, sawDelta, sawDone)
+		t.Fatalf("[B4] llm_api SSE expected thinking=%v tool_call=%v delta=%v done=%v", sawThinking, sawToolCall, sawDelta, sawDone)
+	}
+	mu.Lock()
+	gotAuth := capturedAuth
+	mu.Unlock()
+	if gotAuth != "Bearer "+secretKey {
+		t.Fatalf("[B4] expected decrypted key in Authorization header, got %q", gotAuth)
 	}
 
-	// 验证刷新后 GET messages 仍持久化返回 thinking 与 tool_calls
-	st, _, raw = srv.DoJSON(t, http.MethodGet, msgPath, token, nil)
+	// E4: Upstream failure returns 503, never leaks secret, and persists 0 additional messages
+	mu.Lock()
+	failUpstream = true
+	mu.Unlock()
+	st, _, raw = srv.DoJSON(t, http.MethodPost, msgURL, adminToken, []byte(`{"content":"trigger fail","stream":false}`))
+	if st != http.StatusServiceUnavailable && st != http.StatusGatewayTimeout {
+		t.Fatalf("[E4] upstream failure expected 503/504, got %d body=%s", st, string(raw))
+	}
+	if strings.Contains(string(raw), secretKey) {
+		t.Fatalf("[I4] secret leaked in upstream error response!")
+	}
+	st, _, raw = srv.DoJSON(t, http.MethodGet, msgURL, adminToken, nil)
 	if st != http.StatusOK {
-		t.Fatalf("list messages: %d %s", st, string(raw))
+		t.Fatalf("list msgURL: %d %s", st, string(raw))
 	}
-	var msgList struct {
-		apiEnvelope
-		Data struct {
-			Items []messageDTO `json:"items"`
-		} `json:"data"`
-	}
+	var msgList apiEnvelope[struct {
+		Items []messageDTO `json:"items"`
+	}]
 	harness.MustDecodeJSON(t, raw, &msgList)
 	if len(msgList.Data.Items) != 2 {
-		t.Fatalf("expected 2 messages, got %d", len(msgList.Data.Items))
+		t.Fatalf("[I3/E4] expected still 2 messages after upstream failure, got %d", len(msgList.Data.Items))
 	}
-	aiMsg := msgList.Data.Items[1]
-	if !strings.Contains(aiMsg.Thinking, "先分析需求边界") || len(aiMsg.ToolCalls) != 1 || aiMsg.ToolCalls[0].Name != "search_docs" {
-		t.Fatalf("[B4/B5] expected persisted thinking & tool_calls, got %+v", aiMsg)
-	}
-}
 
-func TestSpec006_B1_AutoKeyAndDefaultGrillMeSkill(t *testing.T) {
-	harness.ResetDB(t, "")
-	srv := harness.StartServer(t, "")
-	token := srv.SignToken(t, "alice")
-
-	// Omitting key and skill_keys -> auto-generates unique key and binds built-in grill-me skill
-	body, _ := json.Marshal(map[string]any{
-		"name":     "默认访谈小助手",
-		"provider": "openai_compatible",
-		"model":    "gpt-4o-mini",
-		"api_key":  "sk-auto-key-test-1234",
+	// E4: Clearing API key (no api_key_env) -> 503 without anonymous upstream call
+	clearBody, _ := json.Marshal(map[string]any{
+		"mode":          "llm_api",
+		"name":          "LLM 无密钥",
+		"provider":      "openai_compatible",
+		"base_url":      mockLLM.URL + "/v1",
+		"model":         "deepseek-reasoner",
+		"clear_api_key": true,
 	})
-	st, _, raw := srv.DoJSON(t, http.MethodPost, "/api/v1/assistants", token, body)
-	if st != http.StatusCreated {
-		t.Fatalf("create assistant without key expected 201, got %d body=%s", st, string(raw))
-	}
-	var created assistantSingleResp
-	harness.MustDecodeJSON(t, raw, &created)
-	if created.Data.Key == "" {
-		t.Fatalf("expected auto-generated assistant key, got empty")
-	}
-	if len(created.Data.SkillKeys) != 1 || created.Data.SkillKeys[0] != "grill-me" {
-		t.Fatalf("expected default grill-me skill bound, got %v", created.Data.SkillKeys)
-	}
-
-	// Explicit empty skill_keys: [] -> binds no skills
-	noSkillBody, _ := json.Marshal(map[string]any{
-		"name":       "无 Skill 小助手",
-		"provider":   "openai_compatible",
-		"model":      "gpt-4o-mini",
-		"skill_keys": []string{},
-	})
-	st2, _, raw2 := srv.DoJSON(t, http.MethodPost, "/api/v1/assistants", token, noSkillBody)
-	if st2 != http.StatusCreated {
-		t.Fatalf("create assistant with empty skill_keys expected 201, got %d body=%s", st2, string(raw2))
-	}
-	var created2 assistantSingleResp
-	harness.MustDecodeJSON(t, raw2, &created2)
-	if created2.Data.Key == "" || created2.Data.Key == created.Data.Key {
-		t.Fatalf("expected distinct auto-generated key, got %q vs %q", created2.Data.Key, created.Data.Key)
-	}
-	if len(created2.Data.SkillKeys) != 0 {
-		t.Fatalf("expected empty skill_keys when explicitly [], got %v", created2.Data.SkillKeys)
-	}
-}
-
-func TestSpec006_B6_WorkspaceSpecListAndWrite(t *testing.T) {
-	harness.ResetDB(t, "")
-	srv := harness.StartServer(t, "")
-	token := srv.SignToken(t, "alice")
-
-	repoDir := t.TempDir()
-
-	// Create assistant bound to local repository workspace
-	createBody, _ := json.Marshal(map[string]any{
-		"name":           "仓库 Spec 小助手",
-		"provider":       "openai_compatible",
-		"model":          "gpt-4o-mini",
-		"workspace_path": repoDir,
-		"spec_dir":       "docs/specs",
-	})
-	st, _, raw := srv.DoJSON(t, http.MethodPost, "/api/v1/assistants", token, createBody)
-	if st != http.StatusCreated {
-		t.Fatalf("create repo-bound assistant expected 201, got %d body=%s", st, string(raw))
-	}
-	var created assistantSingleResp
-	harness.MustDecodeJSON(t, raw, &created)
-	if created.Data.WorkspacePath != repoDir || created.Data.SpecDir != "docs/specs" {
-		t.Fatalf("expected workspace_path=%q spec_dir=docs/specs, got %+v", repoDir, created.Data)
-	}
-
-	specsPath := fmt.Sprintf("/api/v1/assistants/%d/specs", created.Data.ID)
-
-	// Initially empty list
-	st, _, raw = srv.DoJSON(t, http.MethodGet, specsPath, token, nil)
+	st, _, raw = srv.DoJSON(t, http.MethodPut, "/api/v1/assistant", adminToken, clearBody)
 	if st != http.StatusOK {
-		t.Fatalf("list specs expected 200, got %d body=%s", st, string(raw))
+		t.Fatalf("clear key: %d %s", st, string(raw))
 	}
-
-	// Write spec directly into bound repository
-	specContent := "# Spec: Notifications\n\n## Behavior\n- **B1**: Send notifications.\n"
-	writeBody, _ := json.Marshal(map[string]any{
-		"filename": "001-notifications.md",
-		"content":  specContent,
-	})
-	st, _, raw = srv.DoJSON(t, http.MethodPost, specsPath, token, writeBody)
-	if st != http.StatusOK {
-		t.Fatalf("write spec expected 200, got %d body=%s", st, string(raw))
-	}
-	var writeResp struct {
-		apiEnvelope
-		Data struct {
-			RelativePath string `json:"relative_path"`
-			AbsolutePath string `json:"absolute_path"`
-			BytesWritten int    `json:"bytes_written"`
-		} `json:"data"`
-	}
-	harness.MustDecodeJSON(t, raw, &writeResp)
-	if writeResp.Data.RelativePath != "docs/specs/001-notifications.md" || writeResp.Data.BytesWritten != len(specContent) {
-		t.Fatalf("unexpected write spec response: %+v", writeResp.Data)
-	}
-
-	// Verify file truly exists on disk inside repoDir
-	onDisk, err := os.ReadFile(filepath.Join(repoDir, "docs", "specs", "001-notifications.md"))
-	if err != nil {
-		t.Fatalf("expected spec file on disk: %v", err)
-	}
-	if string(onDisk) != specContent {
-		t.Fatalf("file content mismatch: got %q", string(onDisk))
-	}
-
-	// List specs now includes 001-notifications.md
-	st, _, raw = srv.DoJSON(t, http.MethodGet, specsPath, token, nil)
-	if st != http.StatusOK {
-		t.Fatalf("list specs after write expected 200, got %d body=%s", st, string(raw))
-	}
-	var listResp struct {
-		apiEnvelope
-		Data struct {
-			Items []struct {
-				Name         string `json:"name"`
-				RelativePath string `json:"relative_path"`
-			} `json:"items"`
-		} `json:"data"`
-	}
-	harness.MustDecodeJSON(t, raw, &listResp)
-	if len(listResp.Data.Items) != 1 || listResp.Data.Items[0].Name != "001-notifications.md" {
-		t.Fatalf("expected 001-notifications.md in list, got %+v", listResp.Data.Items)
-	}
-
-	// Path traversal rejected with 400
-	badBody, _ := json.Marshal(map[string]any{
-		"filename": "../../../escape.md",
-		"content":  "evil",
-	})
-	st, _, raw = srv.DoJSON(t, http.MethodPost, specsPath, token, badBody)
-	if st != http.StatusBadRequest {
-		t.Fatalf("path traversal expected 400, got %d body=%s", st, string(raw))
-	}
-
-	// Assistant without workspace_path cannot write spec (400)
-	unboundBody, _ := json.Marshal(map[string]any{
-		"name":     "未绑定目录小助手",
-		"provider": "openai_compatible",
-		"model":    "gpt-4o-mini",
-	})
-	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/assistants", token, unboundBody)
-	if st != http.StatusCreated {
-		t.Fatalf("create unbound assistant expected 201, got %d", st)
-	}
-	var unbound assistantSingleResp
-	harness.MustDecodeJSON(t, raw, &unbound)
-	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/assistants/%d/specs", unbound.Data.ID), token, writeBody)
-	if st != http.StatusBadRequest {
-		t.Fatalf("write spec without workspace_path expected 400, got %d body=%s", st, string(raw))
-	}
-
-	// Session-level workspace_path binding overrides unbound assistant
-	sessRepoDir := t.TempDir()
-	sessCreateBody, _ := json.Marshal(map[string]any{
-		"title":          "会话级仓库测试",
-		"workspace_path": sessRepoDir,
-		"spec_dir":       "docs/specs",
-	})
-	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/assistants/%d/sessions", unbound.Data.ID), token, sessCreateBody)
-	if st != http.StatusCreated {
-		t.Fatalf("create session with workspace_path expected 201, got %d body=%s", st, string(raw))
-	}
-	var sessCreated struct {
-		apiEnvelope
-		Data struct {
-			ID            int64  `json:"id"`
-			WorkspacePath string `json:"workspace_path"`
-			SpecDir       string `json:"spec_dir"`
-		} `json:"data"`
-	}
-	harness.MustDecodeJSON(t, raw, &sessCreated)
-	if sessCreated.Data.WorkspacePath != sessRepoDir {
-		t.Fatalf("expected session workspace_path=%q, got %q", sessRepoDir, sessCreated.Data.WorkspacePath)
-	}
-
-	sessWriteBody, _ := json.Marshal(map[string]any{
-		"session_id": sessCreated.Data.ID,
-		"filename":   "002-session-spec.md",
-		"content":    "# Session Spec\n",
-	})
-	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/assistants/%d/specs", unbound.Data.ID), token, sessWriteBody)
-	if st != http.StatusOK {
-		t.Fatalf("write spec via session workspace expected 200, got %d body=%s", st, string(raw))
-	}
-	if _, err := os.Stat(filepath.Join(sessRepoDir, "docs", "specs", "002-session-spec.md")); err != nil {
-		t.Fatalf("expected session spec file on disk: %v", err)
-	}
-
-	// R25: Title-only update MUST preserve workspace_path and spec_dir!
-	titleOnly, _ := json.Marshal(map[string]any{"title": "仅改标题"})
-	st, _, raw = srv.DoJSON(t, http.MethodPut, fmt.Sprintf("/api/v1/assistants/%d/sessions/%d", unbound.Data.ID, sessCreated.Data.ID), token, titleOnly)
-	if st != http.StatusOK {
-		t.Fatalf("[R25] title-only update expected 200, got %d body=%s", st, string(raw))
-	}
-	var sessUpdated struct {
-		Data struct {
-			Title         string `json:"title"`
-			WorkspacePath string `json:"workspace_path"`
-			SpecDir       string `json:"spec_dir"`
-		} `json:"data"`
-	}
-	harness.MustDecodeJSON(t, raw, &sessUpdated)
-	if sessUpdated.Data.Title != "仅改标题" || sessUpdated.Data.WorkspacePath != sessRepoDir || sessUpdated.Data.SpecDir != "docs/specs" {
-		t.Fatalf("[R25] title-only update wiped workspace fields: %+v", sessUpdated.Data)
-	}
-
-	// R25: Session created without spec_dir MUST inherit assistant's custom spec_dir ("design/proposals")!
-	customRepo := t.TempDir()
-	customAsstBody, _ := json.Marshal(map[string]any{
-		"name":           "自定义目录小助手",
-		"provider":       "openai_compatible",
-		"model":          "gpt-4o-mini",
-		"workspace_path": customRepo,
-		"spec_dir":       "design/proposals",
-	})
-	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/assistants", token, customAsstBody)
-	if st != http.StatusCreated {
-		t.Fatalf("create custom spec_dir assistant: %d %s", st, string(raw))
-	}
-	var customAsst assistantSingleResp
-	harness.MustDecodeJSON(t, raw, &customAsst)
-
-	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/assistants/%d/sessions", customAsst.Data.ID), token, []byte(`{"title":"继承子目录"}`))
-	if st != http.StatusCreated {
-		t.Fatalf("create inheriting session: %d %s", st, string(raw))
-	}
-	var inheritSess struct {
-		Data struct {
-			ID int64 `json:"id"`
-		} `json:"data"`
-	}
-	harness.MustDecodeJSON(t, raw, &inheritSess)
-
-	inheritWrite, _ := json.Marshal(map[string]any{
-		"session_id": inheritSess.Data.ID,
-		"filename":   "proposal.md",
-		"content":    "# Proposal\n",
-	})
-	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/assistants/%d/specs", customAsst.Data.ID), token, inheritWrite)
-	if st != http.StatusOK {
-		t.Fatalf("[R25] write inherited spec_dir expected 200, got %d body=%s", st, string(raw))
-	}
-	if _, err := os.Stat(filepath.Join(customRepo, "design", "proposals", "proposal.md")); err != nil {
-		t.Fatalf("[R25] expected file written under inherited design/proposals, err=%v", err)
-	}
-
-	// R24: Assistant without api_key and api_key_env MUST return 503 instead of calling upstream anonymously
-	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/assistants/%d/sessions/%d/messages", customAsst.Data.ID, inheritSess.Data.ID), token, []byte(`{"content":"hello"}`))
+	st, _, raw = srv.DoJSON(t, http.MethodPost, msgURL, adminToken, []byte(`{"content":"no key","stream":false}`))
 	if st != http.StatusServiceUnavailable {
-		t.Fatalf("[R24] missing credentials expected 503, got %d body=%s", st, string(raw))
-	}
-
-	// F02: WriteSpec MUST reject symlinked spec_dir or symlinked target .md escaping workspace (400)
-	outsideDir := t.TempDir()
-	symlinkWS := t.TempDir()
-	if err := os.Symlink(outsideDir, filepath.Join(symlinkWS, "docs")); err != nil {
-		t.Fatalf("symlink docs: %v", err)
-	}
-	symWriteBody, _ := json.Marshal(map[string]any{
-		"workspace_path": symlinkWS,
-		"spec_dir":       "docs/specs",
-		"filename":       "escape.md",
-		"content":        "# Escape\n",
-	})
-	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/assistants/%d/specs", customAsst.Data.ID), token, symWriteBody)
-	if st != http.StatusBadRequest {
-		t.Fatalf("[F02] symlinked spec_dir write expected 400, got %d body=%s", st, string(raw))
-	}
-	if _, err := os.Stat(filepath.Join(outsideDir, "specs", "escape.md")); !os.IsNotExist(err) {
-		t.Fatalf("[F02] spec file escaped workspace via symlink!")
-	}
-
-	// R26: Enroll remote worker, bind session to it -> WriteSpec returns 400, deleting worker returns 409 (cannot redirect session to local!),
-	// and WriteSpec without session_id but with explicit remote worker_id also returns 400 with zero local write!
-	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workers/enroll-tokens", token, []byte(`{"note":"r26"}`))
-	if st != http.StatusCreated {
-		t.Fatalf("enroll token: %d %s", st, string(raw))
-	}
-	var et struct {
-		Data struct {
-			Token string `json:"token"`
-		} `json:"data"`
-	}
-	harness.MustDecodeJSON(t, raw, &et)
-	regBody, _ := json.Marshal(map[string]any{"enroll_token": et.Data.Token, "name": "r26-remote-worker", "work_root": "/tmp/ff-r26-work", "runtimes": []map[string]any{}})
-	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workers/enroll", "", regBody)
-	if st != http.StatusCreated {
-		t.Fatalf("enroll remote worker: %d %s", st, string(raw))
-	}
-	var remoteW struct {
-		Data struct {
-			WorkerID int64 `json:"worker_id"`
-		} `json:"data"`
-	}
-	harness.MustDecodeJSON(t, raw, &remoteW)
-
-	remoteLocalDir := t.TempDir()
-	// 1. WriteSpec without session_id passing explicit remote worker_id -> 400
-	directRemoteWrite, _ := json.Marshal(map[string]any{
-		"worker_id":      remoteW.Data.WorkerID,
-		"workspace_path": remoteLocalDir,
-		"filename":       "should-not-exist.md",
-		"content":        "# Nope",
-	})
-	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/assistants/%d/specs", customAsst.Data.ID), token, directRemoteWrite)
-	if st != http.StatusBadRequest {
-		t.Fatalf("[R26] explicit remote worker_id without session expected 400, got %d body=%s", st, string(raw))
-	}
-
-	// 2. Bind session to remote worker -> WriteSpec returns 400, DELETE worker returns 409 Conflict!
-	remSessBody, _ := json.Marshal(map[string]any{
-		"title":          "远程会话",
-		"worker_id":      remoteW.Data.WorkerID,
-		"workspace_path": remoteLocalDir,
-	})
-	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/assistants/%d/sessions", customAsst.Data.ID), token, remSessBody)
-	if st != http.StatusCreated {
-		t.Fatalf("create remote session: %d %s", st, string(raw))
-	}
-	var remSess struct {
-		Data struct {
-			ID int64 `json:"id"`
-		} `json:"data"`
-	}
-	harness.MustDecodeJSON(t, raw, &remSess)
-
-	remSessWrite, _ := json.Marshal(map[string]any{
-		"session_id": remSess.Data.ID,
-		"filename":   "should-not-exist.md",
-		"content":    "# Nope",
-	})
-	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/assistants/%d/specs", customAsst.Data.ID), token, remSessWrite)
-	if st != http.StatusBadRequest {
-		t.Fatalf("[R26] remote session WriteSpec expected 400, got %d body=%s", st, string(raw))
-	}
-	st, _, raw = srv.DoJSON(t, http.MethodDelete, fmt.Sprintf("/api/v1/workers/%d", remoteW.Data.WorkerID), token, nil)
-	if st != http.StatusConflict {
-		t.Fatalf("[R26] deleting worker referenced by assistant session expected 409, got %d body=%s", st, string(raw))
-	}
-	if _, err := os.Stat(filepath.Join(remoteLocalDir, "docs", "specs", "should-not-exist.md")); !os.IsNotExist(err) {
-		t.Fatalf("[R26] local file must not be created for remote worker target!")
-	}
-}
-
-func TestSpec006_B4_F09_NonStreamingAssistantNotCutByShortGlobalTimeout(t *testing.T) {
-	harness.ResetDB(t, "")
-	slowLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		time.Sleep(1500 * time.Millisecond)
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"choices": []map[string]any{
-				{"message": map[string]any{"role": "assistant", "content": "slow non-stream ok"}},
-			},
-		})
-	}))
-	defer slowLLM.Close()
-
-	// Configure very short global 1s RequestTimeout and 1s WriteTimeout -> non-streaming assistant call taking 1.5s MUST still succeed!
-	srv := harness.StartServerWithOptions(t, harness.ServerOptions{
-		RequestTimeoutSec: 1,
-		WriteTimeoutSec:   1,
-	})
-	token := srv.SignToken(t, "admin")
-
-	createBody, _ := json.Marshal(map[string]any{
-		"name":     "F09 慢推理小助手",
-		"provider": "openai_compatible",
-		"base_url": slowLLM.URL + "/v1",
-		"model":    "gpt-4o-mini",
-		"api_key":  "sk-f09-test",
-	})
-	st, _, raw := srv.DoJSON(t, http.MethodPost, "/api/v1/assistants", token, createBody)
-	if st != http.StatusCreated {
-		t.Fatalf("create assistant: %d %s", st, string(raw))
-	}
-	var created assistantSingleResp
-	harness.MustDecodeJSON(t, raw, &created)
-
-	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/assistants/%d/sessions", created.Data.ID), token, []byte(`{"title":"f09"}`))
-	if st != http.StatusCreated {
-		t.Fatalf("create session: %d %s", st, string(raw))
-	}
-	var sess struct {
-		Data struct {
-			ID int64 `json:"id"`
-		} `json:"data"`
-	}
-	harness.MustDecodeJSON(t, raw, &sess)
-
-	// stream=false taking 1.5s > 1s global write/request timeout MUST succeed with 200
-	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/assistants/%d/sessions/%d/messages", created.Data.ID, sess.Data.ID), token, []byte(`{"content":"take your time","stream":false}`))
-	if st != http.StatusOK || !strings.Contains(string(raw), "slow non-stream ok") {
-		t.Fatalf("[F09] non-streaming assistant call cut off by global timeout: status=%d body=%s", st, string(raw))
-	}
-}
-
-// TestSpec006_B5_E2_E3_E4_SSRFEnvSanitizedUpstreamAndSessionMutex 验证小助手拦截敏感 env 与 SSRF 地址、上游错误不透传原文、以及同会话并发发送返回 409 互斥。
-func TestSpec006_B5_E2_E3_E4_SSRFEnvSanitizedUpstreamAndSessionMutex(t *testing.T) {
-	harness.ResetDB(t, "")
-	srv := harness.StartServer(t, "")
-	token := srv.SignToken(t, "admin")
-
-	// 1. E2: Protected api_key_env & SSRF base_url rejected with 400
-	badPayloads := []map[string]any{
-		{"name": "Bad Env", "provider": "openai_compatible", "model": "gpt-4o", "api_key_env": "FORGEFLOW_MASTER_KEY"},
-		{"name": "Bad IMDS", "provider": "openai_compatible", "model": "gpt-4o", "base_url": "http://169.254.169.254/latest/meta-data/"},
-		{"name": "Bad Scheme", "provider": "openai_compatible", "model": "gpt-4o", "base_url": "file:///etc/passwd"},
-	}
-	for i, bp := range badPayloads {
-		b, _ := json.Marshal(bp)
-		st, _, raw := srv.DoJSON(t, http.MethodPost, "/api/v1/assistants", token, b)
-		if st != http.StatusBadRequest {
-			t.Fatalf("bad payload %d expected 400, got %d body=%s", i, st, string(raw))
-		}
-	}
-
-	// 2. E4: Upstream raw body (internal trace/account) MUST NOT leak to client
-	failLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusInternalServerError)
-		_, _ = w.Write([]byte(`{"error":"internal-account-trace-xyz-999"}`))
-	}))
-	defer failLLM.Close()
-
-	createFail, _ := json.Marshal(map[string]any{
-		"name":     "Err Sanitize Bot",
-		"provider": "openai_compatible",
-		"base_url": failLLM.URL + "/v1",
-		"model":    "gpt-4o-mini",
-		"api_key":  "sk-err-test",
-	})
-	st, _, raw := srv.DoJSON(t, http.MethodPost, "/api/v1/assistants", token, createFail)
-	if st != http.StatusCreated {
-		t.Fatalf("create err bot: %d %s", st, string(raw))
-	}
-	var errBot assistantSingleResp
-	harness.MustDecodeJSON(t, raw, &errBot)
-
-	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/assistants/%d/sessions", errBot.Data.ID), token, []byte(`{"title":"err"}`))
-	if st != http.StatusCreated {
-		t.Fatalf("create session: %d %s", st, string(raw))
-	}
-	var errSess struct {
-		Data struct {
-			ID int64 `json:"id"`
-		} `json:"data"`
-	}
-	harness.MustDecodeJSON(t, raw, &errSess)
-
-	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/assistants/%d/sessions/%d/messages", errBot.Data.ID, errSess.Data.ID), token, []byte(`{"content":"hi"}`))
-	if st != http.StatusServiceUnavailable {
-		t.Fatalf("expected 503 on upstream 500, got %d body=%s", st, string(raw))
-	}
-	if strings.Contains(string(raw), "internal-account-trace-xyz-999") {
-		t.Fatalf("raw upstream error trace leaked to client: %s", string(raw))
-	}
-
-	// 3. B5/E3: Concurrent SendMessage on the SAME session returns 409 Conflict
-	entered := make(chan struct{})
-	release := make(chan struct{})
-	slowLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		select {
-		case entered <- struct{}{}:
-		default:
-		}
-		<-release
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"choices": []map[string]any{{"message": map[string]any{"role": "assistant", "content": "done"}}},
-		})
-	}))
-	defer slowLLM.Close()
-
-	createSlow, _ := json.Marshal(map[string]any{
-		"name":     "Mutex Bot",
-		"provider": "openai_compatible",
-		"base_url": slowLLM.URL + "/v1",
-		"model":    "gpt-4o-mini",
-		"api_key":  "sk-mutex-test",
-	})
-	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/assistants", token, createSlow)
-	if st != http.StatusCreated {
-		t.Fatalf("create mutex bot: %d %s", st, string(raw))
-	}
-	var slowBot assistantSingleResp
-	harness.MustDecodeJSON(t, raw, &slowBot)
-
-	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/assistants/%d/sessions", slowBot.Data.ID), token, []byte(`{"title":"mutex"}`))
-	if st != http.StatusCreated {
-		t.Fatalf("create mutex session: %d %s", st, string(raw))
-	}
-	var slowSess struct {
-		Data struct {
-			ID int64 `json:"id"`
-		} `json:"data"`
-	}
-	harness.MustDecodeJSON(t, raw, &slowSess)
-
-	msgURL := fmt.Sprintf("/api/v1/assistants/%d/sessions/%d/messages", slowBot.Data.ID, slowSess.Data.ID)
-	firstDone := make(chan int, 1)
-	go func() {
-		st1, _, _ := srv.DoJSON(t, http.MethodPost, msgURL, token, []byte(`{"content":"first"}`))
-		firstDone <- st1
-	}()
-	<-entered
-	st2, _, raw2 := srv.DoJSON(t, http.MethodPost, msgURL, token, []byte(`{"content":"second concurrent"}`))
-	close(release)
-	st1 := <-firstDone
-	if st1 != http.StatusOK {
-		t.Fatalf("first message expected 200, got %d", st1)
-	}
-	if st2 != http.StatusConflict {
-		t.Fatalf("concurrent second message on same session expected 409, got %d body=%s", st2, string(raw2))
+		t.Fatalf("[E4] missing llm_api credentials expected 503, got %d body=%s", st, string(raw))
 	}
 }

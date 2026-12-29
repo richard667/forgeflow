@@ -113,7 +113,11 @@ func (r *Runner) executeAndReportControlTask(parentCtx context.Context, task *Co
 	}()
 	go func() {
 		defer leaseWG.Done()
-		ticker := time.NewTicker(25 * time.Second)
+		pollEvery := 25 * time.Second
+		if task.Kind == "assistant_turn" {
+			pollEvery = 1500 * time.Millisecond
+		}
+		ticker := time.NewTicker(pollEvery)
 		defer ticker.Stop()
 		for {
 			select {
@@ -227,6 +231,8 @@ func (r *Runner) ExecuteControlTask(ctx context.Context, task *ControlTaskPayloa
 		return r.handleGitDiscard(ctx, task.Payload)
 	case "worktree_reset":
 		return r.handleWorktreeReset(ctx, task.Payload)
+	case "assistant_turn":
+		return r.handleAssistantTurn(ctx, task.ID, task.Payload)
 	default:
 		return controlFail("invalid_param", fmt.Sprintf("unsupported control task kind: %q", task.Kind))
 	}

@@ -1,7 +1,7 @@
 # Spec: 单实例仓库级 Spec 需求小助手与成员隔离会话契约
 
 ## Status
-Partially implemented (待按 RFC 002/004 落地)
+Implemented
 
 ## Scope
 本 spec 定义 forgeflow 平台内置的**全局单实例「Spec 需求小助手」**（`/api/v1/assistant`）与**按团队成员隔离的多会话仓库级对话**（`/api/v1/assistant/sessions*`）可观察契约，覆盖：

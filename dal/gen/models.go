@@ -30,55 +30,50 @@ type AgentSkill struct {
 	Position int32
 }
 
-type Assistant struct {
-	ID              int64
-	Key             string
+type AssistantConfig struct {
+	ID              int16
+	Mode            string
 	Name            string
-	Description     string
+	CliType         string
+	ExtraArgs       []byte
 	Provider        string
-	Model           string
 	BaseUrl         string
+	Model           string
 	ApiKeyEncrypted string
 	ApiKeyMasked    string
 	ApiKeyEnv       string
+	SystemPrompt    string
 	Temperature     *float64
 	MaxTokens       *int32
-	SystemPrompt    string
-	CreatedBy       string
-	CreatedAt       time.Time
 	UpdatedAt       time.Time
-	WorkspacePath   string
-	SpecDir         string
+}
+
+type AssistantConfigSkill struct {
+	ConfigID int16
+	SkillID  int64
+	Position int32
 }
 
 type AssistantMessage struct {
-	ID        int64
-	SessionID int64
-	Role      string
-	Content   string
-	CreatedAt time.Time
-	Thinking  string
-	ToolCalls []byte
+	ID           int64
+	SessionID    int64
+	Role         string
+	Content      string
+	Thinking     string
+	ToolCalls    []byte
+	WrittenSpecs []byte
+	CreatedAt    time.Time
 }
 
 type AssistantSession struct {
-	ID            int64
-	AssistantID   int64
-	Title         string
-	CreatedBy     string
-	CreatedAt     time.Time
-	UpdatedAt     time.Time
-	WorkerID      *int64
-	WorkspacePath string
-	SpecDir       string
-	ProjectID     *int64
-	CliSessionID  string
-}
-
-type AssistantSkill struct {
-	AssistantID int64
-	SkillID     int64
-	Position    int32
+	ID           int64
+	OwnerUserID  int64
+	ProjectID    *int64
+	SpecDir      string
+	Title        string
+	CliSessionID string
+	CreatedAt    time.Time
+	UpdatedAt    time.Time
 }
 
 type LegacyLlmAgent struct {

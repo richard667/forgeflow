@@ -1,6 +1,6 @@
 import { FolderGit2, Pencil, Play, Plus, RefreshCw, Search, Sparkles } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { useNavigate, useSearchParams } from 'react-router-dom'
 import { api, ApiError } from '../api/client'
 import { Pagination } from '../components/Pagination'
 import { StatusBadge } from '../components/StatusBadge'
@@ -10,6 +10,9 @@ import { buildAIDevWorkflowTemplate } from '../utils/graph'
 
 export function WorkflowListPage() {
   const navigate = useNavigate()
+  const [searchParams, setSearchParams] = useSearchParams()
+  const prefillProjectId = searchParams.get('project_id') ? Number(searchParams.get('project_id')) : null
+  const prefillSpecPath = searchParams.get('spec_path') || ''
   const [items, setItems] = useState<WorkflowDTO[]>([])
   const [projects, setProjects] = useState<ProjectDTO[]>([])
   const [agents, setAgents] = useState<AgentDTO[]>([])
@@ -192,6 +195,25 @@ export function WorkflowListPage() {
         </button>
       </div>
 
+      {prefillSpecPath && (
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-teal-200 bg-teal-50 px-4 py-2.5 text-xs text-teal-900">
+          <span>
+            已从需求小助手带入 Spec：<span className="font-mono font-semibold">{prefillSpecPath}</span>
+            {prefillProjectId && projectMap.get(prefillProjectId)
+              ? ` · 项目：${projectMap.get(prefillProjectId)!.name}`
+              : ''}
+            （点击下方任意已发布工作流的「运行」将自动预填）
+          </span>
+          <button
+            type="button"
+            onClick={() => setSearchParams({})}
+            className="text-teal-700 underline hover:text-teal-900"
+          >
+            清除预填
+          </button>
+        </div>
+      )}
+
       {error && (
         <div className="mb-4 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700">{error}</div>
       )}
@@ -363,6 +385,8 @@ export function WorkflowListPage() {
         open={Boolean(triggerWorkflow)}
         workflow={triggerWorkflow}
         projects={projects}
+        initialProjectId={prefillProjectId}
+        initialSpecPath={prefillSpecPath}
         onClose={() => setTriggerWorkflow(null)}
         onTriggered={(runId) => {
           setTriggerWorkflow(null)

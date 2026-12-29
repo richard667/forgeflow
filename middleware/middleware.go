@@ -71,7 +71,7 @@ func Timeout(d time.Duration) gin.HandlerFunc {
 		effective := d
 		p := c.Request.URL.Path
 		isAssistantChat := c.Request.Method == http.MethodPost &&
-			strings.HasPrefix(p, "/api/v1/assistants/") &&
+			strings.HasPrefix(p, "/api/v1/assistant/sessions/") &&
 			strings.HasSuffix(p, "/messages")
 		isGitControlOp := strings.HasPrefix(p, "/api/v1/runs/") &&
 			(strings.HasSuffix(p, "/diff") ||

@@ -83,7 +83,7 @@ func (e *UpstreamError) Error() string {
 	return e.Message
 }
 
-// Client 定义统一 LLM 推理客户端接口（支持 openai_compatible / anthropic / huggingface）。
+// Client 定义统一 LLM 推理客户端接口（仅支持 openai_compatible / anthropic，Spec 006 B2）。
 type Client interface {
 	Chat(ctx context.Context, req Request) (Response, error)
 	ChatStream(ctx context.Context, req Request, onEvent func(StreamEvent)) (Response, error)
@@ -164,15 +164,6 @@ func (c *httpClient) Chat(ctx context.Context, req Request) (Response, error) {
 		baseURL := req.BaseURL
 		if strings.TrimSpace(baseURL) == "" {
 			baseURL = "https://api.openai.com/v1"
-		}
-		if err := utils.ValidateLLMBaseURL(baseURL, allowPrivateLLMEndpoints()); err != nil {
-			return Response{}, err
-		}
-		return c.callOpenAICompatible(ctx, baseURL, apiKey, req)
-	case "huggingface":
-		baseURL := req.BaseURL
-		if strings.TrimSpace(baseURL) == "" {
-			baseURL = "https://router.huggingface.co/v1"
 		}
 		if err := utils.ValidateLLMBaseURL(baseURL, allowPrivateLLMEndpoints()); err != nil {
 			return Response{}, err

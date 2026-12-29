@@ -153,6 +153,8 @@ func ResetDB(t *testing.T, dbDSN string) {
 		"workflows",
 		"assistant_messages",
 		"assistant_sessions",
+		"assistant_config_skills",
+		"assistant_config",
 		"assistant_skills",
 		"assistants",
 		"agent_skills",

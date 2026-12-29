@@ -126,6 +126,12 @@ func Authn() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		ctx := c.Request.Context()
 		reqID := logger.RequestIDFromContext(ctx)
+		// Spec 006 I4 / E1: 严禁通过 URL query 传递 JWT，发现即拒绝 401。
+		if c.Query("token") != "" || c.Query("access_token") != "" || c.Query("jwt") != "" {
+			logger.Warn(ctx, "jwt in url query is forbidden", zap.String("path", c.Request.URL.Path))
+			c.AbortWithStatusJSON(http.StatusUnauthorized, common.Fail(reqID, errcode.CodeUnauthorized, "unauthorized: JWT must not be passed in URL query"))
+			return
+		}
 		raw := strings.TrimSpace(c.GetHeader("Authorization"))
 		const prefix = "Bearer "
 		if !strings.HasPrefix(raw, prefix) {

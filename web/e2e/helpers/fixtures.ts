@@ -206,31 +206,24 @@ export async function apiEnsureCLIAgent(
   return created.data
 }
 
-export async function apiEnsureAssistant(page: Page): Promise<{ id: number; key: string; name: string }> {
+export async function apiConfigureLLMAPIAsst(page: Page): Promise<{ name: string }> {
   const token = await getAuthToken(page)
-  const listResp = await page.request.get('/api/v1/assistants', {
-    headers: { Authorization: `Bearer ${token}` },
-  })
-  expect(listResp.ok(), `GET /api/v1/assistants failed: ${listResp.status()}`).toBeTruthy()
-  const listJson = (await listResp.json()) as {
-    data: { items: Array<{ id: number; key: string; name: string }> }
-  }
-  if ((listJson.data.items || []).length > 0) {
-    return listJson.data.items[0]
-  }
-  const createResp = await page.request.post('/api/v1/assistants', {
+  const resp = await page.request.put('/api/v1/assistant', {
     headers: { Authorization: `Bearer ${token}` },
     data: {
+      mode: 'llm_api',
       name: 'E2E 需求 Spec 小助手',
       provider: 'openai_compatible',
       model: 'e2e-reasoner-v1',
       base_url: MOCK_LLM_BASE_URL,
       api_key: 'sk-e2e-super-secret-9999',
+      system_prompt: '你是 forgeflow 需求 Spec 小助手。',
+      skill_keys: ['grill-me'],
     },
   })
-  expect(createResp.ok(), `POST /api/v1/assistants failed: ${createResp.status()} ${await createResp.text()}`).toBeTruthy()
-  const created = (await createResp.json()) as { data: { id: number; key: string; name: string } }
-  return created.data
+  expect(resp.ok(), `PUT /api/v1/assistant failed: ${resp.status()} ${await resp.text()}`).toBeTruthy()
+  const updated = (await resp.json()) as { data: { name: string } }
+  return updated.data
 }
 
 export const test = base.extend({

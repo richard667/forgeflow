@@ -10,6 +10,32 @@ import (
 	"time"
 )
 
+const cancelControlTasksByOwnerUserID = `-- name: CancelControlTasksByOwnerUserID :exec
+UPDATE worker_control_tasks
+SET status = 'cancelled', updated_at = NOW()
+WHERE kind = 'assistant_turn'
+  AND status IN ('queued', 'running')
+  AND payload->>'owner_user_id' = $1::text
+`
+
+func (q *Queries) CancelControlTasksByOwnerUserID(ctx context.Context, ownerUserID string) error {
+	_, err := q.db.Exec(ctx, cancelControlTasksByOwnerUserID, ownerUserID)
+	return err
+}
+
+const cancelControlTasksBySessionID = `-- name: CancelControlTasksBySessionID :exec
+UPDATE worker_control_tasks
+SET status = 'cancelled', updated_at = NOW()
+WHERE kind = 'assistant_turn'
+  AND status IN ('queued', 'running')
+  AND payload->>'session_id' = $1::text
+`
+
+func (q *Queries) CancelControlTasksBySessionID(ctx context.Context, sessionID string) error {
+	_, err := q.db.Exec(ctx, cancelControlTasksBySessionID, sessionID)
+	return err
+}
+
 const cancelOrphanWorkerControlTasks = `-- name: CancelOrphanWorkerControlTasks :exec
 UPDATE worker_control_tasks
 SET status = 'cancelled', updated_at = NOW()
@@ -60,7 +86,20 @@ WHERE id = (
       AND w.revoked = FALSE
       AND (
           (ct.kind <> 'assistant_turn' AND $4::boolean)
-          OR (ct.kind = 'assistant_turn' AND $5::boolean)
+          OR (
+              ct.kind = 'assistant_turn'
+              AND $5::boolean
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM worker_control_tasks running_at
+                  WHERE running_at.worker_id = ct.worker_id
+                    AND running_at.kind = 'assistant_turn'
+                    AND running_at.status = 'running'
+                    AND running_at.lease_expires_at IS NOT NULL
+                    AND running_at.lease_expires_at > NOW()
+                    AND running_at.payload->>'normalized_repo_path' = ct.payload->>'normalized_repo_path'
+              )
+          )
       )
     ORDER BY ct.id ASC
     LIMIT 1

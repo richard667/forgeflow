@@ -11,6 +11,8 @@ import (
 type Querier interface {
 	AppendStepAttemptLogs(ctx context.Context, arg AppendStepAttemptLogsParams) error
 	AppendWorkerTaskLogs(ctx context.Context, arg AppendWorkerTaskLogsParams) (AppendWorkerTaskLogsRow, error)
+	CancelControlTasksByOwnerUserID(ctx context.Context, ownerUserID string) error
+	CancelControlTasksBySessionID(ctx context.Context, sessionID string) error
 	CancelIncompleteStepRuns(ctx context.Context, runID int64) error
 	CancelOrphanWorkerControlTasks(ctx context.Context) error
 	CancelOrphanWorkerTasks(ctx context.Context) error
@@ -39,7 +41,6 @@ type Querier interface {
 	CountUsers(ctx context.Context) (int64, error)
 	CountWorkerReferences(ctx context.Context, workerID int64) (CountWorkerReferencesRow, error)
 	CreateAgent(ctx context.Context, arg CreateAgentParams) (Agent, error)
-	CreateAssistant(ctx context.Context, arg CreateAssistantParams) (Assistant, error)
 	CreateAssistantMessage(ctx context.Context, arg CreateAssistantMessageParams) (AssistantMessage, error)
 	CreateAssistantSession(ctx context.Context, arg CreateAssistantSessionParams) (AssistantSession, error)
 	CreateProject(ctx context.Context, arg CreateProjectParams) (Project, error)
@@ -55,9 +56,8 @@ type Querier interface {
 	CreateWorkflow(ctx context.Context, arg CreateWorkflowParams) (Workflow, error)
 	DeleteAgent(ctx context.Context, id int64) (int64, error)
 	DeleteAgentSkills(ctx context.Context, agentID int64) error
-	DeleteAssistant(ctx context.Context, id int64) (int64, error)
-	DeleteAssistantSession(ctx context.Context, arg DeleteAssistantSessionParams) (int64, error)
-	DeleteAssistantSkills(ctx context.Context, assistantID int64) error
+	DeleteAssistantConfigSkills(ctx context.Context) error
+	DeleteAssistantSessionByOwner(ctx context.Context, arg DeleteAssistantSessionByOwnerParams) (int64, error)
 	DeleteProject(ctx context.Context, id int64) (int64, error)
 	DeleteSkill(ctx context.Context, id int64) (int64, error)
 	DeleteUser(ctx context.Context, id int64) (int64, error)
@@ -65,10 +65,9 @@ type Querier interface {
 	DeleteWorkflow(ctx context.Context, id int64) (int64, error)
 	GetAgentByID(ctx context.Context, id int64) (Agent, error)
 	GetAgentByKey(ctx context.Context, key string) (Agent, error)
-	GetAssistantByID(ctx context.Context, id int64) (Assistant, error)
-	GetAssistantByKey(ctx context.Context, key string) (Assistant, error)
-	GetAssistantSessionByID(ctx context.Context, arg GetAssistantSessionByIDParams) (AssistantSession, error)
-	GetAssistantSessionByIDForUpdate(ctx context.Context, arg GetAssistantSessionByIDForUpdateParams) (AssistantSession, error)
+	GetAssistantConfig(ctx context.Context) (AssistantConfig, error)
+	GetAssistantSessionByIDAndOwner(ctx context.Context, arg GetAssistantSessionByIDAndOwnerParams) (AssistantSession, error)
+	GetAssistantSessionByIDAndOwnerForUpdate(ctx context.Context, arg GetAssistantSessionByIDAndOwnerForUpdateParams) (AssistantSession, error)
 	GetBuiltinWorker(ctx context.Context) (Worker, error)
 	GetLatestStepAttempt(ctx context.Context, arg GetLatestStepAttemptParams) (WorkflowStepAttempt, error)
 	GetLatestStepAttemptByRevision(ctx context.Context, arg GetLatestStepAttemptByRevisionParams) (WorkflowStepAttempt, error)
@@ -95,15 +94,15 @@ type Querier interface {
 	GetWorkflowByID(ctx context.Context, id int64) (Workflow, error)
 	GetWorkflowByKey(ctx context.Context, key string) (Workflow, error)
 	InsertAgentSkill(ctx context.Context, arg InsertAgentSkillParams) error
-	InsertAssistantSkill(ctx context.Context, arg InsertAssistantSkillParams) error
+	InsertAssistantConfigSkill(ctx context.Context, arg InsertAssistantConfigSkillParams) error
+	InsertDefaultAssistantConfigIfMissing(ctx context.Context, arg InsertDefaultAssistantConfigIfMissingParams) error
 	InsertStepEvent(ctx context.Context, arg InsertStepEventParams) error
 	ListActiveAdminsForUpdate(ctx context.Context) ([]int64, error)
 	ListAgentSkills(ctx context.Context, agentID int64) ([]Skill, error)
+	ListAssistantConfigSkills(ctx context.Context) ([]Skill, error)
 	ListAssistantMessages(ctx context.Context, sessionID int64) ([]AssistantMessage, error)
-	ListAssistantSessions(ctx context.Context, assistantID int64) ([]AssistantSession, error)
-	ListAssistantSkills(ctx context.Context, assistantID int64) ([]Skill, error)
+	ListAssistantSessionsByOwner(ctx context.Context, ownerUserID int64) ([]AssistantSession, error)
 	ListSkillsByAgentIDs(ctx context.Context, dollar_1 []int64) ([]ListSkillsByAgentIDsRow, error)
-	ListSkillsByAssistantIDs(ctx context.Context, dollar_1 []int64) ([]ListSkillsByAssistantIDsRow, error)
 	ListSkillsByKeys(ctx context.Context, dollar_1 []string) ([]Skill, error)
 	ListStepAttempts(ctx context.Context, arg ListStepAttemptsParams) ([]WorkflowStepAttempt, error)
 	ListStepEvents(ctx context.Context, arg ListStepEventsParams) ([]WorkflowStepEvent, error)
@@ -118,10 +117,10 @@ type Querier interface {
 	RenewWorkerTaskLease(ctx context.Context, arg RenewWorkerTaskLeaseParams) (int64, error)
 	ResetStepRunForRevision(ctx context.Context, arg ResetStepRunForRevisionParams) error
 	RevokeWorker(ctx context.Context, id int64) (Worker, error)
-	TouchAssistantSession(ctx context.Context, arg TouchAssistantSessionParams) (AssistantSession, error)
+	TouchAssistantSessionAfterTurn(ctx context.Context, arg TouchAssistantSessionAfterTurnParams) (AssistantSession, error)
 	UpdateAgent(ctx context.Context, arg UpdateAgentParams) (Agent, error)
-	UpdateAssistant(ctx context.Context, arg UpdateAssistantParams) (Assistant, error)
-	UpdateAssistantSession(ctx context.Context, arg UpdateAssistantSessionParams) (AssistantSession, error)
+	UpdateAssistantConfig(ctx context.Context, arg UpdateAssistantConfigParams) (AssistantConfig, error)
+	UpdateAssistantSessionByOwner(ctx context.Context, arg UpdateAssistantSessionByOwnerParams) (AssistantSession, error)
 	UpdateBuiltinWorkerCredential(ctx context.Context, arg UpdateBuiltinWorkerCredentialParams) (Worker, error)
 	UpdateProject(ctx context.Context, arg UpdateProjectParams) (Project, error)
 	UpdateRunArtifactRefs(ctx context.Context, arg UpdateRunArtifactRefsParams) error

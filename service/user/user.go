@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -376,6 +377,10 @@ func (s *userService) Delete(ctx context.Context, actorUserID, targetUserID int6
 			if len(activeAdmins) <= 1 {
 				return errcode.Conflict("cannot delete the last active admin")
 			}
+		}
+		// Spec 006 I2 / RFC 002 G4: 删除用户前先取消该用户所有在途 assistant_turn 控制任务，再级联删除其会话。
+		if cErr := q.CancelControlTasksByOwnerUserID(ctx, strconv.FormatInt(targetUserID, 10)); cErr != nil {
+			return fmt.Errorf("cancel active assistant turns for user %d: %w", targetUserID, cErr)
 		}
 		affected, dErr := q.DeleteUser(ctx, targetUserID)
 		if dErr != nil {

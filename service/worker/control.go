@@ -32,13 +32,15 @@ const (
 	ControlKindAssistantTurn  = "assistant_turn"
 )
 
-// DispatchControlTaskInput 定义向目标 Worker 派发同步控制任务的入参。
+// DispatchControlTaskInput 定义向目标 Worker 派发同步或流式控制任务的入参。
 type DispatchControlTaskInput struct {
-	WorkerID  int64
-	ProjectID *int64
-	Kind      string
-	Payload   any
-	Timeout   time.Duration
+	WorkerID           int64
+	ProjectID          *int64
+	Kind               string
+	Payload            any
+	Timeout            time.Duration
+	BeforeEnqueueCheck func(q gen.Querier) error
+	OnEvent            func(ControlTaskEvent)
 }
 
 // ControlTaskDTO 表示 Worker 长轮询领取到的控制任务。
@@ -94,17 +96,23 @@ func (s *workerService) signalControlWorker(workerID int64) {
 	}
 }
 
-func (s *workerService) registerControlWaiter(taskID int64) chan ControlTaskCompletion {
+func (s *workerService) registerControlBroker(taskID int64, withEvents bool) (chan ControlTaskCompletion, chan ControlTaskEvent) {
 	s.ctrlMu.Lock()
 	defer s.ctrlMu.Unlock()
-	ch := make(chan ControlTaskCompletion, 1)
-	s.ctrlWaiters[taskID] = ch
-	return ch
+	waitCh := make(chan ControlTaskCompletion, 1)
+	s.ctrlWaiters[taskID] = waitCh
+	var evCh chan ControlTaskEvent
+	if withEvents {
+		evCh = make(chan ControlTaskEvent, 256)
+		s.ctrlEvents[taskID] = evCh
+	}
+	return waitCh, evCh
 }
 
-func (s *workerService) unregisterControlWaiter(taskID int64) {
+func (s *workerService) unregisterControlBroker(taskID int64) {
 	s.ctrlMu.Lock()
 	delete(s.ctrlWaiters, taskID)
+	delete(s.ctrlEvents, taskID)
 	s.ctrlMu.Unlock()
 }
 
@@ -174,22 +182,57 @@ func (s *workerService) DispatchControlTask(ctx context.Context, in DispatchCont
 		payloadBytes = b
 	}
 
-	taskRow, err := dal.Get().CreateWorkerControlTask(ctx, gen.CreateWorkerControlTaskParams{
-		ID:        in.WorkerID,
-		ProjectID: in.ProjectID,
-		Kind:      kind,
-		Payload:   payloadBytes,
-	})
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return ControlTaskCompletion{}, errcode.InvalidParam(fmt.Sprintf("worker (id=%d) is revoked or unavailable", in.WorkerID))
-		}
-		return ControlTaskCompletion{}, fmt.Errorf("create worker control task: %w", err)
-	}
+	var taskRow gen.WorkerControlTask
+	var waitCh chan ControlTaskCompletion
+	var evCh chan ControlTaskEvent
+	registeredID := int64(0)
 
-	waitCh := s.registerControlWaiter(taskRow.ID)
-	defer s.unregisterControlWaiter(taskRow.ID)
+	txErr := dal.WithTx(ctx, func(q gen.Querier) error {
+		if in.BeforeEnqueueCheck != nil {
+			if chkErr := in.BeforeEnqueueCheck(q); chkErr != nil {
+				return chkErr
+			}
+		}
+		row, cErr := q.CreateWorkerControlTask(ctx, gen.CreateWorkerControlTaskParams{
+			ID:        in.WorkerID,
+			ProjectID: in.ProjectID,
+			Kind:      kind,
+			Payload:   payloadBytes,
+		})
+		if cErr != nil {
+			if errors.Is(cErr, pgx.ErrNoRows) {
+				return errcode.InvalidParam(fmt.Sprintf("worker (id=%d) is revoked or unavailable", in.WorkerID))
+			}
+			return fmt.Errorf("create worker control task: %w", cErr)
+		}
+		taskRow = row
+		// RFC 002 / Spec 006 B4: 在事务提交对 Worker 可见之前完成内存 eventBroker 与必达终态槽位注册，彻底消除竞态窗口。
+		waitCh, evCh = s.registerControlBroker(row.ID, in.OnEvent != nil)
+		registeredID = row.ID
+		return nil
+	})
+	if txErr != nil {
+		if registeredID > 0 {
+			s.unregisterControlBroker(registeredID)
+		}
+		return ControlTaskCompletion{}, txErr
+	}
+	defer s.unregisterControlBroker(taskRow.ID)
 	s.signalControlWorker(in.WorkerID)
+
+	drainEvents := func() {
+		if evCh == nil || in.OnEvent == nil {
+			return
+		}
+		for {
+			select {
+			case ev := <-evCh:
+				in.OnEvent(ev)
+			default:
+				return
+			}
+		}
+	}
 
 	timeout := in.Timeout
 	if timeout <= 0 {
@@ -227,6 +270,7 @@ func (s *workerService) DispatchControlTask(ctx context.Context, in DispatchCont
 	}
 
 	if comp, done := checkDB(); done {
+		drainEvents()
 		return comp, nil
 	}
 
@@ -234,16 +278,24 @@ func (s *workerService) DispatchControlTask(ctx context.Context, in DispatchCont
 	defer ticker.Stop()
 	for {
 		select {
+		case ev := <-evCh:
+			if in.OnEvent != nil {
+				in.OnEvent(ev)
+			}
 		case comp := <-waitCh:
+			drainEvents()
 			return comp, nil
 		case <-ticker.C:
+			drainEvents()
 			if comp, done := checkDB(); done {
+				drainEvents()
 				return comp, nil
 			}
 		case <-waitCtx.Done():
 			bgCtx, bgCancel := context.WithTimeout(context.Background(), 5*time.Second)
 			_ = dal.Get().CancelWorkerControlTask(bgCtx, taskRow.ID)
 			bgCancel()
+			s.signalControlWorker(in.WorkerID)
 			if errors.Is(waitCtx.Err(), context.DeadlineExceeded) {
 				return ControlTaskCompletion{}, errcode.GatewayTimeout(fmt.Sprintf("worker control task %s timed out after %s", kind, timeout), waitCtx.Err())
 			}
@@ -488,6 +540,8 @@ func (s *workerService) CompleteControlTask(ctx context.Context, workerID, taskI
 		return err
 	}
 	s.notifyControlWaiter(taskID, finalComp)
+	// 唤醒同 Worker 上可能排队等待同一仓库串行槽位的下一个 assistant_turn（RFC 002 G2）。
+	s.signalControlWorker(workerID)
 	return nil
 }
 
@@ -508,6 +562,7 @@ func (s *workerService) ReapExpiredControlTaskLeases(ctx context.Context) (int, 
 			LeaseID:      row.LeaseID,
 			ErrorMessage: row.ErrorMessage,
 		})
+		s.signalControlWorker(row.WorkerID)
 	}
 	return len(rows), nil
 }

@@ -1,6 +1,7 @@
 export type WorkflowStatus = 'draft' | 'active' | 'archived'
 export type StepType = 'agent' | 'command' | 'approval'
-export type ModelProvider = 'openai_compatible' | 'anthropic' | 'huggingface'
+export type ModelProvider = 'openai_compatible' | 'anthropic'
+export type AssistantMode = 'cli' | 'llm_api'
 export type StandardCLIType = 'claude' | 'codex' | 'opencode' | 'gemini'
 export type WorkspaceMode = 'in_place' | 'isolated_copy' | 'git_worktree'
 export type AgentPermissionMode = 'readonly' | 'write_paths' | 'full_auto'
@@ -197,74 +198,48 @@ export interface AgentUpsertPayload {
   extra_args: string[]
 }
 
-// === 独立 AI 小助手（Spec 006，将在阶段四改造为单实例 CLI 模式） ===
-export interface AssistantDTO {
-  id: number
-  key: string
+// === 单实例仓库级 Spec 需求小助手（RFC 002 / Spec 006） ===
+export interface AssistantConfigDTO {
+  mode: AssistantMode
   name: string
-  description: string
+  cli_type: StandardCLIType
+  extra_args: string[]
   provider: ModelProvider
+  base_url: string
   model: string
-  base_url?: string
   has_api_key: boolean
   api_key_masked: string
-  api_key_env?: string
+  api_key_env: string
+  system_prompt: string
   temperature?: number
   max_tokens?: number
-  system_prompt: string
-  workspace_path?: string
-  spec_dir?: string
   skill_keys: string[]
-  created_by: string
-  created_at: string
   updated_at: string
 }
 
-export interface AssistantUpsertPayload {
-  key?: string
+export interface AssistantConfigUpdatePayload {
+  mode: AssistantMode
   name: string
-  description: string
-  provider: ModelProvider
-  model: string
+  cli_type?: StandardCLIType
+  extra_args?: string[]
+  provider?: ModelProvider
   base_url?: string
+  model?: string
   api_key?: string
   clear_api_key?: boolean
   api_key_env?: string
   temperature?: number
   max_tokens?: number
   system_prompt: string
-  workspace_path?: string
-  spec_dir?: string
   skill_keys: string[]
-}
-
-export interface AssistantSpecFileDTO {
-  name: string
-  relative_path: string
-  size: number
-  updated_at: string
-}
-
-export interface AssistantSpecListDTO {
-  workspace_path: string
-  spec_dir: string
-  items: AssistantSpecFileDTO[]
-}
-
-export interface WriteAssistantSpecResultDTO {
-  relative_path: string
-  absolute_path: string
-  bytes_written: number
 }
 
 export interface AssistantSessionDTO {
   id: number
-  assistant_id: number
   title: string
-  worker_id?: number | null
-  workspace_path?: string
-  spec_dir?: string
-  created_by: string
+  project_id: number | null
+  spec_dir: string
+  cli_session_id: string
   created_at: string
   updated_at: string
 }
@@ -283,6 +258,7 @@ export interface AssistantMessageDTO {
   content: string
   thinking?: string
   tool_calls?: ToolCallDTO[]
+  written_specs: string[]
   created_at: string
 }
 

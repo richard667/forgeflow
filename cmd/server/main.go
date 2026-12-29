@@ -57,10 +57,13 @@ func main() {
 	llm.Init()
 	service.Init()
 
-	// 启动期幂等初始化首个 admin 账号（DB 暂不可用时不阻塞 /healthz，由 /readyz 与首次登录懒重试）。
+	// 启动期幂等初始化首个 admin 账号与单实例小助手默认配置（DB 暂不可用时不阻塞 /healthz，由 /readyz 与首次访问懒重试）。
 	seedCtx, seedCancel := context.WithTimeout(ctx, 5*time.Second)
 	if err := service.Get().User.EnsureSeedAdmin(seedCtx); err != nil {
 		logger.Warn(ctx, "seed admin user on startup deferred until database is ready", zap.Error(err))
+	}
+	if err := service.Get().Assistant.EnsureDefaultConfig(seedCtx); err != nil {
+		logger.Warn(ctx, "seed default assistant config on startup deferred until database is ready", zap.Error(err))
 	}
 	seedCancel()
 

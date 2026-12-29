@@ -37,17 +37,18 @@ func Init() {
 	once.Do(func() {
 		userSvc := user.NewUserService()
 		workerSvc := worker.NewWorkerService()
+		projectSvc := project.NewProjectService(workerSvc)
 		runSvc := run.NewRunService(workerSvc)
 		s = &Registry{
 			Health:    health.NewHealthService(runSvc.EnsureRecovered, userSvc.EnsureSeedAdmin),
 			User:      userSvc,
-			Project:   project.NewProjectService(workerSvc),
+			Project:   projectSvc,
 			Workflow:  workflow.NewWorkflowService(),
 			Run:       runSvc,
 			Skill:     skill.NewSkillService(),
 			Worker:    workerSvc,
 			Agent:     agent.NewAgentService(),
-			Assistant: assistant.NewAssistantService(),
+			Assistant: assistant.NewAssistantService(workerSvc, projectSvc),
 		}
 	})
 }

@@ -573,8 +573,14 @@ func AppendControlTaskEvents(c *gin.Context) {
 		writeError(c, err)
 		return
 	}
+	// RFC 002 / Spec 002 B14: 单次控制任务事件批量上报上限 1 MiB。
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 1<<20)
 	var req appendControlEventsReq
 	if err := c.ShouldBindJSON(&req); err != nil {
+		if strings.Contains(err.Error(), "request body too large") {
+			writeError(c, errcode.PayloadTooLarge("control task events batch exceeds 1 MiB limit"))
+			return
+		}
 		writeError(c, errcode.InvalidParam(err.Error()))
 		return
 	}

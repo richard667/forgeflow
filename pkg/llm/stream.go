@@ -37,15 +37,6 @@ func (c *httpClient) ChatStream(ctx context.Context, req Request, onEvent func(S
 			return Response{}, err
 		}
 		return c.streamOpenAICompatible(ctx, baseURL, apiKey, req, onEvent)
-	case "huggingface":
-		baseURL := req.BaseURL
-		if strings.TrimSpace(baseURL) == "" {
-			baseURL = "https://router.huggingface.co/v1"
-		}
-		if err := utils.ValidateLLMBaseURL(baseURL, allowPrivateLLMEndpoints()); err != nil {
-			return Response{}, err
-		}
-		return c.streamOpenAICompatible(ctx, baseURL, apiKey, req, onEvent)
 	case "anthropic":
 		baseURL := req.BaseURL
 		if strings.TrimSpace(baseURL) == "" {

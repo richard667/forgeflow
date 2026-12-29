@@ -56,7 +56,20 @@ WHERE id = (
       AND w.revoked = FALSE
       AND (
           (ct.kind <> 'assistant_turn' AND $4::boolean)
-          OR (ct.kind = 'assistant_turn' AND $5::boolean)
+          OR (
+              ct.kind = 'assistant_turn'
+              AND $5::boolean
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM worker_control_tasks running_at
+                  WHERE running_at.worker_id = ct.worker_id
+                    AND running_at.kind = 'assistant_turn'
+                    AND running_at.status = 'running'
+                    AND running_at.lease_expires_at IS NOT NULL
+                    AND running_at.lease_expires_at > NOW()
+                    AND running_at.payload->>'normalized_repo_path' = ct.payload->>'normalized_repo_path'
+              )
+          )
       )
     ORDER BY ct.id ASC
     LIMIT 1
@@ -138,3 +151,17 @@ WHERE worker_id = $1
   AND kind = 'assistant_turn'
   AND status IN ('queued', 'running')
   AND payload->>'normalized_repo_path' = sqlc.arg(normalized_repo_path)::text;
+
+-- name: CancelControlTasksBySessionID :exec
+UPDATE worker_control_tasks
+SET status = 'cancelled', updated_at = NOW()
+WHERE kind = 'assistant_turn'
+  AND status IN ('queued', 'running')
+  AND payload->>'session_id' = sqlc.arg(session_id)::text;
+
+-- name: CancelControlTasksByOwnerUserID :exec
+UPDATE worker_control_tasks
+SET status = 'cancelled', updated_at = NOW()
+WHERE kind = 'assistant_turn'
+  AND status IN ('queued', 'running')
+  AND payload->>'owner_user_id' = sqlc.arg(owner_user_id)::text;

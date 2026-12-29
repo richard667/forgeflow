@@ -9,108 +9,27 @@ import (
 	"context"
 )
 
-const createAssistant = `-- name: CreateAssistant :one
-INSERT INTO assistants (
-    key,
-    name,
-    description,
-    provider,
-    model,
-    base_url,
-    api_key_encrypted,
-    api_key_masked,
-    api_key_env,
-    temperature,
-    max_tokens,
-    system_prompt,
-    created_by,
-    workspace_path,
-    spec_dir
-) VALUES (
-    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15
-)
-RETURNING id, key, name, description, provider, model, base_url, api_key_encrypted, api_key_masked, api_key_env, temperature, max_tokens, system_prompt, created_by, created_at, updated_at, workspace_path, spec_dir
-`
-
-type CreateAssistantParams struct {
-	Key             string
-	Name            string
-	Description     string
-	Provider        string
-	Model           string
-	BaseUrl         string
-	ApiKeyEncrypted string
-	ApiKeyMasked    string
-	ApiKeyEnv       string
-	Temperature     *float64
-	MaxTokens       *int32
-	SystemPrompt    string
-	CreatedBy       string
-	WorkspacePath   string
-	SpecDir         string
-}
-
-func (q *Queries) CreateAssistant(ctx context.Context, arg CreateAssistantParams) (Assistant, error) {
-	row := q.db.QueryRow(ctx, createAssistant,
-		arg.Key,
-		arg.Name,
-		arg.Description,
-		arg.Provider,
-		arg.Model,
-		arg.BaseUrl,
-		arg.ApiKeyEncrypted,
-		arg.ApiKeyMasked,
-		arg.ApiKeyEnv,
-		arg.Temperature,
-		arg.MaxTokens,
-		arg.SystemPrompt,
-		arg.CreatedBy,
-		arg.WorkspacePath,
-		arg.SpecDir,
-	)
-	var i Assistant
-	err := row.Scan(
-		&i.ID,
-		&i.Key,
-		&i.Name,
-		&i.Description,
-		&i.Provider,
-		&i.Model,
-		&i.BaseUrl,
-		&i.ApiKeyEncrypted,
-		&i.ApiKeyMasked,
-		&i.ApiKeyEnv,
-		&i.Temperature,
-		&i.MaxTokens,
-		&i.SystemPrompt,
-		&i.CreatedBy,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-		&i.WorkspacePath,
-		&i.SpecDir,
-	)
-	return i, err
-}
-
 const createAssistantMessage = `-- name: CreateAssistantMessage :one
 INSERT INTO assistant_messages (
     session_id,
     role,
     content,
     thinking,
-    tool_calls
+    tool_calls,
+    written_specs
 ) VALUES (
-    $1, $2, $3, $4, $5
+    $1, $2, $3, $4, $5, $6
 )
-RETURNING id, session_id, role, content, created_at, thinking, tool_calls
+RETURNING id, session_id, role, content, thinking, tool_calls, written_specs, created_at
 `
 
 type CreateAssistantMessageParams struct {
-	SessionID int64
-	Role      string
-	Content   string
-	Thinking  string
-	ToolCalls []byte
+	SessionID    int64
+	Role         string
+	Content      string
+	Thinking     string
+	ToolCalls    []byte
+	WrittenSpecs []byte
 }
 
 func (q *Queries) CreateAssistantMessage(ctx context.Context, arg CreateAssistantMessageParams) (AssistantMessage, error) {
@@ -120,6 +39,7 @@ func (q *Queries) CreateAssistantMessage(ctx context.Context, arg CreateAssistan
 		arg.Content,
 		arg.Thinking,
 		arg.ToolCalls,
+		arg.WrittenSpecs,
 	)
 	var i AssistantMessage
 	err := row.Scan(
@@ -127,329 +47,234 @@ func (q *Queries) CreateAssistantMessage(ctx context.Context, arg CreateAssistan
 		&i.SessionID,
 		&i.Role,
 		&i.Content,
-		&i.CreatedAt,
 		&i.Thinking,
 		&i.ToolCalls,
+		&i.WrittenSpecs,
+		&i.CreatedAt,
 	)
 	return i, err
 }
 
 const createAssistantSession = `-- name: CreateAssistantSession :one
 INSERT INTO assistant_sessions (
-    assistant_id,
+    owner_user_id,
+    project_id,
+    spec_dir,
     title,
-    created_by,
-    worker_id,
-    workspace_path,
-    spec_dir
+    cli_session_id
 ) VALUES (
-    $1, $2, $3, $4, $5, $6
+    $1, $2, $3, $4, ''
 )
-RETURNING id, assistant_id, title, created_by, created_at, updated_at, worker_id, workspace_path, spec_dir, project_id, cli_session_id
+RETURNING id, owner_user_id, project_id, spec_dir, title, cli_session_id, created_at, updated_at
 `
 
 type CreateAssistantSessionParams struct {
-	AssistantID   int64
-	Title         string
-	CreatedBy     string
-	WorkerID      *int64
-	WorkspacePath string
-	SpecDir       string
+	OwnerUserID int64
+	ProjectID   *int64
+	SpecDir     string
+	Title       string
 }
 
 func (q *Queries) CreateAssistantSession(ctx context.Context, arg CreateAssistantSessionParams) (AssistantSession, error) {
 	row := q.db.QueryRow(ctx, createAssistantSession,
-		arg.AssistantID,
-		arg.Title,
-		arg.CreatedBy,
-		arg.WorkerID,
-		arg.WorkspacePath,
+		arg.OwnerUserID,
+		arg.ProjectID,
 		arg.SpecDir,
+		arg.Title,
 	)
 	var i AssistantSession
 	err := row.Scan(
 		&i.ID,
-		&i.AssistantID,
+		&i.OwnerUserID,
+		&i.ProjectID,
+		&i.SpecDir,
 		&i.Title,
-		&i.CreatedBy,
+		&i.CliSessionID,
 		&i.CreatedAt,
 		&i.UpdatedAt,
-		&i.WorkerID,
-		&i.WorkspacePath,
-		&i.SpecDir,
-		&i.ProjectID,
-		&i.CliSessionID,
 	)
 	return i, err
 }
 
-const deleteAssistant = `-- name: DeleteAssistant :execrows
-DELETE FROM assistants
-WHERE id = $1
+const deleteAssistantConfigSkills = `-- name: DeleteAssistantConfigSkills :exec
+DELETE FROM assistant_config_skills
+WHERE config_id = 1
 `
 
-func (q *Queries) DeleteAssistant(ctx context.Context, id int64) (int64, error) {
-	result, err := q.db.Exec(ctx, deleteAssistant, id)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected(), nil
-}
-
-const deleteAssistantSession = `-- name: DeleteAssistantSession :execrows
-DELETE FROM assistant_sessions
-WHERE id = $1 AND assistant_id = $2
-`
-
-type DeleteAssistantSessionParams struct {
-	ID          int64
-	AssistantID int64
-}
-
-func (q *Queries) DeleteAssistantSession(ctx context.Context, arg DeleteAssistantSessionParams) (int64, error) {
-	result, err := q.db.Exec(ctx, deleteAssistantSession, arg.ID, arg.AssistantID)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected(), nil
-}
-
-const deleteAssistantSkills = `-- name: DeleteAssistantSkills :exec
-DELETE FROM assistant_skills
-WHERE assistant_id = $1
-`
-
-func (q *Queries) DeleteAssistantSkills(ctx context.Context, assistantID int64) error {
-	_, err := q.db.Exec(ctx, deleteAssistantSkills, assistantID)
+func (q *Queries) DeleteAssistantConfigSkills(ctx context.Context) error {
+	_, err := q.db.Exec(ctx, deleteAssistantConfigSkills)
 	return err
 }
 
-const getAssistantByID = `-- name: GetAssistantByID :one
-SELECT id, key, name, description, provider, model, base_url, api_key_encrypted, api_key_masked, api_key_env, temperature, max_tokens, system_prompt, created_by, created_at, updated_at, workspace_path, spec_dir
-FROM assistants
-WHERE id = $1
+const deleteAssistantSessionByOwner = `-- name: DeleteAssistantSessionByOwner :execrows
+DELETE FROM assistant_sessions
+WHERE id = $1 AND owner_user_id = $2
 `
 
-func (q *Queries) GetAssistantByID(ctx context.Context, id int64) (Assistant, error) {
-	row := q.db.QueryRow(ctx, getAssistantByID, id)
-	var i Assistant
-	err := row.Scan(
-		&i.ID,
-		&i.Key,
-		&i.Name,
-		&i.Description,
-		&i.Provider,
-		&i.Model,
-		&i.BaseUrl,
-		&i.ApiKeyEncrypted,
-		&i.ApiKeyMasked,
-		&i.ApiKeyEnv,
-		&i.Temperature,
-		&i.MaxTokens,
-		&i.SystemPrompt,
-		&i.CreatedBy,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-		&i.WorkspacePath,
-		&i.SpecDir,
-	)
-	return i, err
-}
-
-const getAssistantByKey = `-- name: GetAssistantByKey :one
-SELECT id, key, name, description, provider, model, base_url, api_key_encrypted, api_key_masked, api_key_env, temperature, max_tokens, system_prompt, created_by, created_at, updated_at, workspace_path, spec_dir
-FROM assistants
-WHERE key = $1
-`
-
-func (q *Queries) GetAssistantByKey(ctx context.Context, key string) (Assistant, error) {
-	row := q.db.QueryRow(ctx, getAssistantByKey, key)
-	var i Assistant
-	err := row.Scan(
-		&i.ID,
-		&i.Key,
-		&i.Name,
-		&i.Description,
-		&i.Provider,
-		&i.Model,
-		&i.BaseUrl,
-		&i.ApiKeyEncrypted,
-		&i.ApiKeyMasked,
-		&i.ApiKeyEnv,
-		&i.Temperature,
-		&i.MaxTokens,
-		&i.SystemPrompt,
-		&i.CreatedBy,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-		&i.WorkspacePath,
-		&i.SpecDir,
-	)
-	return i, err
-}
-
-const getAssistantSessionByID = `-- name: GetAssistantSessionByID :one
-SELECT id, assistant_id, title, created_by, created_at, updated_at, worker_id, workspace_path, spec_dir, project_id, cli_session_id
-FROM assistant_sessions
-WHERE id = $1 AND assistant_id = $2
-`
-
-type GetAssistantSessionByIDParams struct {
+type DeleteAssistantSessionByOwnerParams struct {
 	ID          int64
-	AssistantID int64
+	OwnerUserID int64
 }
 
-func (q *Queries) GetAssistantSessionByID(ctx context.Context, arg GetAssistantSessionByIDParams) (AssistantSession, error) {
-	row := q.db.QueryRow(ctx, getAssistantSessionByID, arg.ID, arg.AssistantID)
+func (q *Queries) DeleteAssistantSessionByOwner(ctx context.Context, arg DeleteAssistantSessionByOwnerParams) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteAssistantSessionByOwner, arg.ID, arg.OwnerUserID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const getAssistantConfig = `-- name: GetAssistantConfig :one
+SELECT id, mode, name, cli_type, extra_args, provider, base_url, model, api_key_encrypted, api_key_masked, api_key_env, system_prompt, temperature, max_tokens, updated_at
+FROM assistant_config
+WHERE id = 1
+`
+
+func (q *Queries) GetAssistantConfig(ctx context.Context) (AssistantConfig, error) {
+	row := q.db.QueryRow(ctx, getAssistantConfig)
+	var i AssistantConfig
+	err := row.Scan(
+		&i.ID,
+		&i.Mode,
+		&i.Name,
+		&i.CliType,
+		&i.ExtraArgs,
+		&i.Provider,
+		&i.BaseUrl,
+		&i.Model,
+		&i.ApiKeyEncrypted,
+		&i.ApiKeyMasked,
+		&i.ApiKeyEnv,
+		&i.SystemPrompt,
+		&i.Temperature,
+		&i.MaxTokens,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const getAssistantSessionByIDAndOwner = `-- name: GetAssistantSessionByIDAndOwner :one
+SELECT id, owner_user_id, project_id, spec_dir, title, cli_session_id, created_at, updated_at
+FROM assistant_sessions
+WHERE id = $1 AND owner_user_id = $2
+`
+
+type GetAssistantSessionByIDAndOwnerParams struct {
+	ID          int64
+	OwnerUserID int64
+}
+
+func (q *Queries) GetAssistantSessionByIDAndOwner(ctx context.Context, arg GetAssistantSessionByIDAndOwnerParams) (AssistantSession, error) {
+	row := q.db.QueryRow(ctx, getAssistantSessionByIDAndOwner, arg.ID, arg.OwnerUserID)
 	var i AssistantSession
 	err := row.Scan(
 		&i.ID,
-		&i.AssistantID,
+		&i.OwnerUserID,
+		&i.ProjectID,
+		&i.SpecDir,
 		&i.Title,
-		&i.CreatedBy,
+		&i.CliSessionID,
 		&i.CreatedAt,
 		&i.UpdatedAt,
-		&i.WorkerID,
-		&i.WorkspacePath,
-		&i.SpecDir,
-		&i.ProjectID,
-		&i.CliSessionID,
 	)
 	return i, err
 }
 
-const getAssistantSessionByIDForUpdate = `-- name: GetAssistantSessionByIDForUpdate :one
-SELECT id, assistant_id, title, created_by, created_at, updated_at, worker_id, workspace_path, spec_dir, project_id, cli_session_id
+const getAssistantSessionByIDAndOwnerForUpdate = `-- name: GetAssistantSessionByIDAndOwnerForUpdate :one
+SELECT id, owner_user_id, project_id, spec_dir, title, cli_session_id, created_at, updated_at
 FROM assistant_sessions
-WHERE id = $1 AND assistant_id = $2
+WHERE id = $1 AND owner_user_id = $2
 FOR UPDATE
 `
 
-type GetAssistantSessionByIDForUpdateParams struct {
+type GetAssistantSessionByIDAndOwnerForUpdateParams struct {
 	ID          int64
-	AssistantID int64
+	OwnerUserID int64
 }
 
-func (q *Queries) GetAssistantSessionByIDForUpdate(ctx context.Context, arg GetAssistantSessionByIDForUpdateParams) (AssistantSession, error) {
-	row := q.db.QueryRow(ctx, getAssistantSessionByIDForUpdate, arg.ID, arg.AssistantID)
+func (q *Queries) GetAssistantSessionByIDAndOwnerForUpdate(ctx context.Context, arg GetAssistantSessionByIDAndOwnerForUpdateParams) (AssistantSession, error) {
+	row := q.db.QueryRow(ctx, getAssistantSessionByIDAndOwnerForUpdate, arg.ID, arg.OwnerUserID)
 	var i AssistantSession
 	err := row.Scan(
 		&i.ID,
-		&i.AssistantID,
+		&i.OwnerUserID,
+		&i.ProjectID,
+		&i.SpecDir,
 		&i.Title,
-		&i.CreatedBy,
+		&i.CliSessionID,
 		&i.CreatedAt,
 		&i.UpdatedAt,
-		&i.WorkerID,
-		&i.WorkspacePath,
-		&i.SpecDir,
-		&i.ProjectID,
-		&i.CliSessionID,
 	)
 	return i, err
 }
 
-const insertAssistantSkill = `-- name: InsertAssistantSkill :exec
-INSERT INTO assistant_skills (assistant_id, skill_id, position)
-VALUES ($1, $2, $3)
-ON CONFLICT (assistant_id, skill_id) DO UPDATE SET position = EXCLUDED.position
+const insertAssistantConfigSkill = `-- name: InsertAssistantConfigSkill :exec
+INSERT INTO assistant_config_skills (config_id, skill_id, position)
+VALUES (1, $1, $2)
+ON CONFLICT (config_id, skill_id) DO UPDATE SET position = EXCLUDED.position
 `
 
-type InsertAssistantSkillParams struct {
-	AssistantID int64
-	SkillID     int64
-	Position    int32
+type InsertAssistantConfigSkillParams struct {
+	SkillID  int64
+	Position int32
 }
 
-func (q *Queries) InsertAssistantSkill(ctx context.Context, arg InsertAssistantSkillParams) error {
-	_, err := q.db.Exec(ctx, insertAssistantSkill, arg.AssistantID, arg.SkillID, arg.Position)
+func (q *Queries) InsertAssistantConfigSkill(ctx context.Context, arg InsertAssistantConfigSkillParams) error {
+	_, err := q.db.Exec(ctx, insertAssistantConfigSkill, arg.SkillID, arg.Position)
 	return err
 }
 
-const listAssistantMessages = `-- name: ListAssistantMessages :many
-SELECT id, session_id, role, content, created_at, thinking, tool_calls
-FROM assistant_messages
-WHERE session_id = $1
-ORDER BY id ASC
+const insertDefaultAssistantConfigIfMissing = `-- name: InsertDefaultAssistantConfigIfMissing :exec
+INSERT INTO assistant_config (
+    id,
+    mode,
+    name,
+    cli_type,
+    extra_args,
+    provider,
+    base_url,
+    model,
+    api_key_encrypted,
+    api_key_masked,
+    api_key_env,
+    system_prompt
+) VALUES (
+    1,
+    'cli',
+    $1,
+    'claude',
+    '[]'::jsonb,
+    'openai_compatible',
+    '',
+    '',
+    '',
+    '',
+    '',
+    $2
+)
+ON CONFLICT (id) DO NOTHING
 `
 
-func (q *Queries) ListAssistantMessages(ctx context.Context, sessionID int64) ([]AssistantMessage, error) {
-	rows, err := q.db.Query(ctx, listAssistantMessages, sessionID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	items := []AssistantMessage{}
-	for rows.Next() {
-		var i AssistantMessage
-		if err := rows.Scan(
-			&i.ID,
-			&i.SessionID,
-			&i.Role,
-			&i.Content,
-			&i.CreatedAt,
-			&i.Thinking,
-			&i.ToolCalls,
-		); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
+type InsertDefaultAssistantConfigIfMissingParams struct {
+	Name         string
+	SystemPrompt string
 }
 
-const listAssistantSessions = `-- name: ListAssistantSessions :many
-SELECT id, assistant_id, title, created_by, created_at, updated_at, worker_id, workspace_path, spec_dir, project_id, cli_session_id
-FROM assistant_sessions
-WHERE assistant_id = $1
-ORDER BY updated_at DESC, id DESC
-`
-
-func (q *Queries) ListAssistantSessions(ctx context.Context, assistantID int64) ([]AssistantSession, error) {
-	rows, err := q.db.Query(ctx, listAssistantSessions, assistantID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	items := []AssistantSession{}
-	for rows.Next() {
-		var i AssistantSession
-		if err := rows.Scan(
-			&i.ID,
-			&i.AssistantID,
-			&i.Title,
-			&i.CreatedBy,
-			&i.CreatedAt,
-			&i.UpdatedAt,
-			&i.WorkerID,
-			&i.WorkspacePath,
-			&i.SpecDir,
-			&i.ProjectID,
-			&i.CliSessionID,
-		); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
+func (q *Queries) InsertDefaultAssistantConfigIfMissing(ctx context.Context, arg InsertDefaultAssistantConfigIfMissingParams) error {
+	_, err := q.db.Exec(ctx, insertDefaultAssistantConfigIfMissing, arg.Name, arg.SystemPrompt)
+	return err
 }
 
-const listAssistantSkills = `-- name: ListAssistantSkills :many
+const listAssistantConfigSkills = `-- name: ListAssistantConfigSkills :many
 SELECT s.id, s.key, s.name, s.description, s.content, s.files, s.created_by, s.created_at, s.updated_at
-FROM assistant_skills asks
-JOIN skills s ON s.id = asks.skill_id
-WHERE asks.assistant_id = $1
-ORDER BY asks.position ASC, s.id ASC
+FROM assistant_config_skills acs
+JOIN skills s ON s.id = acs.skill_id
+WHERE acs.config_id = 1
+ORDER BY acs.position ASC, s.id ASC
 `
 
-func (q *Queries) ListAssistantSkills(ctx context.Context, assistantID int64) ([]Skill, error) {
-	rows, err := q.db.Query(ctx, listAssistantSkills, assistantID)
+func (q *Queries) ListAssistantConfigSkills(ctx context.Context) ([]Skill, error) {
+	rows, err := q.db.Query(ctx, listAssistantConfigSkills)
 	if err != nil {
 		return nil, err
 	}
@@ -478,39 +303,31 @@ func (q *Queries) ListAssistantSkills(ctx context.Context, assistantID int64) ([
 	return items, nil
 }
 
-const listSkillsByAssistantIDs = `-- name: ListSkillsByAssistantIDs :many
-SELECT asks.assistant_id, s.id, s.key, s.name, s.description, s.content
-FROM assistant_skills asks
-JOIN skills s ON s.id = asks.skill_id
-WHERE asks.assistant_id = ANY($1::bigint[])
-ORDER BY asks.assistant_id ASC, asks.position ASC, s.id ASC
+const listAssistantMessages = `-- name: ListAssistantMessages :many
+SELECT id, session_id, role, content, thinking, tool_calls, written_specs, created_at
+FROM assistant_messages
+WHERE session_id = $1
+ORDER BY id ASC
 `
 
-type ListSkillsByAssistantIDsRow struct {
-	AssistantID int64
-	ID          int64
-	Key         string
-	Name        string
-	Description string
-	Content     string
-}
-
-func (q *Queries) ListSkillsByAssistantIDs(ctx context.Context, dollar_1 []int64) ([]ListSkillsByAssistantIDsRow, error) {
-	rows, err := q.db.Query(ctx, listSkillsByAssistantIDs, dollar_1)
+func (q *Queries) ListAssistantMessages(ctx context.Context, sessionID int64) ([]AssistantMessage, error) {
+	rows, err := q.db.Query(ctx, listAssistantMessages, sessionID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := []ListSkillsByAssistantIDsRow{}
+	items := []AssistantMessage{}
 	for rows.Next() {
-		var i ListSkillsByAssistantIDsRow
+		var i AssistantMessage
 		if err := rows.Scan(
-			&i.AssistantID,
 			&i.ID,
-			&i.Key,
-			&i.Name,
-			&i.Description,
+			&i.SessionID,
+			&i.Role,
 			&i.Content,
+			&i.Thinking,
+			&i.ToolCalls,
+			&i.WrittenSpecs,
+			&i.CreatedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -522,161 +339,188 @@ func (q *Queries) ListSkillsByAssistantIDs(ctx context.Context, dollar_1 []int64
 	return items, nil
 }
 
-const touchAssistantSession = `-- name: TouchAssistantSession :one
+const listAssistantSessionsByOwner = `-- name: ListAssistantSessionsByOwner :many
+SELECT id, owner_user_id, project_id, spec_dir, title, cli_session_id, created_at, updated_at
+FROM assistant_sessions
+WHERE owner_user_id = $1
+ORDER BY updated_at DESC, id DESC
+`
+
+func (q *Queries) ListAssistantSessionsByOwner(ctx context.Context, ownerUserID int64) ([]AssistantSession, error) {
+	rows, err := q.db.Query(ctx, listAssistantSessionsByOwner, ownerUserID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []AssistantSession{}
+	for rows.Next() {
+		var i AssistantSession
+		if err := rows.Scan(
+			&i.ID,
+			&i.OwnerUserID,
+			&i.ProjectID,
+			&i.SpecDir,
+			&i.Title,
+			&i.CliSessionID,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const touchAssistantSessionAfterTurn = `-- name: TouchAssistantSessionAfterTurn :one
 UPDATE assistant_sessions
 SET
     title = COALESCE(NULLIF($2, ''), title),
+    cli_session_id = $3,
     updated_at = NOW()
 WHERE id = $1
-RETURNING id, assistant_id, title, created_by, created_at, updated_at, worker_id, workspace_path, spec_dir, project_id, cli_session_id
+RETURNING id, owner_user_id, project_id, spec_dir, title, cli_session_id, created_at, updated_at
 `
 
-type TouchAssistantSessionParams struct {
-	ID      int64
-	Column2 any
+type TouchAssistantSessionAfterTurnParams struct {
+	ID           int64
+	Column2      any
+	CliSessionID string
 }
 
-func (q *Queries) TouchAssistantSession(ctx context.Context, arg TouchAssistantSessionParams) (AssistantSession, error) {
-	row := q.db.QueryRow(ctx, touchAssistantSession, arg.ID, arg.Column2)
+func (q *Queries) TouchAssistantSessionAfterTurn(ctx context.Context, arg TouchAssistantSessionAfterTurnParams) (AssistantSession, error) {
+	row := q.db.QueryRow(ctx, touchAssistantSessionAfterTurn, arg.ID, arg.Column2, arg.CliSessionID)
 	var i AssistantSession
 	err := row.Scan(
 		&i.ID,
-		&i.AssistantID,
+		&i.OwnerUserID,
+		&i.ProjectID,
+		&i.SpecDir,
 		&i.Title,
-		&i.CreatedBy,
+		&i.CliSessionID,
 		&i.CreatedAt,
 		&i.UpdatedAt,
-		&i.WorkerID,
-		&i.WorkspacePath,
-		&i.SpecDir,
-		&i.ProjectID,
-		&i.CliSessionID,
 	)
 	return i, err
 }
 
-const updateAssistant = `-- name: UpdateAssistant :one
-UPDATE assistants
+const updateAssistantConfig = `-- name: UpdateAssistantConfig :one
+UPDATE assistant_config
 SET
+    mode = $1,
     name = $2,
-    description = $3,
-    provider = $4,
-    model = $5,
+    cli_type = $3,
+    extra_args = $4,
+    provider = $5,
     base_url = $6,
-    api_key_encrypted = $7,
-    api_key_masked = $8,
-    api_key_env = $9,
-    temperature = $10,
-    max_tokens = $11,
-    system_prompt = $12,
-    workspace_path = $13,
-    spec_dir = $14,
+    model = $7,
+    api_key_encrypted = $8,
+    api_key_masked = $9,
+    api_key_env = $10,
+    system_prompt = $11,
+    temperature = $12,
+    max_tokens = $13,
     updated_at = NOW()
-WHERE id = $1
-RETURNING id, key, name, description, provider, model, base_url, api_key_encrypted, api_key_masked, api_key_env, temperature, max_tokens, system_prompt, created_by, created_at, updated_at, workspace_path, spec_dir
+WHERE id = 1
+RETURNING id, mode, name, cli_type, extra_args, provider, base_url, model, api_key_encrypted, api_key_masked, api_key_env, system_prompt, temperature, max_tokens, updated_at
 `
 
-type UpdateAssistantParams struct {
-	ID              int64
+type UpdateAssistantConfigParams struct {
+	Mode            string
 	Name            string
-	Description     string
+	CliType         string
+	ExtraArgs       []byte
 	Provider        string
-	Model           string
 	BaseUrl         string
+	Model           string
 	ApiKeyEncrypted string
 	ApiKeyMasked    string
 	ApiKeyEnv       string
+	SystemPrompt    string
 	Temperature     *float64
 	MaxTokens       *int32
-	SystemPrompt    string
-	WorkspacePath   string
-	SpecDir         string
 }
 
-func (q *Queries) UpdateAssistant(ctx context.Context, arg UpdateAssistantParams) (Assistant, error) {
-	row := q.db.QueryRow(ctx, updateAssistant,
-		arg.ID,
+func (q *Queries) UpdateAssistantConfig(ctx context.Context, arg UpdateAssistantConfigParams) (AssistantConfig, error) {
+	row := q.db.QueryRow(ctx, updateAssistantConfig,
+		arg.Mode,
 		arg.Name,
-		arg.Description,
+		arg.CliType,
+		arg.ExtraArgs,
 		arg.Provider,
-		arg.Model,
 		arg.BaseUrl,
+		arg.Model,
 		arg.ApiKeyEncrypted,
 		arg.ApiKeyMasked,
 		arg.ApiKeyEnv,
+		arg.SystemPrompt,
 		arg.Temperature,
 		arg.MaxTokens,
-		arg.SystemPrompt,
-		arg.WorkspacePath,
-		arg.SpecDir,
 	)
-	var i Assistant
+	var i AssistantConfig
 	err := row.Scan(
 		&i.ID,
-		&i.Key,
+		&i.Mode,
 		&i.Name,
-		&i.Description,
+		&i.CliType,
+		&i.ExtraArgs,
 		&i.Provider,
-		&i.Model,
 		&i.BaseUrl,
+		&i.Model,
 		&i.ApiKeyEncrypted,
 		&i.ApiKeyMasked,
 		&i.ApiKeyEnv,
+		&i.SystemPrompt,
 		&i.Temperature,
 		&i.MaxTokens,
-		&i.SystemPrompt,
-		&i.CreatedBy,
-		&i.CreatedAt,
 		&i.UpdatedAt,
-		&i.WorkspacePath,
-		&i.SpecDir,
 	)
 	return i, err
 }
 
-const updateAssistantSession = `-- name: UpdateAssistantSession :one
+const updateAssistantSessionByOwner = `-- name: UpdateAssistantSessionByOwner :one
 UPDATE assistant_sessions
 SET
-    title = COALESCE(NULLIF($3, ''), title),
-    worker_id = $4,
-    workspace_path = $5,
-    spec_dir = $6,
+    title = $3,
+    project_id = $4,
+    spec_dir = $5,
+    cli_session_id = $6,
     updated_at = NOW()
-WHERE id = $1 AND assistant_id = $2
-RETURNING id, assistant_id, title, created_by, created_at, updated_at, worker_id, workspace_path, spec_dir, project_id, cli_session_id
+WHERE id = $1 AND owner_user_id = $2
+RETURNING id, owner_user_id, project_id, spec_dir, title, cli_session_id, created_at, updated_at
 `
 
-type UpdateAssistantSessionParams struct {
-	ID            int64
-	AssistantID   int64
-	Column3       any
-	WorkerID      *int64
-	WorkspacePath string
-	SpecDir       string
+type UpdateAssistantSessionByOwnerParams struct {
+	ID           int64
+	OwnerUserID  int64
+	Title        string
+	ProjectID    *int64
+	SpecDir      string
+	CliSessionID string
 }
 
-func (q *Queries) UpdateAssistantSession(ctx context.Context, arg UpdateAssistantSessionParams) (AssistantSession, error) {
-	row := q.db.QueryRow(ctx, updateAssistantSession,
+func (q *Queries) UpdateAssistantSessionByOwner(ctx context.Context, arg UpdateAssistantSessionByOwnerParams) (AssistantSession, error) {
+	row := q.db.QueryRow(ctx, updateAssistantSessionByOwner,
 		arg.ID,
-		arg.AssistantID,
-		arg.Column3,
-		arg.WorkerID,
-		arg.WorkspacePath,
+		arg.OwnerUserID,
+		arg.Title,
+		arg.ProjectID,
 		arg.SpecDir,
+		arg.CliSessionID,
 	)
 	var i AssistantSession
 	err := row.Scan(
 		&i.ID,
-		&i.AssistantID,
+		&i.OwnerUserID,
+		&i.ProjectID,
+		&i.SpecDir,
 		&i.Title,
-		&i.CreatedBy,
+		&i.CliSessionID,
 		&i.CreatedAt,
 		&i.UpdatedAt,
-		&i.WorkerID,
-		&i.WorkspacePath,
-		&i.SpecDir,
-		&i.ProjectID,
-		&i.CliSessionID,
 	)
 	return i, err
 }

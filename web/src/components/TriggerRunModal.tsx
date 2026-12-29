@@ -13,11 +13,21 @@ interface TriggerRunModalProps {
   open: boolean
   workflow: WorkflowDTO | null
   projects: ProjectDTO[]
+  initialProjectId?: number | null
+  initialSpecPath?: string
   onClose: () => void
   onTriggered: (runId: number) => void
 }
 
-export function TriggerRunModal({ open, workflow, projects, onClose, onTriggered }: TriggerRunModalProps) {
+export function TriggerRunModal({
+  open,
+  workflow,
+  projects,
+  initialProjectId,
+  initialSpecPath,
+  onClose,
+  onTriggered,
+}: TriggerRunModalProps) {
   const [projectId, setProjectId] = useState<number | null>(null)
   const [specPath, setSpecPath] = useState('')
   const [baseBranch, setBaseBranch] = useState('')
@@ -37,19 +47,21 @@ export function TriggerRunModal({ open, workflow, projects, onClose, onTriggered
     return JSON.stringify(workflow.definition).includes('${run.spec_path}')
   }, [workflow])
 
-  // 初始化默认值
+  // 初始化默认值（支持从 Spec 小助手带入 initialProjectId / initialSpecPath）
   useEffect(() => {
     if (!open || !workflow) return
     const initialProj =
-      projects.find((p) => p.id === workflow.default_project_id) || (projects.length > 0 ? projects[0] : null)
+      projects.find((p) => p.id === initialProjectId) ||
+      projects.find((p) => p.id === workflow.default_project_id) ||
+      (projects.length > 0 ? projects[0] : null)
     setProjectId(initialProj ? initialProj.id : null)
     setWorkspaceMode(initialProj?.workspace_mode || 'git_worktree')
     setBaseBranch(initialProj?.default_branch || '')
-    setSpecPath('')
+    setSpecPath(initialSpecPath || '')
     setParamsText(JSON.stringify(workflow.definition?.params || {}, null, 2))
     setError('')
     setMetaHint('')
-  }, [open, workflow, projects])
+  }, [open, workflow, projects, initialProjectId, initialSpecPath])
 
   // 切换 Project 时动态拉取 Specs 列表与 Git 分支
   useEffect(() => {

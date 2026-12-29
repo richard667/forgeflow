@@ -73,8 +73,9 @@ func TestSpec005_B1_B2_B3_B4_SkillCRUD(t *testing.T) {
 	srv := harness.StartServer(t, "")
 	token := srv.SignToken(t, "tester")
 
-	// Empty list returns [] not null (B2)
-	status, _, raw := srv.DoJSON(t, http.MethodGet, "/api/v1/skills", token, nil)
+	// Empty filtered list returns [] not null (B2)
+	// Note: server startup seeds built-in "grill-me" skill per Spec 006 B1.
+	status, _, raw := srv.DoJSON(t, http.MethodGet, "/api/v1/skills?keyword=nonexistent-skill-xyz", token, nil)
 	if status != http.StatusOK {
 		t.Fatalf("list empty skills expected 200, got %d body=%s", status, string(raw))
 	}

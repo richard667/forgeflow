@@ -25,9 +25,9 @@ func TestHTTPClient_ProvidersAndSanitization(t *testing.T) {
 		}
 	})
 
-	t.Run("huggingface_openai_compatible", func(t *testing.T) {
-		const secret = "hf_super_secret_token_999"
-		t.Setenv("TEST_HF_TOKEN", secret)
+	t.Run("openai_compatible_and_reject_huggingface", func(t *testing.T) {
+		const secret = "sk-openai-super-secret-token-999"
+		t.Setenv("TEST_OPENAI_TOKEN", secret)
 
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path != "/v1/chat/completions" {
@@ -38,7 +38,7 @@ func TestHTTPClient_ProvidersAndSanitization(t *testing.T) {
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"choices": []map[string]any{
-					{"message": map[string]string{"content": "hello from hf"}},
+					{"message": map[string]string{"content": "hello from openai"}},
 				},
 			})
 		}))
@@ -46,18 +46,28 @@ func TestHTTPClient_ProvidersAndSanitization(t *testing.T) {
 
 		c := NewHTTPClient(srv.Client())
 		resp, err := c.Chat(context.Background(), Request{
-			Provider:  "huggingface",
-			Model:     "Qwen/Qwen2.5-Coder-32B-Instruct",
+			Provider:  "openai_compatible",
+			Model:     "gpt-4o-mini",
 			BaseURL:   srv.URL + "/v1",
-			APIKeyEnv: "TEST_HF_TOKEN",
+			APIKeyEnv: "TEST_OPENAI_TOKEN",
 			System:    "sys",
 			Messages:  []Message{{Role: "user", Content: "hi"}},
 		})
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if resp.Content != "hello from hf" {
+		if resp.Content != "hello from openai" {
 			t.Fatalf("unexpected content: %q", resp.Content)
+		}
+
+		// Spec 006 B2/Must Not: huggingface provider is no longer supported
+		if _, err := c.Chat(context.Background(), Request{
+			Provider: "huggingface",
+			Model:    "qwen",
+			APIKey:   secret,
+			Messages: []Message{{Role: "user", Content: "hi"}},
+		}); err == nil {
+			t.Fatalf("expected error for removed huggingface provider")
 		}
 	})
 

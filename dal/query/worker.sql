@@ -105,8 +105,7 @@ RETURNING id, name, token_hash, is_builtin, revoked, labels, host_info, work_roo
 SELECT
     (SELECT COUNT(*)::bigint FROM projects p WHERE p.worker_id = $1) AS project_count,
     (SELECT COUNT(*)::bigint FROM agents a WHERE a.pinned_worker_id = $1) AS agent_count,
-    (SELECT COUNT(*)::bigint FROM workflow_runs wr WHERE wr.worker_id = $1 AND wr.status IN (1, 2, 3)) AS active_run_count,
-    (SELECT COUNT(*)::bigint FROM assistant_sessions s WHERE s.worker_id = $1) AS session_count;
+    (SELECT COUNT(*)::bigint FROM workflow_runs wr WHERE wr.worker_id = $1 AND wr.status IN (1, 2, 3)) AS active_run_count;
 
 -- name: DeleteWorker :execrows
 DELETE FROM workers

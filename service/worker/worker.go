@@ -698,10 +698,10 @@ func (s *workerService) Delete(ctx context.Context, id int64) error {
 		if rErr != nil {
 			return fmt.Errorf("count references for worker %d: %w", id, rErr)
 		}
-		if refs.ProjectCount > 0 || refs.AgentCount > 0 || refs.ActiveRunCount > 0 || refs.SessionCount > 0 {
+		if refs.ProjectCount > 0 || refs.AgentCount > 0 || refs.ActiveRunCount > 0 {
 			return errcode.Conflict(fmt.Sprintf(
-				"worker %q is still referenced (projects=%d, pinned_agents=%d, active_runs=%d, assistant_sessions=%d); unbind or finish them before deleting",
-				w.Name, refs.ProjectCount, refs.AgentCount, refs.ActiveRunCount, refs.SessionCount,
+				"worker %q is still referenced (projects=%d, pinned_agents=%d, active_runs=%d); unbind or finish them before deleting",
+				w.Name, refs.ProjectCount, refs.AgentCount, refs.ActiveRunCount,
 			))
 		}
 		if cErr := q.CancelWorkerTasksByWorkerID(ctx, id); cErr != nil {
