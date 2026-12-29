@@ -1048,6 +1048,26 @@ func ResolveWorkflowBindings(
 	lookupAgent func(key string) (*MaterializedAgentProfile, error),
 	lookupAssistant func(key string) (*ResolvedAssistantMeta, error),
 ) (json.RawMessage, *Definition, error) {
+	return resolveWorkflowBindings(raw, boundWorker, lookupAgent, lookupAssistant, true)
+}
+
+// ResolveWorkflowBindingsStrict 在新发布或更新模板时严格解析引用（R02：禁止不存在的 CLI agent_ref 静默回退到同名助手）。
+func ResolveWorkflowBindingsStrict(
+	raw json.RawMessage,
+	boundWorker *BoundWorkerMeta,
+	lookupAgent func(key string) (*MaterializedAgentProfile, error),
+	lookupAssistant func(key string) (*ResolvedAssistantMeta, error),
+) (json.RawMessage, *Definition, error) {
+	return resolveWorkflowBindings(raw, boundWorker, lookupAgent, lookupAssistant, false)
+}
+
+func resolveWorkflowBindings(
+	raw json.RawMessage,
+	boundWorker *BoundWorkerMeta,
+	lookupAgent func(key string) (*MaterializedAgentProfile, error),
+	lookupAssistant func(key string) (*ResolvedAssistantMeta, error),
+	allowLegacyFallback bool,
+) (json.RawMessage, *Definition, error) {
 	def, err := ValidateDefinition(raw)
 	if err != nil {
 		return nil, nil, err
@@ -1095,8 +1115,8 @@ func ResolveWorkflowBindings(
 				var lErr error
 				prof, lErr = lookupAgent(agentRef)
 				if lErr != nil {
-					// R02 兼容升级：旧版 37354f0 工作流通过 agent_ref 引用已迁移至 assistants 的 LLM 档案（且未绑定 worker）
-					if boundWorker == nil && (s.Type == consts.StepTypeChat || s.Type == consts.StepTypeAgent) && lookupAssistant != nil {
+					// R02 兼容升级：仅对历史已激活模板触发期保留 agent_ref -> assistant_ref 兼容回退，新发布模板严格校验。
+					if allowLegacyFallback && boundWorker == nil && (s.Type == consts.StepTypeChat || s.Type == consts.StepTypeAgent) && lookupAssistant != nil {
 						if meta, aErr := lookupAssistant(agentRef); aErr == nil && meta != nil {
 							assistantCache[agentRef] = meta
 							delete(withMap, "agent_ref")

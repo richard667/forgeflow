@@ -376,26 +376,21 @@ func (s *runService) AppendWorkerTaskLogs(ctx context.Context, workerID, taskID 
 		return fmt.Errorf("append worker task logs: %w", err)
 	}
 
-	// F08: 严格按 worker_tasks 绑定的 (revision, attempt) 写入 step_attempts，杜绝重试互相覆写或跨修订污染。
+	// F08/F15: 按 worker_tasks 绑定的 (revision, attempt) 增量追加到 step_attempts，避免每次日志上报往返传输整段大文本。
 	if sr, sErr := dal.Get().GetStepRun(ctx, gen.GetStepRunParams{
 		RunID:   row.RunID,
 		StepKey: row.StepKey,
 	}); sErr == nil && sr.Revision == row.Revision {
 		now := time.Now().UTC()
-		_, _ = dal.Get().UpsertStepAttempt(ctx, gen.UpsertStepAttemptParams{
-			RunID:        row.RunID,
-			StepKey:      row.StepKey,
-			Revision:     row.Revision,
-			Attempt:      maxInt32(row.Attempt, 1),
-			Status:       sr.Status,
-			Stdout:       row.Stdout,
-			Stderr:       row.Stderr,
-			ExitCode:     nil,
-			Artifacts:    []byte(`[]`),
-			Outputs:      []byte(`{}`),
-			ErrorMessage: nil,
-			StartedAt:    derefTime(sr.StartedAt, now),
-			FinishedAt:   nil,
+		_ = dal.Get().AppendStepAttemptLogs(ctx, gen.AppendStepAttemptLogsParams{
+			RunID:     row.RunID,
+			StepKey:   row.StepKey,
+			Revision:  row.Revision,
+			Attempt:   maxInt32(row.Attempt, 1),
+			Status:    sr.Status,
+			Stdout:    stdout,
+			Stderr:    stderr,
+			StartedAt: derefTime(sr.StartedAt, now),
 		})
 	}
 	return nil

@@ -1,6 +1,9 @@
 package skill
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestSanitizeSkillRelativePath(t *testing.T) {
 	cases := []struct {
@@ -38,15 +41,30 @@ func TestSanitizeSkillRelativePath(t *testing.T) {
 	}
 }
 
-func TestValidateSkillFields_R36_PathTreeConflictsRejected(t *testing.T) {
+func TestValidateSkillFields_R36_F17_PathTreeConflictsAndRuneLength(t *testing.T) {
 	cases := [][]SkillFile{
 		{{Path: "a", Content: "file"}, {Path: "a/b", Content: "nested"}},
 		{{Path: "a/b", Content: "nested"}, {Path: "a", Content: "file"}},
 		{{Path: "SKILL.md/nested.txt", Content: "conflict with SKILL.md"}},
+		// F17: 大小写不敏感路径树与重名冲突
+		{{Path: "skill.md/foo.txt", Content: "lowercase SKILL.md dir conflict"}},
+		{{Path: "Ref/a.md", Content: "upper dir"}, {Path: "ref", Content: "lower file"}},
+		{{Path: "docs/Guide.md", Content: "first"}, {Path: "docs/guide.md", Content: "dup case-insensitive"}},
 	}
 	for i, files := range cases {
 		if _, _, _, err := validateSkillFields("Skill", "# Body", files); err == nil {
-			t.Fatalf("[R36] case %d: expected path tree conflict rejected for %+v", i, files)
+			t.Fatalf("[R36/F17] case %d: expected path tree conflict rejected for %+v", i, files)
 		}
+	}
+
+	// F17/R57: 中文字符数 <=128 允许，129 拒绝
+	if _, _, _, err := validateSkillFields(strings.Repeat("技", 60), "# Body", nil); err != nil {
+		t.Fatalf("[F17/R57] expected 60-rune Chinese skill name accepted, got %v", err)
+	}
+	if _, _, _, err := validateSkillFields(strings.Repeat("技", 128), "# Body", nil); err != nil {
+		t.Fatalf("[F17/R57] expected 128-rune Chinese skill name accepted, got %v", err)
+	}
+	if _, _, _, err := validateSkillFields(strings.Repeat("技", 129), "# Body", nil); err == nil {
+		t.Fatalf("[F17/R57] expected 129-rune Chinese skill name rejected")
 	}
 }

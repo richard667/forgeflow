@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	sq "github.com/Masterminds/squirrel"
 	"github.com/jackc/pgx/v5"
@@ -181,7 +182,7 @@ func (s *workerService) Enroll(ctx context.Context, in EnrollInput) (EnrollResul
 		return EnrollResult{}, errcode.InvalidParam("enroll_token is required")
 	}
 	name := strings.TrimSpace(in.Name)
-	if name == "" || len(name) > 128 {
+	if name == "" || utf8.RuneCountInString(name) > 128 {
 		return EnrollResult{}, errcode.InvalidParam("name is required and must be <= 128 chars")
 	}
 

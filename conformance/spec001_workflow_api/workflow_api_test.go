@@ -157,9 +157,6 @@ func TestSpec001_B3_B4_B5_B6_E4_WorkflowCRUDLifecycle(t *testing.T) {
 	}
 
 	// B3: 创建第一条模板
-	t.Run("B3_create", func(t *testing.T) {
-		_ = struct{ spec string }{spec: "B3"}
-	})
 	createBody := readFixture(t, "create_valid.json")
 	status, _, raw := srv.DoJSON(t, http.MethodPost, "/api/v1/workflows", token, createBody)
 	if status != http.StatusCreated {
@@ -265,8 +262,6 @@ func TestSpec001_B3_B4_B5_B6_E4_WorkflowCRUDLifecycle(t *testing.T) {
 	if len(listed.Data.Items) != 1 || listed.Data.Items[0].ID != created.Data.ID {
 		t.Fatalf("[B5] expected only 1 active workflow, got %+v", listed.Data.Items)
 	}
-
-	_ = []struct{ spec string }{{spec: "B4"}, {spec: "B5"}, {spec: "B6"}, {spec: "E4"}}
 }
 
 func TestSpec001_B7_B8_AuthLoginAndMe(t *testing.T) {
@@ -322,8 +317,6 @@ func TestSpec001_B7_B8_AuthLoginAndMe(t *testing.T) {
 	if unauthMeSt != http.StatusUnauthorized {
 		t.Fatalf("[E2] expected 401 on unauth /auth/me, got %d", unauthMeSt)
 	}
-
-	_ = []struct{ spec string }{{spec: "B7"}, {spec: "B8"}}
 }
 
 func TestSpec001_B9_WorkflowWorkerAndWorkspaceBinding(t *testing.T) {
@@ -399,8 +392,6 @@ func TestSpec001_B9_WorkflowWorkerAndWorkspaceBinding(t *testing.T) {
 		created.Data.WorkspacePath != "/tmp/demo-repo" || created.Data.WorkspaceMode != "in_place" {
 		t.Fatalf("[B9] unexpected bound workflow DTO: %+v", created.Data)
 	}
-
-	_ = []struct{ spec string }{{spec: "B9"}}
 }
 
 // TestSpec001_E3_R29_WhitespaceOnlyNameRejected 验证全空格工作流名称在创建和更新时均返回 400（R29）。
@@ -431,5 +422,62 @@ func TestSpec001_E3_R29_WhitespaceOnlyNameRejected(t *testing.T) {
 	st, _, raw = srv.DoJSON(t, http.MethodPut, fmt.Sprintf("/api/v1/workflows/%d", created.Data.ID), token, badUpd)
 	if st != http.StatusBadRequest {
 		t.Fatalf("[R29] whitespace-only name on update expected 400, got %d body=%s", st, string(raw))
+	}
+}
+
+// TestSpec001_B6_F16_R38_OptimisticLockExpectedVersion 验证 Workflow 更新的可选 expected_version 乐观锁冲突保护（F16 / R38）。
+func TestSpec001_B6_F16_R38_OptimisticLockExpectedVersion(t *testing.T) {
+	harness.ResetDB(t, "")
+	srv := harness.StartServer(t, "")
+	token := srv.SignToken(t, "admin")
+
+	st, _, raw := srv.DoJSON(t, http.MethodPost, "/api/v1/workflows", token, []byte(`{"name":"Optimistic Lock WF","definition":{}}`))
+	if st != http.StatusCreated {
+		t.Fatalf("create wf: %d %s", st, string(raw))
+	}
+	var created apiEnvelope[workflowDTO]
+	harness.MustDecodeJSON(t, raw, &created)
+	if created.Data.Version != 1 {
+		t.Fatalf("expected initial version 1, got %d", created.Data.Version)
+	}
+	wfPath := fmt.Sprintf("/api/v1/workflows/%d", created.Data.ID)
+
+	// 1. expected_version=1 匹配 -> 成功升至 v2
+	st, _, raw = srv.DoJSON(t, http.MethodPut, wfPath, token, []byte(`{"name":"Updated v2","status":"draft","definition":{},"expected_version":1}`))
+	if st != http.StatusOK {
+		t.Fatalf("[F16] update with matching expected_version=1 expected 200, got %d body=%s", st, string(raw))
+	}
+	var upd2 apiEnvelope[workflowDTO]
+	harness.MustDecodeJSON(t, raw, &upd2)
+	if upd2.Data.Version != 2 {
+		t.Fatalf("[F16] expected version 2, got %d", upd2.Data.Version)
+	}
+
+	// 2. 过期的 expected_version=1 -> 拒绝并返回 409/100409，不静默覆盖 v2
+	st, _, raw = srv.DoJSON(t, http.MethodPut, wfPath, token, []byte(`{"name":"Stale overwrite","status":"draft","definition":{},"expected_version":1}`))
+	if st != http.StatusConflict {
+		t.Fatalf("[F16] stale expected_version=1 expected 409, got %d body=%s", st, string(raw))
+	}
+	var conflictEnv apiEnvelope[any]
+	harness.MustDecodeJSON(t, raw, &conflictEnv)
+	if conflictEnv.Code != 100409 {
+		t.Fatalf("[F16] expected code 100409, got %d", conflictEnv.Code)
+	}
+
+	// 3. 向后兼容：省略 expected_version 仍可正常更新至 v3
+	st, _, raw = srv.DoJSON(t, http.MethodPut, wfPath, token, []byte(`{"name":"Compat v3","status":"draft","definition":{}}`))
+	if st != http.StatusOK {
+		t.Fatalf("[F16] backward-compat update without expected_version expected 200, got %d body=%s", st, string(raw))
+	}
+	var upd3 apiEnvelope[workflowDTO]
+	harness.MustDecodeJSON(t, raw, &upd3)
+	if upd3.Data.Version != 3 {
+		t.Fatalf("[F16] expected version 3, got %d", upd3.Data.Version)
+	}
+
+	// 4. 不存在的 workflow ID 带 expected_version 仍返回 404
+	st, _, _ = srv.DoJSON(t, http.MethodPut, "/api/v1/workflows/999999", token, []byte(`{"name":"Ghost","status":"draft","definition":{},"expected_version":1}`))
+	if st != http.StatusNotFound {
+		t.Fatalf("[F16] missing workflow expected 404, got %d", st)
 	}
 }

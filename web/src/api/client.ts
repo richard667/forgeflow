@@ -117,15 +117,22 @@ export const api = {
   async listAllWorkflows(filters?: { status?: string; keyword?: string }): Promise<WorkflowDTO[]> {
     const all: WorkflowDTO[] = []
     let cursor = ''
-    for (let i = 0; i < 50; i++) {
+    const maxPages = 200
+    for (let i = 0; i < maxPages; i++) {
       const qs = new URLSearchParams({ limit: '100' })
       if (filters?.status) qs.set('status', filters.status)
       if (filters?.keyword) qs.set('keyword', filters.keyword)
       if (cursor) qs.set('cursor', cursor)
       const data = await request<{ items: WorkflowDTO[]; next_cursor?: string }>(`/api/v1/workflows?${qs.toString()}`)
       all.push(...(data.items || []))
-      if (!data.next_cursor) break
+      if (!data.next_cursor) {
+        cursor = ''
+        break
+      }
       cursor = data.next_cursor
+    }
+    if (cursor) {
+      console.warn(`listAllWorkflows reached page cap (${maxPages}); additional workflows exist beyond cursor`)
     }
     return all
   },
@@ -159,6 +166,7 @@ export const api = {
       worker_id?: number | null
       workspace_path?: string
       workspace_mode?: WorkspaceMode
+      expected_version?: number
     },
   ): Promise<WorkflowDTO> {
     return request<WorkflowDTO>(`/api/v1/workflows/${id}`, {
@@ -170,7 +178,7 @@ export const api = {
   // === Runs ===
   async createRun(
     workflowId: number,
-    body: { trigger_type?: string; params?: Record<string, unknown> },
+    body: { trigger_type?: string; params?: Record<string, unknown>; expected_version?: number },
   ): Promise<RunDetail> {
     return request<RunDetail>(`/api/v1/workflows/${workflowId}/runs`, {
       method: 'POST',

@@ -1,7 +1,14 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { assertNoHorizontalOverflow, expect, loginAsAdmin, MOCK_LLM_BASE_URL, test } from './helpers/fixtures'
+import {
+  apiEnsureAssistant,
+  assertNoHorizontalOverflow,
+  expect,
+  loginAsAdmin,
+  MOCK_LLM_BASE_URL,
+  test,
+} from './helpers/fixtures'
 
 const tempRepoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'forgeflow-e2e-repo-'))
 
@@ -69,8 +76,9 @@ test.describe('Module 5: Singleton AI Assistant, Session Workspace, SSE Streamin
     page,
   }) => {
     await loginAsAdmin(page)
+    const assistant = await apiEnsureAssistant(page)
     await page.goto('/assistants')
-    await expect(page.getByText('E2E 需求 Spec 小助手').first()).toBeVisible()
+    await expect(page.getByText(assistant.name).first()).toBeVisible()
 
     await page.getByRole('button', { name: '配置' }).click()
     const modal = page.locator('.fixed.inset-0')
@@ -92,8 +100,9 @@ test.describe('Module 5: Singleton AI Assistant, Session Workspace, SSE Streamin
     page,
   }) => {
     await loginAsAdmin(page)
+    const assistant = await apiEnsureAssistant(page)
     await page.goto('/assistants')
-    await expect(page.getByText('E2E 需求 Spec 小助手（主力）').first()).toBeVisible()
+    await expect(page.getByText(assistant.name).first()).toBeVisible()
 
     // Bind Node & Repo directory directly in the chat session bar
     await page.getByLabel('会话仓库目录').fill(tempRepoDir)
@@ -132,7 +141,24 @@ test.describe('Module 5: Singleton AI Assistant, Session Workspace, SSE Streamin
     page,
   }) => {
     await loginAsAdmin(page)
+    const assistant = await apiEnsureAssistant(page)
+    const token = await page.evaluate(() => localStorage.getItem('forgeflow_token') || '')
+    const sessRes = await page.request.get(`/api/v1/assistants/${assistant.id}/sessions`, {
+      headers: { Authorization: `Bearer ${token}` },
+    })
+    const sessJson = (await sessRes.json()) as { data: { items: Array<{ id: number; workspace_path: string }> } }
+    const hasSeededSession = (sessJson.data.items || []).some((s) => s.workspace_path === tempRepoDir)
+
     await page.goto('/assistants')
+    await expect(page.getByText(assistant.name).first()).toBeVisible()
+
+    if (!hasSeededSession) {
+      await page.getByLabel('会话仓库目录').fill(tempRepoDir)
+      await page.getByPlaceholder('输入消息，Enter 发送，Shift+Enter 换行...').fill('请帮我起草一份通知中心的 Spec')
+      await page.getByRole('button', { name: '发送' }).click()
+      await expect(page.getByRole('button', { name: '写入此 Spec 到仓库' }).first()).toBeVisible({ timeout: 15_000 })
+      await page.reload()
+    }
 
     // Session workspace directory persisted across reload!
     await expect(page.getByLabel('会话仓库目录')).toHaveValue(tempRepoDir)
@@ -157,7 +183,24 @@ test.describe('Module 5: Singleton AI Assistant, Session Workspace, SSE Streamin
     page,
   }) => {
     await loginAsAdmin(page)
+    const assistant = await apiEnsureAssistant(page)
+    const token = await page.evaluate(() => localStorage.getItem('forgeflow_token') || '')
+    const sessRes = await page.request.get(`/api/v1/assistants/${assistant.id}/sessions`, {
+      headers: { Authorization: `Bearer ${token}` },
+    })
+    const sessJson = (await sessRes.json()) as { data: { items: Array<{ id: number; workspace_path: string }> } }
+    const hasSeededSession = (sessJson.data.items || []).some((s) => s.workspace_path === tempRepoDir)
+
     await page.goto('/assistants')
+    await expect(page.getByText(assistant.name).first()).toBeVisible()
+
+    if (!hasSeededSession) {
+      await page.getByLabel('会话仓库目录').fill(tempRepoDir)
+      await page.getByPlaceholder('输入消息，Enter 发送，Shift+Enter 换行...').fill('请帮我起草一份通知中心的 Spec')
+      await page.getByRole('button', { name: '发送' }).click()
+      await expect(page.getByRole('button', { name: '写入此 Spec 到仓库' }).first()).toBeVisible({ timeout: 15_000 })
+    }
+
     await expect(page.locator('.markdown-body h1', { hasText: '需求 Spec：用户通知中心' })).toBeVisible()
     await expect(page.getByLabel('会话仓库目录')).toHaveValue(tempRepoDir)
 
@@ -186,8 +229,9 @@ test.describe('Module 5: Singleton AI Assistant, Session Workspace, SSE Streamin
     page,
   }) => {
     await loginAsAdmin(page)
+    const assistant = await apiEnsureAssistant(page)
     await page.goto('/assistants')
-    await expect(page.getByText('E2E 需求 Spec 小助手（主力）').first()).toBeVisible()
+    await expect(page.getByText(assistant.name).first()).toBeVisible()
 
     // Create two clean sessions A and B
     await page.getByRole('button', { name: '新对话' }).click()

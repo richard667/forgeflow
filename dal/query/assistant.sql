@@ -70,6 +70,13 @@ JOIN skills s ON s.id = asks.skill_id
 WHERE asks.assistant_id = $1
 ORDER BY asks.position ASC, s.id ASC;
 
+-- name: ListSkillsByAssistantIDs :many
+SELECT asks.assistant_id, s.id, s.key, s.name, s.description, s.content
+FROM assistant_skills asks
+JOIN skills s ON s.id = asks.skill_id
+WHERE asks.assistant_id = ANY($1::bigint[])
+ORDER BY asks.assistant_id ASC, asks.position ASC, s.id ASC;
+
 -- name: CreateAssistantSession :one
 INSERT INTO assistant_sessions (
     assistant_id,

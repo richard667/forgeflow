@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -81,14 +82,17 @@ type listAgentsResp struct {
 	Total int         `json:"total"`
 }
 
+// maxAgentBodyBytes 限制 CLI Agent 创建/更新请求体上限（2 MiB，F17）。
+const maxAgentBodyBytes = 2 << 20
+
 // Create 创建独立 CLI Agent（Spec 004 B5）。
 func Create(c *gin.Context) {
 	ctx := c.Request.Context()
 	reqID := logger.RequestIDFromContext(ctx)
 
-	raw, err := io.ReadAll(c.Request.Body)
+	raw, err := readBoundedBody(c.Request.Body)
 	if err != nil {
-		writeError(c, errcode.InvalidParam("failed to read request body"))
+		writeError(c, err)
 		return
 	}
 	if hasPlaintextAPIKey(raw) {
@@ -181,9 +185,9 @@ func Update(c *gin.Context) {
 		writeError(c, errcode.InvalidParam("invalid agent id"))
 		return
 	}
-	raw, err := io.ReadAll(c.Request.Body)
+	raw, err := readBoundedBody(c.Request.Body)
 	if err != nil {
-		writeError(c, errcode.InvalidParam("failed to read request body"))
+		writeError(c, err)
 		return
 	}
 	if hasPlaintextAPIKey(raw) {
@@ -233,13 +237,46 @@ func Delete(c *gin.Context) {
 	c.JSON(http.StatusOK, common.OK(reqID, gin.H{"deleted": true, "id": id}))
 }
 
+func readBoundedBody(r io.Reader) ([]byte, error) {
+	raw, err := io.ReadAll(io.LimitReader(r, maxAgentBodyBytes+1))
+	if err != nil {
+		return nil, errcode.InvalidParam("failed to read request body")
+	}
+	if len(raw) > maxAgentBodyBytes {
+		return nil, errcode.InvalidParam("request body exceeds 2MB limit")
+	}
+	return raw, nil
+}
+
+// hasPlaintextAPIKey 递归且忽略大小写检查 JSON 载荷中是否夹带明文 api_key/apikey 字段（F17）。
 func hasPlaintextAPIKey(raw []byte) bool {
-	var m map[string]any
-	if err := json.Unmarshal(raw, &m); err != nil {
+	var v any
+	if err := json.Unmarshal(raw, &v); err != nil {
 		return false
 	}
-	_, exists := m["api_key"]
-	return exists
+	return containsAPIKeyField(v)
+}
+
+func containsAPIKeyField(v any) bool {
+	switch cur := v.(type) {
+	case map[string]any:
+		for k, val := range cur {
+			norm := strings.ToLower(strings.TrimSpace(k))
+			if norm == "api_key" || norm == "apikey" || norm == "api-key" {
+				return true
+			}
+			if containsAPIKeyField(val) {
+				return true
+			}
+		}
+	case []any:
+		for _, item := range cur {
+			if containsAPIKeyField(item) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func toResp(a agentsvc.Agent) agentResp {

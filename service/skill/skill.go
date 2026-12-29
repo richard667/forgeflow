@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	sq "github.com/Masterminds/squirrel"
 	"github.com/jackc/pgx/v5"
@@ -244,7 +245,7 @@ func (s *skillService) Delete(ctx context.Context, id int64) error {
 
 func validateSkillFields(name, content string, files []SkillFile) (string, string, []byte, error) {
 	n := strings.TrimSpace(name)
-	if n == "" || len(n) > 128 {
+	if n == "" || utf8.RuneCountInString(n) > 128 {
 		return "", "", nil, errors.New("name is required and must be <= 128 chars")
 	}
 	c := strings.TrimSpace(content)
@@ -253,23 +254,25 @@ func validateSkillFields(name, content string, files []SkillFile) (string, strin
 	}
 
 	normalized := make([]SkillFile, 0, len(files))
-	seen := make(map[string]bool, len(files)+1)
-	seen["SKILL.md"] = true
+	// F17: 路径树去重与父子冲突校验忽略大小写，兼容 macOS/Windows 不区分大小写文件系统。
+	seen := make(map[string]string, len(files)+1)
+	seen["skill.md"] = "SKILL.md"
 	for _, f := range files {
 		cleanPath, err := sanitizeSkillRelativePath(f.Path)
 		if err != nil {
 			return "", "", nil, err
 		}
-		if seen[cleanPath] {
-			return "", "", nil, fmt.Errorf("duplicate or reserved skill file path %q", cleanPath)
+		lowerPath := strings.ToLower(cleanPath)
+		if existing, dup := seen[lowerPath]; dup {
+			return "", "", nil, fmt.Errorf("duplicate or reserved skill file path %q (conflicts with %q)", cleanPath, existing)
 		}
-		// R36: 校验路径树冲突（避免 a 与 a/b 或 SKILL.md/foo 同存导致物化目录/文件冲突）。
-		for existing := range seen {
-			if strings.HasPrefix(cleanPath, existing+"/") || strings.HasPrefix(existing, cleanPath+"/") {
-				return "", "", nil, fmt.Errorf("skill file path %q conflicts with %q", cleanPath, existing)
+		// R36/F17: 校验路径树冲突（避免 a 与 a/b、Ref 与 ref/a 或 skill.md/foo 同存导致物化目录/文件冲突）。
+		for existingLower, existingOrig := range seen {
+			if strings.HasPrefix(lowerPath, existingLower+"/") || strings.HasPrefix(existingLower, lowerPath+"/") {
+				return "", "", nil, fmt.Errorf("skill file path %q conflicts with %q", cleanPath, existingOrig)
 			}
 		}
-		seen[cleanPath] = true
+		seen[lowerPath] = cleanPath
 		normalized = append(normalized, SkillFile{
 			Path:    cleanPath,
 			Content: f.Content,

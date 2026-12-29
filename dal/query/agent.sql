@@ -63,3 +63,10 @@ FROM agent_skills ags
 JOIN skills s ON s.id = ags.skill_id
 WHERE ags.agent_id = $1
 ORDER BY ags.position ASC, s.id ASC;
+
+-- name: ListSkillsByAgentIDs :many
+SELECT ags.agent_id, s.id, s.key, s.name, s.description, s.content, s.files
+FROM agent_skills ags
+JOIN skills s ON s.id = ags.skill_id
+WHERE ags.agent_id = ANY($1::bigint[])
+ORDER BY ags.agent_id ASC, ags.position ASC, s.id ASC;

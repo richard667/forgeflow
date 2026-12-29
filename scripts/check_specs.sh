@@ -30,6 +30,12 @@ cat >"$tmp_readme" <<'EOF'
 |---|---|---|
 EOF
 
+# 0. 禁止 conformance 中使用 `_ = ... spec:` 形式的无执行占位赋值（F20 / R44）
+if grep -rnE '^[[:space:]]*_[[:space:]]*=.*spec:' "$CONF_DIR" --include='*_test.go' >&2; then
+  echo "ERROR: placeholder '_ = ... spec:' assignments are forbidden in conformance/" >&2
+  errors=$((errors + 1))
+fi
+
 # 1. 遍历所有 spec 文件：生成索引行 + 校验映射与编号引用
 for spec_file in "$SPECS_DIR"/[0-9][0-9][0-9]-*.md; do
   [ -e "$spec_file" ] || continue
@@ -53,29 +59,55 @@ for spec_file in "$SPECS_DIR"/[0-9][0-9][0-9]-*.md; do
     continue
   fi
 
-  # 非 Not implemented：校验 conformance 目录或显式路径存在
+  # 非 Not implemented：校验 conformance 目录或显式路径存在，并校验显式引用的路径均有效
   target_conf=""
   if [ -d "$expected_conf_dir" ]; then
     target_conf="$expected_conf_dir"
-  else
-    explicit_rel="$(printf '%s\n' "$conf_section" | grep -oE 'conformance/[^)`" ]+' | head -n 1 || true)"
-    if [ -n "$explicit_rel" ] && [ -e "$ROOT_DIR/$explicit_rel" ]; then
-      target_conf="$ROOT_DIR/$explicit_rel"
-    else
-      echo "ERROR: $base.md missing conformance directory $conf_slug/ and no valid explicit path in ## Conformance" >&2
+  fi
+  explicit_paths="$(printf '%s\n' "$conf_section" | grep -oE 'conformance/[^)`" ]+' || true)"
+  for rel in $explicit_paths; do
+    if [ ! -e "$ROOT_DIR/$rel" ]; then
+      echo "ERROR: $base.md references missing conformance path: $rel" >&2
       errors=$((errors + 1))
-      continue
+    elif [ -z "$target_conf" ]; then
+      target_conf="$ROOT_DIR/$rel"
     fi
+  done
+  if [ -z "$target_conf" ]; then
+    echo "ERROR: $base.md missing conformance directory $conf_slug/ and no valid explicit path in ## Conformance" >&2
+    errors=$((errors + 1))
+    continue
   fi
 
-  # 校验每条 B*/E* 编号在 conformance 测试中至少被引用一次
+  # 校验每条 B*/E* 编号在真实执行的 TestSpecNNN_ 函数名或表驱动 spec: "ID" 行中至少被引用一次
   ids="$(grep -oE '\*\*[BE][0-9]+\*\*' "$spec_file" | tr -d '*' | sort -u || true)"
   for id in $ids; do
-    if ! grep -rqE "(TestSpec${num}_${id}_|spec:[[:space:]]*\"${id}\")" "$target_conf"; then
+    if ! grep -rqE "(^func[[:space:]]+TestSpec${num}_([A-Za-z0-9]+_)*${id}(_|\()|^[[:space:]]*[^/_].*spec:[[:space:]]*\"${id}\")" "$target_conf" --include='*_test.go'; then
       echo "ERROR: $base.md defines $id but no conformance test in $target_conf references it" >&2
       errors=$((errors + 1))
     fi
   done
+
+  # 反向编号校验：conformance 中 TestSpecNNN_... 或 spec: "ID" 引用的 B*/E* 编号必须存在于本 spec 中（R44）
+  if [ -d "$target_conf" ]; then
+    ref_ids="$(
+      {
+        grep -rhE "^func[[:space:]]+TestSpec${num}_" "$target_conf" --include='*_test.go' \
+          | sed -E "s/^func[[:space:]]+TestSpec${num}_([A-Za-z0-9_]+)\(.*/\1/" \
+          | tr '_' '\n' \
+          | grep -E '^[BE][0-9]+$' || true
+        grep -rhE '^[[:space:]]*[^/_].*spec:[[:space:]]*"[BE][0-9]+"' "$target_conf" --include='*_test.go' \
+          | grep -oE 'spec:[[:space:]]*"[BE][0-9]+"' \
+          | grep -oE '[BE][0-9]+' || true
+      } | sort -u
+    )"
+    for rid in $ref_ids; do
+      if ! printf '%s\n' "$ids" | grep -qx "$rid"; then
+        echo "ERROR: $target_conf references unknown spec ID $rid not defined in $base.md" >&2
+        errors=$((errors + 1))
+      fi
+    done
+  fi
 done
 
 # 2. 反向校验：每个 conformance/specNNN_* 必须有对应 spec

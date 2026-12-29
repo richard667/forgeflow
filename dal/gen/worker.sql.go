@@ -251,6 +251,46 @@ func (q *Queries) GetWorkerEnrollTokenByHash(ctx context.Context, tokenHash stri
 	return i, err
 }
 
+const listWorkersByIDs = `-- name: ListWorkersByIDs :many
+SELECT id, name, token_hash, is_builtin, revoked, labels, host_info, work_root, runtimes, last_heartbeat_at, created_by, created_at, updated_at
+FROM workers
+WHERE id = ANY($1::bigint[])
+`
+
+func (q *Queries) ListWorkersByIDs(ctx context.Context, dollar_1 []int64) ([]Worker, error) {
+	rows, err := q.db.Query(ctx, listWorkersByIDs, dollar_1)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []Worker{}
+	for rows.Next() {
+		var i Worker
+		if err := rows.Scan(
+			&i.ID,
+			&i.Name,
+			&i.TokenHash,
+			&i.IsBuiltin,
+			&i.Revoked,
+			&i.Labels,
+			&i.HostInfo,
+			&i.WorkRoot,
+			&i.Runtimes,
+			&i.LastHeartbeatAt,
+			&i.CreatedBy,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const revokeWorker = `-- name: RevokeWorker :one
 UPDATE workers
 SET

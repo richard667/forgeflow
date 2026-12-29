@@ -29,10 +29,11 @@ import (
 
 // CreateRunInput 定义触发 Workflow 执行实例的输入参数。
 type CreateRunInput struct {
-	WorkflowID  int64
-	TriggerType consts.TriggerType
-	TriggeredBy string
-	Params      map[string]any
+	WorkflowID      int64
+	TriggerType     consts.TriggerType
+	TriggeredBy     string
+	Params          map[string]any
+	ExpectedVersion *int32
 }
 
 // StepRunDetail 表示单个步骤实例的领域模型。
@@ -161,10 +162,11 @@ type PushBackAction struct {
 	Comments      string
 }
 
-// RunListFilter 定义全量运行历史查询的可选过滤条件（Spec 002 B13）。
+// RunListFilter 定义运行历史查询的可选过滤条件（Spec 002 B13 默认全量返回，支持可选 Limit 平滑扩展）。
 type RunListFilter struct {
 	WorkflowID *int64
 	Status     *consts.RunStatus
+	Limit      int
 }
 
 // RunSummary 表示运行历史列表中的单条摘要记录。
@@ -380,6 +382,15 @@ func (s *runService) CreateRun(ctx context.Context, in CreateRunInput) (RunDetai
 	if consts.WorkflowStatus(wf.Status) != consts.WorkflowStatusActive {
 		return RunDetail{}, errcode.InvalidParam("only active workflow can be triggered")
 	}
+	// R38: 支持可选 expected_version 校验，防止另一窗口发布新版本后静默运行非预期版本。
+	if in.ExpectedVersion != nil {
+		if *in.ExpectedVersion <= 0 {
+			return RunDetail{}, errcode.InvalidParam("expected_version must be positive")
+		}
+		if wf.Version != *in.ExpectedVersion {
+			return RunDetail{}, errcode.Conflict(fmt.Sprintf("workflow version conflict: expected v%d, current is v%d", *in.ExpectedVersion, wf.Version))
+		}
+	}
 
 	resolvedSnapshot, def, err := wfsvc.ResolveBindingsFromDAL(ctx, wf.WorkerID, wf.Definition)
 	if err != nil {
@@ -539,6 +550,9 @@ func (s *runService) ListRuns(ctx context.Context, filter RunListFilter) (RunLis
 		qb = qb.Where(sq.Eq{"r.status": int16(*filter.Status)})
 	}
 	qb = qb.OrderBy("r.created_at DESC", "r.id DESC")
+	if filter.Limit > 0 {
+		qb = qb.Limit(uint64(filter.Limit))
+	}
 
 	querySQL, args, err := qb.ToSql()
 	if err != nil {

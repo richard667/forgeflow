@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	sq "github.com/Masterminds/squirrel"
 	"github.com/jackc/pgx/v5"
@@ -283,13 +284,93 @@ func (s *agentService) List(ctx context.Context, filter ListFilter) (ListResult,
 		return ListResult{}, fmt.Errorf("iterate agent rows: %w", err)
 	}
 
+	if len(rawRows) == 0 {
+		return ListResult{Items: []Agent{}, Total: 0}, nil
+	}
+
+	// F15: 批量拉取所有 Agent 关联的 Skills 与 Worker 名称，消除 2N+1 查询。
+	agentIDs := make([]int64, 0, len(rawRows))
+	workerIDSet := make(map[int64]struct{})
+	for _, r := range rawRows {
+		agentIDs = append(agentIDs, r.ID)
+		if r.WorkerID != nil {
+			workerIDSet[*r.WorkerID] = struct{}{}
+		}
+	}
+
+	skillsByAgent := make(map[int64][]SkillRef, len(rawRows))
+	skillKeysByAgent := make(map[int64][]string, len(rawRows))
+	skillRows, err := dal.Get().ListSkillsByAgentIDs(ctx, agentIDs)
+	if err != nil {
+		return ListResult{}, fmt.Errorf("batch list skills for agents: %w", err)
+	}
+	for _, sr := range skillRows {
+		skillKeysByAgent[sr.AgentID] = append(skillKeysByAgent[sr.AgentID], sr.Key)
+		skillsByAgent[sr.AgentID] = append(skillsByAgent[sr.AgentID], SkillRef{
+			ID:          sr.ID,
+			Key:         sr.Key,
+			Name:        sr.Name,
+			Description: sr.Description,
+			Content:     sr.Content,
+			FilesJSON:   sr.Files,
+		})
+	}
+
+	workerNames := make(map[int64]string, len(workerIDSet))
+	if len(workerIDSet) > 0 {
+		wIDs := make([]int64, 0, len(workerIDSet))
+		for wid := range workerIDSet {
+			wIDs = append(wIDs, wid)
+		}
+		if wRows, wErr := dal.Get().ListWorkersByIDs(ctx, wIDs); wErr == nil {
+			for _, w := range wRows {
+				workerNames[w.ID] = w.Name
+			}
+		}
+	}
+
 	items := make([]Agent, 0, len(rawRows))
 	for _, r := range rawRows {
-		a, hErr := s.hydrateAgent(ctx, r)
-		if hErr != nil {
-			return ListResult{}, hErr
+		nodeLabels := make([]string, 0)
+		if len(r.NodeLabels) > 0 {
+			_ = json.Unmarshal(r.NodeLabels, &nodeLabels)
 		}
-		items = append(items, a)
+		extraArgs := make([]string, 0)
+		if len(r.ExtraArgs) > 0 {
+			_ = json.Unmarshal(r.ExtraArgs, &extraArgs)
+		}
+		skKeys := skillKeysByAgent[r.ID]
+		if skKeys == nil {
+			skKeys = make([]string, 0)
+		}
+		skList := skillsByAgent[r.ID]
+		if skList == nil {
+			skList = make([]SkillRef, 0)
+		}
+		workerName := ""
+		if r.WorkerID != nil {
+			workerName = workerNames[*r.WorkerID]
+		}
+		items = append(items, Agent{
+			ID:             r.ID,
+			Key:            r.Key,
+			Name:           r.Name,
+			Description:    r.Description,
+			BindingMode:    r.BindingMode,
+			WorkerID:       r.WorkerID,
+			WorkerName:     workerName,
+			CLIType:        r.CliType,
+			NodeLabels:     nodeLabels,
+			SkillKeys:      skKeys,
+			Skills:         skList,
+			AgentsMD:       r.AgentsMd,
+			SystemPrompt:   r.SystemPrompt,
+			PermissionMode: r.PermissionMode,
+			ExtraArgs:      extraArgs,
+			CreatedBy:      r.CreatedBy,
+			CreatedAt:      r.CreatedAt,
+			UpdatedAt:      r.UpdatedAt,
+		})
 	}
 	return ListResult{Items: items, Total: len(items)}, nil
 }
@@ -460,7 +541,7 @@ func validateFields(
 	extraArgs []string,
 ) (validatedFields, error) {
 	n := strings.TrimSpace(name)
-	if n == "" || len(n) > 128 {
+	if n == "" || utf8.RuneCountInString(n) > 128 {
 		return validatedFields{}, errors.New("name is required and must be <= 128 chars")
 	}
 

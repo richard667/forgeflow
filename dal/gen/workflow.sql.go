@@ -192,3 +192,63 @@ func (q *Queries) UpdateWorkflow(ctx context.Context, arg UpdateWorkflowParams) 
 	)
 	return i, err
 }
+
+const updateWorkflowIfVersion = `-- name: UpdateWorkflowIfVersion :one
+UPDATE workflows
+SET
+    name = $2,
+    description = $3,
+    status = $4,
+    definition = $5,
+    worker_id = $6,
+    workspace_path = $7,
+    workspace_mode = $8,
+    version = version + 1,
+    updated_at = NOW()
+WHERE id = $1
+  AND version = $9
+RETURNING id, key, name, description, status, definition, version, created_by, created_at, updated_at, worker_id, workspace_path, workspace_mode
+`
+
+type UpdateWorkflowIfVersionParams struct {
+	ID            int64
+	Name          string
+	Description   string
+	Status        int16
+	Definition    []byte
+	WorkerID      *int64
+	WorkspacePath string
+	WorkspaceMode string
+	Version       int32
+}
+
+func (q *Queries) UpdateWorkflowIfVersion(ctx context.Context, arg UpdateWorkflowIfVersionParams) (Workflow, error) {
+	row := q.db.QueryRow(ctx, updateWorkflowIfVersion,
+		arg.ID,
+		arg.Name,
+		arg.Description,
+		arg.Status,
+		arg.Definition,
+		arg.WorkerID,
+		arg.WorkspacePath,
+		arg.WorkspaceMode,
+		arg.Version,
+	)
+	var i Workflow
+	err := row.Scan(
+		&i.ID,
+		&i.Key,
+		&i.Name,
+		&i.Description,
+		&i.Status,
+		&i.Definition,
+		&i.Version,
+		&i.CreatedBy,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.WorkerID,
+		&i.WorkspacePath,
+		&i.WorkspaceMode,
+	)
+	return i, err
+}

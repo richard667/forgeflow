@@ -68,12 +68,26 @@ func LookupBoundWorkerMeta(ctx context.Context, workerID *int64) (*ir.BoundWorke
 
 // ResolveBindingsFromDAL 解析并校验工作流中引用的所有 CLI Agent（含绑定 Skills）与 AI 小助手，并物化到 Run 快照。
 func ResolveBindingsFromDAL(ctx context.Context, workerID *int64, raw json.RawMessage) (json.RawMessage, *ir.Definition, error) {
+	return resolveBindingsFromDAL(ctx, workerID, raw, false)
+}
+
+// ResolveBindingsStrictFromDAL 在模板发布上线时严格解析绑定（R02：禁止不存在的 agent_ref 回退到同名小助手）。
+func ResolveBindingsStrictFromDAL(ctx context.Context, workerID *int64, raw json.RawMessage) (json.RawMessage, *ir.Definition, error) {
+	return resolveBindingsFromDAL(ctx, workerID, raw, true)
+}
+
+func resolveBindingsFromDAL(ctx context.Context, workerID *int64, raw json.RawMessage, strict bool) (json.RawMessage, *ir.Definition, error) {
 	workerMeta, err := LookupBoundWorkerMeta(ctx, workerID)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	resolvedRaw, def, err := ir.ResolveWorkflowBindings(
+	resolveFn := ir.ResolveWorkflowBindings
+	if strict {
+		resolveFn = ir.ResolveWorkflowBindingsStrict
+	}
+
+	resolvedRaw, def, err := resolveFn(
 		raw,
 		workerMeta,
 		func(key string) (*ir.MaterializedAgentProfile, error) {

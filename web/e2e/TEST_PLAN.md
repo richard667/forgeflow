@@ -22,7 +22,7 @@ npm --prefix web run test:e2e:headed
 - 零意外 `console.error`
 - 无横向视口溢出（`scrollWidth <= innerWidth + 2`）
 
-## 测试用例矩阵（27 条）
+## 测试用例矩阵（28 条）
 
 | 模块 | 编号 | 文件 | 场景说明 |
 |---|---|---|---|
@@ -45,6 +45,7 @@ npm --prefix web run test:e2e:headed
 | AI 小助手 | `TC-ASST-03` | `05-assistants-and-streaming.spec.ts` | 真实流式 SSE、思考过程折叠、工具调用参数展开与 Markdown 排版 |
 | AI 小助手 | `TC-ASST-04` | `05-assistants-and-streaming.spec.ts` | 刷新持久化与多会话新建、切换、删除隔离 |
 | AI 小助手 | `TC-ASST-05` | `05-assistants-and-streaming.spec.ts` | 将生成的 Spec 直接写入绑定代码仓库目录并验证本地落盘文件 |
+| AI 小助手 | `TC-ASST-06` | `05-assistants-and-streaming.spec.ts` | 切换会话流式气泡隔离、写入弹窗禁用远程节点与自定义 `spec_dir` 继承 |
 | 工作流编排 | `TC-WF-01` | `06-workflow-editor.spec.ts` | 新建工作流弹窗校验与进入 React Flow 画布 |
 | 工作流编排 | `TC-WF-02` | `06-workflow-editor.spec.ts` | 同类/同 Agent 节点重复添加、重命名 `step.key`、复制与删除 |
 | 工作流编排 | `TC-WF-03` | `06-workflow-editor.spec.ts` | 节点正向连线与反向成环拦截提示 |

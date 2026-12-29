@@ -3,8 +3,25 @@ package assistant
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
+
+func TestValidateFields_F17_R57_ChineseRuneLength(t *testing.T) {
+	cn60 := strings.Repeat("助", 60)   // 180 UTF-8 bytes, 60 runes -> MUST pass
+	cn128 := strings.Repeat("手", 128) // 384 UTF-8 bytes, 128 runes -> MUST pass
+	cn129 := strings.Repeat("手", 129) // 129 runes -> MUST fail
+
+	if _, err := validateFields(cn60, "openai_compatible", "gpt-4o", "", nil, nil, "", ""); err != nil {
+		t.Fatalf("[F17/R57] expected 60-char Chinese assistant name accepted, got %v", err)
+	}
+	if _, err := validateFields(cn128, "openai_compatible", "gpt-4o", "", nil, nil, "", ""); err != nil {
+		t.Fatalf("[F17/R57] expected 128-char Chinese assistant name accepted, got %v", err)
+	}
+	if _, err := validateFields(cn129, "openai_compatible", "gpt-4o", "", nil, nil, "", ""); err == nil {
+		t.Fatalf("[F17/R57] expected 129-char Chinese assistant name rejected")
+	}
+}
 
 func TestResolveSafeSpecDir_F02RejectsSymlinkEscape(t *testing.T) {
 	ws := t.TempDir()

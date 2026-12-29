@@ -1,6 +1,9 @@
 package agent
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestValidateCLIAgentFields(t *testing.T) {
 	wid := int64(7)
@@ -54,6 +57,33 @@ func TestValidateCLIAgentFields(t *testing.T) {
 			workerID:       &wid,
 			cliType:        "claude",
 			permissionMode: "god_mode",
+			wantErr:        true,
+		},
+		{
+			name:           "F17/R57 60 chinese chars allowed",
+			agentName:      strings.Repeat("代", 60),
+			bindingMode:    "pinned",
+			workerID:       &wid,
+			cliType:        "claude",
+			permissionMode: "write_paths",
+			wantErr:        false,
+		},
+		{
+			name:           "F17/R57 128 chinese chars allowed",
+			agentName:      strings.Repeat("代", 128),
+			bindingMode:    "pinned",
+			workerID:       &wid,
+			cliType:        "claude",
+			permissionMode: "write_paths",
+			wantErr:        false,
+		},
+		{
+			name:           "F17/R57 129 chinese chars rejected",
+			agentName:      strings.Repeat("代", 129),
+			bindingMode:    "pinned",
+			workerID:       &wid,
+			cliType:        "claude",
+			permissionMode: "write_paths",
 			wantErr:        true,
 		},
 	}

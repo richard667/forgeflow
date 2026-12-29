@@ -470,6 +470,50 @@ func (q *Queries) ListAssistantSkills(ctx context.Context, assistantID int64) ([
 	return items, nil
 }
 
+const listSkillsByAssistantIDs = `-- name: ListSkillsByAssistantIDs :many
+SELECT asks.assistant_id, s.id, s.key, s.name, s.description, s.content
+FROM assistant_skills asks
+JOIN skills s ON s.id = asks.skill_id
+WHERE asks.assistant_id = ANY($1::bigint[])
+ORDER BY asks.assistant_id ASC, asks.position ASC, s.id ASC
+`
+
+type ListSkillsByAssistantIDsRow struct {
+	AssistantID int64
+	ID          int64
+	Key         string
+	Name        string
+	Description string
+	Content     string
+}
+
+func (q *Queries) ListSkillsByAssistantIDs(ctx context.Context, dollar_1 []int64) ([]ListSkillsByAssistantIDsRow, error) {
+	rows, err := q.db.Query(ctx, listSkillsByAssistantIDs, dollar_1)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListSkillsByAssistantIDsRow{}
+	for rows.Next() {
+		var i ListSkillsByAssistantIDsRow
+		if err := rows.Scan(
+			&i.AssistantID,
+			&i.ID,
+			&i.Key,
+			&i.Name,
+			&i.Description,
+			&i.Content,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const touchAssistantSession = `-- name: TouchAssistantSession :one
 UPDATE assistant_sessions
 SET

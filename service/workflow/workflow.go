@@ -55,14 +55,15 @@ type CreateInput struct {
 
 // UpdateInput 定义更新 Workflow 模板的输入参数。
 type UpdateInput struct {
-	ID            int64
-	Name          string
-	Description   string
-	Status        consts.WorkflowStatus
-	Definition    json.RawMessage
-	WorkerID      *int64
-	WorkspacePath string
-	WorkspaceMode string
+	ID              int64
+	Name            string
+	Description     string
+	Status          consts.WorkflowStatus
+	Definition      json.RawMessage
+	WorkerID        *int64
+	WorkspacePath   string
+	WorkspaceMode   string
+	ExpectedVersion *int32
 }
 
 // ListFilter 定义动态查询与游标分页条件。
@@ -257,9 +258,41 @@ func (s *workflowService) Update(ctx context.Context, in UpdateInput) (Workflow,
 		return Workflow{}, err
 	}
 	if in.Status == consts.WorkflowStatusActive {
-		if _, _, err := ResolveBindingsFromDAL(ctx, in.WorkerID, in.Definition); err != nil {
+		if _, _, err := ResolveBindingsStrictFromDAL(ctx, in.WorkerID, in.Definition); err != nil {
 			return Workflow{}, err
 		}
+	}
+
+	// F16/R38: 支持可选 expected_version 乐观锁，防止多标签页并发编辑静默覆盖。
+	if in.ExpectedVersion != nil {
+		if *in.ExpectedVersion <= 0 {
+			return Workflow{}, errcode.InvalidParam("expected_version must be positive")
+		}
+		row, err := dal.Get().UpdateWorkflowIfVersion(ctx, gen.UpdateWorkflowIfVersionParams{
+			ID:            in.ID,
+			Name:          trimmedName,
+			Description:   strings.TrimSpace(in.Description),
+			Status:        int16(in.Status),
+			Definition:    in.Definition,
+			WorkerID:      in.WorkerID,
+			WorkspacePath: strings.TrimSpace(in.WorkspacePath),
+			WorkspaceMode: wsMode,
+			Version:       *in.ExpectedVersion,
+		})
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				existing, gErr := dal.Get().GetWorkflowByID(ctx, in.ID)
+				if gErr != nil {
+					if errors.Is(gErr, pgx.ErrNoRows) {
+						return Workflow{}, errcode.NotFound("workflow not found")
+					}
+					return Workflow{}, fmt.Errorf("lookup workflow %d after version mismatch: %w", in.ID, gErr)
+				}
+				return Workflow{}, errcode.Conflict(fmt.Sprintf("workflow version conflict: expected v%d, current is v%d", *in.ExpectedVersion, existing.Version))
+			}
+			return Workflow{}, fmt.Errorf("update workflow %d: %w", in.ID, err)
+		}
+		return toDomain(row), nil
 	}
 
 	row, err := dal.Get().UpdateWorkflow(ctx, gen.UpdateWorkflowParams{

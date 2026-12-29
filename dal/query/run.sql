@@ -187,6 +187,25 @@ ON CONFLICT (run_id, step_key, revision, attempt) DO UPDATE SET
     finished_at = EXCLUDED.finished_at
 RETURNING id, run_id, step_key, revision, attempt, status, stdout, stderr, exit_code, artifacts, outputs, error_message, started_at, finished_at, created_at;
 
+-- name: AppendStepAttemptLogs :exec
+INSERT INTO workflow_step_attempts (
+    run_id,
+    step_key,
+    revision,
+    attempt,
+    status,
+    stdout,
+    stderr,
+    artifacts,
+    outputs,
+    started_at
+) VALUES (
+    $1, $2, $3, $4, $5, $6, $7, '[]'::jsonb, '{}'::jsonb, $8
+)
+ON CONFLICT (run_id, step_key, revision, attempt) DO UPDATE SET
+    stdout = workflow_step_attempts.stdout || EXCLUDED.stdout,
+    stderr = workflow_step_attempts.stderr || EXCLUDED.stderr;
+
 -- name: GetLatestStepAttempt :one
 SELECT id, run_id, step_key, revision, attempt, status, stdout, stderr, exit_code, artifacts, outputs, error_message, started_at, finished_at, created_at
 FROM workflow_step_attempts

@@ -42,6 +42,11 @@ SELECT id, name, token_hash, is_builtin, revoked, labels, host_info, work_root, 
 FROM workers
 WHERE id = $1;
 
+-- name: ListWorkersByIDs :many
+SELECT id, name, token_hash, is_builtin, revoked, labels, host_info, work_root, runtimes, last_heartbeat_at, created_by, created_at, updated_at
+FROM workers
+WHERE id = ANY($1::bigint[]);
+
 -- name: GetBuiltinWorker :one
 SELECT id, name, token_hash, is_builtin, revoked, labels, host_info, work_root, runtimes, last_heartbeat_at, created_by, created_at, updated_at
 FROM workers

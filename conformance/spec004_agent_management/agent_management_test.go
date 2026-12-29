@@ -215,7 +215,6 @@ func TestSpec004_B1_B2_B3_B4_WorkerEnrollHeartbeatRevoke(t *testing.T) {
 	if status != http.StatusNotFound {
 		t.Fatalf("get deleted worker expected 404, got %d", status)
 	}
-	_ = []struct{ spec string }{{spec: "B1"}, {spec: "B2"}, {spec: "B3"}, {spec: "B4"}}
 }
 
 func TestSpec004_B5_B6_B7_E2_E3_CLIAgentCRUD(t *testing.T) {
@@ -384,7 +383,6 @@ func TestSpec004_B5_B6_B7_E2_E3_CLIAgentCRUD(t *testing.T) {
 	if status != http.StatusNotFound {
 		t.Fatalf("get deleted agent expected 404, got %d", status)
 	}
-	_ = []struct{ spec string }{{spec: "B5"}, {spec: "B6"}, {spec: "B7"}, {spec: "E2"}, {spec: "E3"}}
 }
 
 func TestSpec004_B5_AutoGenerateKeyWhenOmitted(t *testing.T) {

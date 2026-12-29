@@ -136,7 +136,6 @@ func TestSpec005_B1_B2_B3_B4_SkillCRUD(t *testing.T) {
 	if status != http.StatusNotFound {
 		t.Fatalf("expected 404 after delete, got %d body=%s", status, string(raw))
 	}
-	_ = []struct{ spec string }{{spec: "B1"}, {spec: "B2"}, {spec: "B3"}, {spec: "B4"}}
 }
 
 func TestSpec005_E2_E3_ValidationAndConflicts(t *testing.T) {
@@ -176,5 +175,4 @@ func TestSpec005_E2_E3_ValidationAndConflicts(t *testing.T) {
 	if status != http.StatusNotFound {
 		t.Fatalf("expected 404, got %d body=%s", status, string(raw))
 	}
-	_ = []struct{ spec string }{{spec: "E2"}, {spec: "E3"}}
 }

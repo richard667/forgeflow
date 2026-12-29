@@ -292,8 +292,6 @@ func TestSpec003_B1_B2_E1_StaticValidation(t *testing.T) {
 			}
 		})
 	}
-
-	_ = []struct{ spec string }{{spec: "B1"}, {spec: "B2"}, {spec: "E1"}}
 }
 
 func TestSpec003_B3_B4_B5_B6_B7_B8_B9_B10_E4_EndToEndAIDevWorkflow(t *testing.T) {
@@ -475,11 +473,6 @@ func TestSpec003_B3_B4_B5_B6_B7_B8_B9_B10_E4_EndToEndAIDevWorkflow(t *testing.T)
 	if st != http.StatusOK || !strings.Contains(string(repBody), `"passed":true`) {
 		t.Fatalf("unexpected test report artifact: %d %s", st, string(repBody))
 	}
-
-	_ = []struct{ spec string }{
-		{spec: "B3"}, {spec: "B4"}, {spec: "B5"}, {spec: "B6"},
-		{spec: "B7"}, {spec: "B8"}, {spec: "B9"}, {spec: "B10"}, {spec: "E4"},
-	}
 }
 
 func TestSpec003_E2_E3_E5_E6_E7_ErrorContractsAndFallback(t *testing.T) {
@@ -616,8 +609,6 @@ func TestSpec003_E2_E3_E5_E6_E7_ErrorContractsAndFallback(t *testing.T) {
 	if st != http.StatusNotFound {
 		t.Fatalf("[E7] out-of-bounds file must not be synced to workspace, got status %d", st)
 	}
-
-	_ = []struct{ spec string }{{spec: "E2"}, {spec: "E3"}, {spec: "E5"}, {spec: "E6"}, {spec: "E7"}}
 }
 
 func TestSpec003_B11_B12_DualModeAssistantAndCLIAgent(t *testing.T) {
@@ -864,8 +855,6 @@ func TestSpec003_B11_B12_DualModeAssistantAndCLIAgent(t *testing.T) {
 	if findStep(t, done, "cli_step_2").Status != "succeeded" {
 		t.Fatalf("[B12] expected cli_step_2 succeeded, got %+v", done.Steps)
 	}
-
-	_ = []struct{ spec string }{{spec: "B11"}, {spec: "B12"}}
 }
 
 // TestSpec003_B5_B8_R13_R14_StaleDraftAndFailOnRejectGate 验证新需求追问后不误定稿旧草案（R13）及独立门禁 fail_on_reject 阻断下游（R14）。

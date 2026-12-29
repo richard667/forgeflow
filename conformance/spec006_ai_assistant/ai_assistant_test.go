@@ -304,7 +304,6 @@ func TestSpec006_B1_B2_B3_B4_B5_AssistantCRUDAndStandaloneChat(t *testing.T) {
 	if status != http.StatusOK {
 		t.Fatalf("delete assistant expected 200, got %d", status)
 	}
-	_ = []struct{ spec string }{{spec: "B1"}, {spec: "B2"}, {spec: "B3"}, {spec: "B4"}, {spec: "B5"}}
 }
 
 func TestSpec006_E2_E3_E4_ErrorsAndUpstreamFailure(t *testing.T) {
@@ -388,7 +387,6 @@ func TestSpec006_E2_E3_E4_ErrorsAndUpstreamFailure(t *testing.T) {
 	if len(msgList.Data.Items) != 0 {
 		t.Fatalf("expected 0 messages persisted on upstream failure, got %d", len(msgList.Data.Items))
 	}
-	_ = []struct{ spec string }{{spec: "E2"}, {spec: "E3"}, {spec: "E4"}}
 }
 
 func TestSpec006_B5_TrueStreamingThinkingAndToolCalls(t *testing.T) {

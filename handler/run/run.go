@@ -20,10 +20,11 @@ import (
 	"go.uber.org/zap"
 )
 
-// CreateRunRequest 定义触发工作流执行实例请求体（Spec 002 B4）。
+// CreateRunRequest 定义触发工作流执行实例请求体（Spec 002 B4 / R38）。
 type CreateRunRequest struct {
-	TriggerType string         `json:"trigger_type"`
-	Params      map[string]any `json:"params"`
+	TriggerType     string         `json:"trigger_type"`
+	Params          map[string]any `json:"params"`
+	ExpectedVersion *int32         `json:"expected_version,omitempty"`
 }
 
 // ApproveStepRequest 定义人工审批请求体（Spec 002 B11，approved 为必填 bool）。
@@ -90,10 +91,11 @@ func CreateRun(c *gin.Context) {
 	}
 
 	detail, err := service.Get().Run.CreateRun(ctx, runsvc.CreateRunInput{
-		WorkflowID:  wfID,
-		TriggerType: triggerType,
-		TriggeredBy: middleware.UserIDFromContext(ctx),
-		Params:      req.Params,
+		WorkflowID:      wfID,
+		TriggerType:     triggerType,
+		TriggeredBy:     middleware.UserIDFromContext(ctx),
+		Params:          req.Params,
+		ExpectedVersion: req.ExpectedVersion,
 	})
 	if err != nil {
 		writeError(c, err)
@@ -124,6 +126,14 @@ func ListRuns(c *gin.Context) {
 			return
 		}
 		filter.Status = &st
+	}
+	if rawLimit := strings.TrimSpace(c.Query("limit")); rawLimit != "" {
+		limit, err := strconv.Atoi(rawLimit)
+		if err != nil || limit <= 0 {
+			writeError(c, errcode.InvalidParam("invalid limit"))
+			return
+		}
+		filter.Limit = limit
 	}
 
 	res, err := service.Get().Run.ListRuns(ctx, filter)

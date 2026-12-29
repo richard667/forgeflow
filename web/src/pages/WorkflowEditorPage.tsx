@@ -412,6 +412,7 @@ function EditorCanvas() {
         worker_id: workerId,
         workspace_path: workspacePath.trim(),
         workspace_mode: workspaceMode,
+        expected_version: workflow.version,
       })
       setWorkflow(updated)
       setWfStatus(updated.status)
@@ -421,7 +422,12 @@ function EditorCanvas() {
         text: targetStatus === 'active' ? `已发布上线（v${updated.version}）` : `草稿已保存（v${updated.version}）`,
       })
     } catch (err) {
-      const msg = err instanceof ApiError ? err.message : '保存失败'
+      const msg =
+        err instanceof ApiError && err.status === 409
+          ? `工作流已被其他窗口更新（${err.message}），请刷新页面获取最新版本后再保存。`
+          : err instanceof ApiError
+            ? err.message
+            : '保存失败'
       setNotice({ type: 'err', text: msg })
       // 若后端报错指出 steps[i]，自动定位并高亮对应节点
       const m = msg.match(/definition\.steps\[(\d+)\]/)
@@ -441,10 +447,22 @@ function EditorCanvas() {
     if (!workflow) return
     try {
       const parsedParams = runParamsText.trim() ? (JSON.parse(runParamsText) as Record<string, unknown>) : {}
-      const run = await api.createRun(workflow.id, { trigger_type: 'manual', params: parsedParams })
+      const run = await api.createRun(workflow.id, {
+        trigger_type: 'manual',
+        params: parsedParams,
+        expected_version: workflow.version,
+      })
       setRunModalOpen(false)
       navigate(`/runs/${run.id}`)
     } catch (err) {
+      if (err instanceof ApiError && err.status === 409) {
+        setRunModalOpen(false)
+        setNotice({
+          type: 'err',
+          text: `工作流版本已变更（${err.message}），请刷新页面确认最新版本号后再触发。`,
+        })
+        return
+      }
       setNotice({ type: 'err', text: err instanceof Error ? err.message : '触发运行失败' })
     }
   }

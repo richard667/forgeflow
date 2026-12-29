@@ -9,7 +9,8 @@ import (
 )
 
 type Querier interface {
-	AppendWorkerTaskLogs(ctx context.Context, arg AppendWorkerTaskLogsParams) (WorkerTask, error)
+	AppendStepAttemptLogs(ctx context.Context, arg AppendStepAttemptLogsParams) error
+	AppendWorkerTaskLogs(ctx context.Context, arg AppendWorkerTaskLogsParams) (AppendWorkerTaskLogsRow, error)
 	CancelIncompleteStepRuns(ctx context.Context, runID int64) error
 	CancelOrphanWorkerTasks(ctx context.Context) error
 	CancelWorkerTask(ctx context.Context, id int64) error
@@ -72,9 +73,12 @@ type Querier interface {
 	ListAssistantSessions(ctx context.Context, assistantID int64) ([]AssistantSession, error)
 	ListAssistantSkills(ctx context.Context, assistantID int64) ([]Skill, error)
 	ListChatMessages(ctx context.Context, arg ListChatMessagesParams) ([]WorkflowChatMessage, error)
+	ListSkillsByAgentIDs(ctx context.Context, dollar_1 []int64) ([]ListSkillsByAgentIDsRow, error)
+	ListSkillsByAssistantIDs(ctx context.Context, dollar_1 []int64) ([]ListSkillsByAssistantIDsRow, error)
 	ListSkillsByKeys(ctx context.Context, dollar_1 []string) ([]Skill, error)
 	ListStepAttempts(ctx context.Context, arg ListStepAttemptsParams) ([]WorkflowStepAttempt, error)
 	ListStepRunsByRunID(ctx context.Context, runID int64) ([]WorkflowStepRun, error)
+	ListWorkersByIDs(ctx context.Context, dollar_1 []int64) ([]Worker, error)
 	MarkOrphanRunsFailed(ctx context.Context, errorMessage *string) error
 	MarkOrphanStepRunsFailed(ctx context.Context, errorMessage *string) error
 	ResetStepRunForRevision(ctx context.Context, arg ResetStepRunForRevisionParams) error
@@ -92,6 +96,7 @@ type Querier interface {
 	UpdateStepRunStateIfActive(ctx context.Context, arg UpdateStepRunStateIfActiveParams) (WorkflowStepRun, error)
 	UpdateWorkerHeartbeat(ctx context.Context, arg UpdateWorkerHeartbeatParams) (Worker, error)
 	UpdateWorkflow(ctx context.Context, arg UpdateWorkflowParams) (Workflow, error)
+	UpdateWorkflowIfVersion(ctx context.Context, arg UpdateWorkflowIfVersionParams) (Workflow, error)
 	UpsertStepAttempt(ctx context.Context, arg UpsertStepAttemptParams) (WorkflowStepAttempt, error)
 }
 

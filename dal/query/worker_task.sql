@@ -57,7 +57,7 @@ WHERE worker_tasks.id = $1
       WHERE sr.id = worker_tasks.step_run_id
         AND sr.revision = worker_tasks.revision
   )
-RETURNING worker_tasks.id, worker_tasks.worker_id, worker_tasks.run_id, worker_tasks.step_run_id, worker_tasks.step_key, worker_tasks.task_type, worker_tasks.status, worker_tasks.payload, worker_tasks.stdout, worker_tasks.stderr, worker_tasks.result, worker_tasks.created_at, worker_tasks.updated_at, worker_tasks.revision, worker_tasks.attempt;
+RETURNING worker_tasks.id, worker_tasks.worker_id, worker_tasks.run_id, worker_tasks.step_run_id, worker_tasks.step_key, worker_tasks.revision, worker_tasks.attempt;
 
 -- name: CompleteWorkerTask :one
 UPDATE worker_tasks

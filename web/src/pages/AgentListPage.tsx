@@ -17,51 +17,94 @@ const PERM_LABELS: Record<AgentPermissionMode, string> = {
   full_auto: '全自动执行 (full_auto)',
 }
 
-// R35: 支持带引号的 shell 参数序列化与解析，防止单个含空格的参数在编辑后被拆分。
+// R35: 使用与 JSON 兼容的双引号转义序列化，确保含空格、反斜线（如 C:\work\repo）、引号或换行符的参数编辑前后完全互逆。
 function formatShellArgs(args: string[]): string {
   return args
-    .map((arg) => (/[\s"']/.test(arg) ? JSON.stringify(arg) : arg))
+    .map((arg) => (/[\s"'\\\n\r\t]/.test(arg) ? JSON.stringify(arg) : arg))
     .join(' ')
 }
 
 function parseShellArgs(raw: string): string[] {
   const result: string[] = []
   let cur = ''
+  let inToken = false
   let quote: '"' | "'" | null = null
-  let escaped = false
   for (let i = 0; i < raw.length; i++) {
     const ch = raw[i]
-    if (escaped) {
-      cur += ch
-      escaped = false
-      continue
-    }
-    if (ch === '\\' && quote !== "'") {
-      escaped = true
-      continue
-    }
-    if (quote) {
-      if (ch === quote) {
-        quote = null
-      } else {
-        cur += ch
+    if (quote === '"') {
+      if (ch === '\\' && i + 1 < raw.length) {
+        const next = raw[i + 1]
+        if (next === 'n') {
+          cur += '\n'
+          i++
+          continue
+        }
+        if (next === 'r') {
+          cur += '\r'
+          i++
+          continue
+        }
+        if (next === 't') {
+          cur += '\t'
+          i++
+          continue
+        }
+        if (next === 'b') {
+          cur += '\b'
+          i++
+          continue
+        }
+        if (next === 'f') {
+          cur += '\f'
+          i++
+          continue
+        }
+        if (next === '\\' || next === '"' || next === '/') {
+          cur += next
+          i++
+          continue
+        }
+        if (next === 'u' && i + 5 < raw.length && /^[0-9a-fA-F]{4}$/.test(raw.slice(i + 2, i + 6))) {
+          cur += String.fromCharCode(parseInt(raw.slice(i + 2, i + 6), 16))
+          i += 5
+          continue
+        }
+        cur += next
+        i++
+        continue
       }
+      if (ch === '"') {
+        quote = null
+        continue
+      }
+      cur += ch
+      continue
+    }
+    if (quote === "'") {
+      if (ch === "'") {
+        quote = null
+        continue
+      }
+      cur += ch
       continue
     }
     if (ch === '"' || ch === "'") {
       quote = ch
+      inToken = true
       continue
     }
     if (/\s/.test(ch)) {
-      if (cur.length > 0) {
+      if (inToken) {
         result.push(cur)
         cur = ''
+        inToken = false
       }
       continue
     }
     cur += ch
+    inToken = true
   }
-  if (cur.length > 0) result.push(cur)
+  if (inToken) result.push(cur)
   return result
 }
 
@@ -96,8 +139,10 @@ export function AgentListPage() {
   const [modalOpen, setModalOpen] = useState(false)
   const [editingId, setEditingId] = useState<number | null>(null)
   const [editingKey, setEditingKey] = useState('')
+  const [editingOriginalBinding, setEditingOriginalBinding] = useState<{ worker_id: number | null; cli_type: string } | null>(null)
   const [form, setForm] = useState<AgentUpsertPayload>(EMPTY_FORM)
   const [extraArgsInput, setExtraArgsInput] = useState('')
+  const [extraArgsDirty, setExtraArgsDirty] = useState(false)
   const [saving, setSaving] = useState(false)
   const [modalError, setModalError] = useState('')
 
@@ -132,6 +177,7 @@ export function AgentListPage() {
       const wid = qWorker ? Number(qWorker) : null
       setEditingId(null)
       setEditingKey('')
+      setEditingOriginalBinding(null)
       setForm({
         ...structuredClone(EMPTY_FORM),
         binding_mode: 'pinned',
@@ -140,6 +186,7 @@ export function AgentListPage() {
         name: `${(qCLI || 'CLI').toUpperCase()} 研发 Agent`,
       })
       setExtraArgsInput('')
+      setExtraArgsDirty(false)
       setModalError('')
       setModalOpen(true)
       setSearchParams({}, { replace: true })
@@ -196,6 +243,7 @@ export function AgentListPage() {
   const openCreate = () => {
     setEditingId(null)
     setEditingKey('')
+    setEditingOriginalBinding(null)
     const preferredWorker = pickPreferredWorker()
     const firstCLI = preferredWorker?.runtimes.find((r) => r.available)?.cli_type || ''
     setForm({
@@ -205,6 +253,7 @@ export function AgentListPage() {
       cli_type: firstCLI,
     })
     setExtraArgsInput('')
+    setExtraArgsDirty(false)
     setModalError('')
     setModalOpen(true)
   }
@@ -212,7 +261,8 @@ export function AgentListPage() {
   const openEdit = (a: AgentDTO) => {
     setEditingId(a.id)
     setEditingKey(a.key)
-    // R35: 原样保留已绑定的 worker_id 与 cli_type，不在原 CLI 暂时不可用时静默切换节点或 CLI。
+    setEditingOriginalBinding({ worker_id: a.worker_id ?? null, cli_type: a.cli_type })
+    // R35: 原样保留已绑定的 worker_id、cli_type 与 extra_args，不在原 CLI 暂时不可用时静默切换或破坏原数组。
     setForm({
       name: a.name,
       description: a.description,
@@ -227,6 +277,7 @@ export function AgentListPage() {
       extra_args: a.extra_args || [],
     })
     setExtraArgsInput(formatShellArgs(a.extra_args || []))
+    setExtraArgsDirty(false)
     setModalError('')
     setModalOpen(true)
   }
@@ -267,13 +318,19 @@ export function AgentListPage() {
       setModalError('请先选择目标 Worker 节点')
       return
     }
-    if (!form.cli_type.trim() || !availableRuntimes.some((r) => r.cli_type === form.cli_type)) {
+    const keepingOriginalBinding =
+      editingId !== null &&
+      editingOriginalBinding !== null &&
+      form.worker_id === editingOriginalBinding.worker_id &&
+      form.cli_type === editingOriginalBinding.cli_type
+    if (!form.cli_type.trim() || (!keepingOriginalBinding && !availableRuntimes.some((r) => r.cli_type === form.cli_type))) {
       setModalError('请选择该节点上已发现且可用的 CLI 工具')
       return
     }
     setSaving(true)
     setModalError('')
-    const extraArgs = parseShellArgs(extraArgsInput)
+    // R35: 编辑时若未修改 extra_args 输入框，原样提交后端已有数组，避免任何不必要的解析改动。
+    const extraArgs = editingId !== null && !extraArgsDirty ? form.extra_args : parseShellArgs(extraArgsInput)
 
     const payload: AgentUpsertPayload = {
       name: form.name.trim(),
@@ -699,7 +756,10 @@ export function AgentListPage() {
                   <label className="mb-1 block text-xs font-medium text-slate-700">额外 CLI 启动参数（空格分隔，可选）</label>
                   <input
                     value={extraArgsInput}
-                    onChange={(e) => setExtraArgsInput(e.target.value)}
+                    onChange={(e) => {
+                      setExtraArgsInput(e.target.value)
+                      setExtraArgsDirty(true)
+                    }}
                     placeholder="如 --model sonnet --max-turns 10"
                     className="w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-xs"
                   />

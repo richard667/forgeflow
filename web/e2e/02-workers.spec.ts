@@ -1,4 +1,4 @@
-import { assertNoHorizontalOverflow, expect, loginAsAdmin, test } from './helpers/fixtures'
+import { apiEnsureWorkerWithCLI, assertNoHorizontalOverflow, expect, loginAsAdmin, test } from './helpers/fixtures'
 
 test.describe('Module 2: Worker Nodes & CLI Auto-Discovery (TC-WORKER)', () => {
   test('TC-WORKER-01: displays builtin local worker, online status, and discovered CLIs', async ({ page }) => {
@@ -51,14 +51,15 @@ test.describe('Module 2: Worker Nodes & CLI Auto-Discovery (TC-WORKER)', () => {
 
   test('TC-WORKER-04: quick-creates CLI Agent from discovered CLI card via deep link', async ({ page }) => {
     await loginAsAdmin(page)
+    // F19/R43: Deterministically ensure at least one online worker exposes an available CLI before asserting.
+    await apiEnsureWorkerWithCLI(page)
     await page.goto('/workers')
 
     const createAgentFromCLI = page.getByRole('button', { name: '基于此 CLI 创建 Agent →' }).first()
-    if ((await createAgentFromCLI.count()) > 0) {
-      await createAgentFromCLI.click()
-      await expect(page).toHaveURL(/\/agents/)
-      await expect(page.getByRole('heading', { name: '新建独立 CLI Agent' })).toBeVisible()
-      await page.getByRole('button', { name: '取消' }).click()
-    }
+    await expect(createAgentFromCLI).toBeVisible()
+    await createAgentFromCLI.click()
+    await expect(page).toHaveURL(/\/agents/)
+    await expect(page.getByRole('heading', { name: '新建独立 CLI Agent' })).toBeVisible()
+    await page.getByRole('button', { name: '取消' }).click()
   })
 })

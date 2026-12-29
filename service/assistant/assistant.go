@@ -418,13 +418,64 @@ func (s *assistantService) List(ctx context.Context, filter ListFilter) (ListRes
 		return ListResult{}, fmt.Errorf("iterate assistant rows: %w", err)
 	}
 
+	if len(rawRows) == 0 {
+		return ListResult{Items: []Assistant{}, Total: 0}, nil
+	}
+
+	// F15: 批量查询所有小助手绑定的 Skills，消除 N+1 查询。
+	asstIDs := make([]int64, 0, len(rawRows))
+	for _, r := range rawRows {
+		asstIDs = append(asstIDs, r.ID)
+	}
+	skillRows, err := dal.Get().ListSkillsByAssistantIDs(ctx, asstIDs)
+	if err != nil {
+		return ListResult{}, fmt.Errorf("batch list skills for assistants: %w", err)
+	}
+	skillKeysByAsst := make(map[int64][]string, len(rawRows))
+	skillsByAsst := make(map[int64][]SkillSummary, len(rawRows))
+	for _, sr := range skillRows {
+		skillKeysByAsst[sr.AssistantID] = append(skillKeysByAsst[sr.AssistantID], sr.Key)
+		skillsByAsst[sr.AssistantID] = append(skillsByAsst[sr.AssistantID], SkillSummary{
+			ID:          sr.ID,
+			Key:         sr.Key,
+			Name:        sr.Name,
+			Description: sr.Description,
+			Content:     sr.Content,
+		})
+	}
+
 	items := make([]Assistant, 0, len(rawRows))
 	for _, r := range rawRows {
-		a, hErr := s.hydrate(ctx, r)
-		if hErr != nil {
-			return ListResult{}, hErr
+		skKeys := skillKeysByAsst[r.ID]
+		if skKeys == nil {
+			skKeys = make([]string, 0)
 		}
-		items = append(items, a)
+		skList := skillsByAsst[r.ID]
+		if skList == nil {
+			skList = make([]SkillSummary, 0)
+		}
+		items = append(items, Assistant{
+			ID:            r.ID,
+			Key:           r.Key,
+			Name:          r.Name,
+			Description:   r.Description,
+			Provider:      r.Provider,
+			Model:         r.Model,
+			BaseURL:       r.BaseUrl,
+			HasAPIKey:     r.ApiKeyEncrypted != "",
+			APIKeyMasked:  r.ApiKeyMasked,
+			APIKeyEnv:     r.ApiKeyEnv,
+			Temperature:   r.Temperature,
+			MaxTokens:     r.MaxTokens,
+			SystemPrompt:  r.SystemPrompt,
+			WorkspacePath: r.WorkspacePath,
+			SpecDir:       r.SpecDir,
+			SkillKeys:     skKeys,
+			Skills:        skList,
+			CreatedBy:     r.CreatedBy,
+			CreatedAt:     r.CreatedAt,
+			UpdatedAt:     r.UpdatedAt,
+		})
 	}
 	return ListResult{Items: items, Total: len(items)}, nil
 }
@@ -1147,7 +1198,7 @@ type validatedAssistantFields struct {
 
 func validateFields(name, provider, model, apiKeyEnv string, maxTokens *int32, skillKeys []string, workspacePath, specDir string) (validatedAssistantFields, error) {
 	n := strings.TrimSpace(name)
-	if n == "" || len(n) > 128 {
+	if n == "" || utf8.RuneCountInString(n) > 128 {
 		return validatedAssistantFields{}, errors.New("name is required and must be <= 128 chars")
 	}
 	p := strings.TrimSpace(provider)

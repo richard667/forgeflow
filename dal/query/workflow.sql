@@ -39,6 +39,22 @@ SET
 WHERE id = $1
 RETURNING id, key, name, description, status, definition, version, created_by, created_at, updated_at, worker_id, workspace_path, workspace_mode;
 
+-- name: UpdateWorkflowIfVersion :one
+UPDATE workflows
+SET
+    name = $2,
+    description = $3,
+    status = $4,
+    definition = $5,
+    worker_id = $6,
+    workspace_path = $7,
+    workspace_mode = $8,
+    version = version + 1,
+    updated_at = NOW()
+WHERE id = $1
+  AND version = $9
+RETURNING id, key, name, description, status, definition, version, created_by, created_at, updated_at, worker_id, workspace_path, workspace_mode;
+
 -- name: DeleteWorkflow :execrows
 DELETE FROM workflows
 WHERE id = $1;

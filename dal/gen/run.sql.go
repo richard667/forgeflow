@@ -10,6 +10,51 @@ import (
 	"time"
 )
 
+const appendStepAttemptLogs = `-- name: AppendStepAttemptLogs :exec
+INSERT INTO workflow_step_attempts (
+    run_id,
+    step_key,
+    revision,
+    attempt,
+    status,
+    stdout,
+    stderr,
+    artifacts,
+    outputs,
+    started_at
+) VALUES (
+    $1, $2, $3, $4, $5, $6, $7, '[]'::jsonb, '{}'::jsonb, $8
+)
+ON CONFLICT (run_id, step_key, revision, attempt) DO UPDATE SET
+    stdout = workflow_step_attempts.stdout || EXCLUDED.stdout,
+    stderr = workflow_step_attempts.stderr || EXCLUDED.stderr
+`
+
+type AppendStepAttemptLogsParams struct {
+	RunID     int64
+	StepKey   string
+	Revision  int32
+	Attempt   int32
+	Status    int16
+	Stdout    string
+	Stderr    string
+	StartedAt time.Time
+}
+
+func (q *Queries) AppendStepAttemptLogs(ctx context.Context, arg AppendStepAttemptLogsParams) error {
+	_, err := q.db.Exec(ctx, appendStepAttemptLogs,
+		arg.RunID,
+		arg.StepKey,
+		arg.Revision,
+		arg.Attempt,
+		arg.Status,
+		arg.Stdout,
+		arg.Stderr,
+		arg.StartedAt,
+	)
+	return err
+}
+
 const cancelIncompleteStepRuns = `-- name: CancelIncompleteStepRuns :exec
 UPDATE workflow_step_runs
 SET

@@ -235,6 +235,20 @@ func TestResolveWorkflowBindings_R02LegacyAgentRefFallbackToAssistant(t *testing
 	if def.Assistants["legacy-analyst"].SystemPrompt != "Legacy system prompt" {
 		t.Fatalf("expected legacy system prompt frozen in def.Assistants, got %+v", def.Assistants["legacy-analyst"])
 	}
+
+	// R02: 严格模式（新模板发布上线）禁止不存在的 CLI agent_ref 静默回退到同名助手。
+	if _, _, strictErr := ResolveWorkflowBindingsStrict(
+		raw,
+		nil,
+		func(key string) (*MaterializedAgentProfile, error) {
+			return nil, os.ErrNotExist
+		},
+		func(key string) (*ResolvedAssistantMeta, error) {
+			return &ResolvedAssistantMeta{Key: key, Name: "Same Name Assistant"}, nil
+		},
+	); strictErr == nil {
+		t.Fatalf("[R02] expected ResolveWorkflowBindingsStrict to reject missing CLI agent_ref even when assistant shares key")
+	}
 }
 
 func TestValidateDefinition_R30_R31_StepKeyAndOutputPathRefValidation(t *testing.T) {

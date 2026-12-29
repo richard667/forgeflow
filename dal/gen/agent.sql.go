@@ -216,6 +216,52 @@ func (q *Queries) ListAgentSkills(ctx context.Context, agentID int64) ([]Skill, 
 	return items, nil
 }
 
+const listSkillsByAgentIDs = `-- name: ListSkillsByAgentIDs :many
+SELECT ags.agent_id, s.id, s.key, s.name, s.description, s.content, s.files
+FROM agent_skills ags
+JOIN skills s ON s.id = ags.skill_id
+WHERE ags.agent_id = ANY($1::bigint[])
+ORDER BY ags.agent_id ASC, ags.position ASC, s.id ASC
+`
+
+type ListSkillsByAgentIDsRow struct {
+	AgentID     int64
+	ID          int64
+	Key         string
+	Name        string
+	Description string
+	Content     string
+	Files       []byte
+}
+
+func (q *Queries) ListSkillsByAgentIDs(ctx context.Context, dollar_1 []int64) ([]ListSkillsByAgentIDsRow, error) {
+	rows, err := q.db.Query(ctx, listSkillsByAgentIDs, dollar_1)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListSkillsByAgentIDsRow{}
+	for rows.Next() {
+		var i ListSkillsByAgentIDsRow
+		if err := rows.Scan(
+			&i.AgentID,
+			&i.ID,
+			&i.Key,
+			&i.Name,
+			&i.Description,
+			&i.Content,
+			&i.Files,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const updateAgent = `-- name: UpdateAgent :one
 UPDATE agents
 SET

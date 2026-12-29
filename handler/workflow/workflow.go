@@ -30,13 +30,14 @@ type CreateWorkflowRequest struct {
 
 // UpdateWorkflowRequest 定义更新 Workflow 模板请求体。
 type UpdateWorkflowRequest struct {
-	Name          string          `json:"name" binding:"required,min=1,max=128"`
-	Description   string          `json:"description" binding:"max=1024"`
-	Status        string          `json:"status" binding:"required,oneof=draft active archived"`
-	Definition    json.RawMessage `json:"definition" binding:"required"`
-	WorkerID      *int64          `json:"worker_id"`
-	WorkspacePath string          `json:"workspace_path"`
-	WorkspaceMode string          `json:"workspace_mode"`
+	Name            string          `json:"name" binding:"required,min=1,max=128"`
+	Description     string          `json:"description" binding:"max=1024"`
+	Status          string          `json:"status" binding:"required,oneof=draft active archived"`
+	Definition      json.RawMessage `json:"definition" binding:"required"`
+	WorkerID        *int64          `json:"worker_id"`
+	WorkspacePath   string          `json:"workspace_path"`
+	WorkspaceMode   string          `json:"workspace_mode"`
+	ExpectedVersion *int32          `json:"expected_version,omitempty"`
 }
 
 // WorkflowDTO 定义对外暴露的 Workflow 模板数据结构。
@@ -188,14 +189,15 @@ func Update(c *gin.Context) {
 	}
 
 	wf, err := service.Get().Workflow.Update(ctx, wfsvc.UpdateInput{
-		ID:            id,
-		Name:          req.Name,
-		Description:   req.Description,
-		Status:        st,
-		Definition:    req.Definition,
-		WorkerID:      req.WorkerID,
-		WorkspacePath: req.WorkspacePath,
-		WorkspaceMode: req.WorkspaceMode,
+		ID:              id,
+		Name:            req.Name,
+		Description:     req.Description,
+		Status:          st,
+		Definition:      req.Definition,
+		WorkerID:        req.WorkerID,
+		WorkspacePath:   req.WorkspacePath,
+		WorkspaceMode:   req.WorkspaceMode,
+		ExpectedVersion: req.ExpectedVersion,
 	})
 	if err != nil {
 		writeError(c, err)

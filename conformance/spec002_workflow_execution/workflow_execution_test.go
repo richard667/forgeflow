@@ -189,11 +189,9 @@ func TestSpec002_B1_B2_E1_E2_E3_ValidationAndAuth(t *testing.T) {
 	if st != http.StatusBadRequest {
 		t.Fatalf("[E1] expected 400 on invalid trigger_type, got %d: %s", st, string(raw))
 	}
-
-	_ = []struct{ spec string }{{spec: "B1"}, {spec: "B2"}, {spec: "E1"}, {spec: "E2"}, {spec: "E3"}}
 }
 
-func TestSpec002_B3_B4_B5_B6_B7_B8_B9_B10_B11_E4_ParallelApprovalRestartAndArtifacts(t *testing.T) {
+func TestSpec002_B3_B4_B5_B6_B7_B8_B9_B10_B11_B13_E4_ParallelApprovalRestartAndArtifacts(t *testing.T) {
 	harness.ResetDB(t, "")
 	workDir := t.TempDir()
 	srv := harness.StartServerWithOptions(t, harness.ServerOptions{WorkDir: workDir})
@@ -380,12 +378,6 @@ func TestSpec002_B3_B4_B5_B6_B7_B8_B9_B10_B11_E4_ParallelApprovalRestartAndArtif
 	if st != http.StatusBadRequest {
 		t.Fatalf("[E1] expected 400 on invalid status filter, got %d: %s", st, string(badFilterRaw))
 	}
-
-	_ = []struct{ spec string }{
-		{spec: "B3"}, {spec: "B4"}, {spec: "B5"}, {spec: "B6"},
-		{spec: "B7"}, {spec: "B8"}, {spec: "B9"}, {spec: "B10"},
-		{spec: "B11"}, {spec: "B13"}, {spec: "E4"},
-	}
 }
 
 func TestSpec002_B10_B12_E5_RetryMissingArtifactTimeoutCancelAndOrphanRecovery(t *testing.T) {
@@ -495,8 +487,6 @@ func TestSpec002_B10_B12_E5_RetryMissingArtifactTimeoutCancelAndOrphanRecovery(t
 	if recovered.Data.Status != "failed" || findStep(t, recovered.Data, "slow").Status != "failed" {
 		t.Fatalf("[B5] expected orphan run & slow step marked failed after restart, got %+v", recovered.Data)
 	}
-
-	_ = []struct{ spec string }{{spec: "B10"}, {spec: "B12"}, {spec: "E5"}}
 }
 
 func TestSpec002_B14_B15_WorkerLongPollAndWorkspaceLock(t *testing.T) {
@@ -641,8 +631,6 @@ func TestSpec002_B14_B15_WorkerLongPollAndWorkspaceLock(t *testing.T) {
 	if st != http.StatusOK || !strings.Contains(string(raw), "hello-from-remote") {
 		t.Fatalf("[B14] expected streamed stdout in step logs, got %d %s", st, string(raw))
 	}
-
-	_ = []struct{ spec string }{{spec: "B14"}, {spec: "B15"}}
 }
 
 // TestSpec002_B15_R06_ConcurrentInPlaceBarrier 验证多并发起跑及路径别名下，同一 (worker_id, workspace_path) 仅允许 1 个 in_place Run（R06）。
@@ -1733,4 +1721,80 @@ func TestSpec002_B12_B14_R49_R52_R53_R54_HardeningSuite(t *testing.T) {
 	}
 
 	pollRunStatus(t, srv, token, run.Data.ID, "failed")
+}
+
+// TestSpec002_B4_B13_F15_R38_TriggerExpectedVersionAndOptionalListLimit 验证触发 Run 的 expected_version 冲突保护（R38）与列表可选 limit（F15）。
+func TestSpec002_B4_B13_F15_R38_TriggerExpectedVersionAndOptionalListLimit(t *testing.T) {
+	harness.ResetDB(t, "")
+	srv := harness.StartServer(t, "")
+	token := srv.SignToken(t, "admin")
+
+	st, _, raw := srv.DoJSON(t, http.MethodPost, "/api/v1/workflows", token, []byte(`{"name":"Trigger Lock WF","definition":{}}`))
+	if st != http.StatusCreated {
+		t.Fatalf("create wf: %d %s", st, string(raw))
+	}
+	var wf apiEnvelope[workflowDTO]
+	harness.MustDecodeJSON(t, raw, &wf)
+	wfPath := fmt.Sprintf("/api/v1/workflows/%d", wf.Data.ID)
+
+	actBody := []byte(`{"name":"Trigger Lock WF","status":"active","definition":{"schema_version":"v1","steps":[{"key":"echo_ok","name":"Echo","type":"command","with":{"cmd":"echo ok"}}]}}`)
+	st, _, raw = srv.DoJSON(t, http.MethodPut, wfPath, token, actBody)
+	if st != http.StatusOK {
+		t.Fatalf("activate wf: %d %s", st, string(raw))
+	}
+
+	// Workflow is now v2; triggering with stale expected_version=1 MUST return 409 Conflict
+	st, _, raw = srv.DoJSON(t, http.MethodPost, wfPath+"/runs", token, []byte(`{"expected_version":1}`))
+	if st != http.StatusConflict {
+		t.Fatalf("[R38] stale trigger expected_version=1 expected 409, got %d body=%s", st, string(raw))
+	}
+	var cEnv apiEnvelope[any]
+	harness.MustDecodeJSON(t, raw, &cEnv)
+	if cEnv.Code != 100409 {
+		t.Fatalf("[R38] expected code 100409, got %d", cEnv.Code)
+	}
+
+	// Triggering with matching expected_version=2 succeeds (Run #1) and omitting it also succeeds (Run #2)
+	var run1, run2 apiEnvelope[runDTO]
+	st, _, raw = srv.DoJSON(t, http.MethodPost, wfPath+"/runs", token, []byte(`{"expected_version":2}`))
+	if st != http.StatusCreated {
+		t.Fatalf("[R38] matching expected_version=2 expected 201, got %d body=%s", st, string(raw))
+	}
+	harness.MustDecodeJSON(t, raw, &run1)
+
+	st, _, raw = srv.DoJSON(t, http.MethodPost, wfPath+"/runs", token, []byte(`{}`))
+	if st != http.StatusCreated {
+		t.Fatalf("trigger run2: %d %s", st, string(raw))
+	}
+	harness.MustDecodeJSON(t, raw, &run2)
+
+	pollRunStatus(t, srv, token, run1.Data.ID, "succeeded")
+	pollRunStatus(t, srv, token, run2.Data.ID, "succeeded")
+
+	// Default list returns both runs (B13), while ?limit=1 returns 1 run (F15)
+	st, _, raw = srv.DoJSON(t, http.MethodGet, "/api/v1/runs", token, nil)
+	if st != http.StatusOK {
+		t.Fatalf("list runs: %d %s", st, string(raw))
+	}
+	var allRuns apiEnvelope[struct {
+		Items []map[string]any `json:"items"`
+		Total int              `json:"total"`
+	}]
+	harness.MustDecodeJSON(t, raw, &allRuns)
+	if allRuns.Data.Total != 2 {
+		t.Fatalf("[B13] expected 2 total runs, got %+v", allRuns.Data)
+	}
+
+	st, _, raw = srv.DoJSON(t, http.MethodGet, "/api/v1/runs?limit=1", token, nil)
+	if st != http.StatusOK {
+		t.Fatalf("list runs with limit=1: %d %s", st, string(raw))
+	}
+	var limited apiEnvelope[struct {
+		Items []map[string]any `json:"items"`
+		Total int              `json:"total"`
+	}]
+	harness.MustDecodeJSON(t, raw, &limited)
+	if len(limited.Data.Items) != 1 || limited.Data.Total != 1 {
+		t.Fatalf("[F15] expected 1 limited run, got %+v", limited.Data)
+	}
 }
