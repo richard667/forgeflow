@@ -12,17 +12,18 @@ Partially implemented (待按 RFC 001/004 落地)
 - 内部数据库索引实现、日志措辞与代码组织细节。
 
 ## Goal
-为 ≤10 人研发团队提供简洁、类型明确、防并发覆盖的纯流程 Workflow 模板管理接口、轻量 `admin`/`member` 成员认证体系，以及可被部署平台可靠探活的 liveness/readiness 探针。
+为 ≤10 人研发团队提供简洁、类型明确、防并发覆盖的纯流程 Workflow 模板管理接口、带即时吊销与防枚举能力的轻量 `admin`/`member` 成员认证体系，以及可被部署平台可靠探活的 liveness/readiness 探针。
 
 ## Terms
 - **Role（角色）**：团队用户角色，仅允许 `admin`（管理员）与 `member`（普通成员）。
+- **Token Version（`token_version`）**：用户维度的单调递增版本号，写入 JWT `ver` 声明并在每次受保护请求查库比对。
 - **Workflow 模板**：与具体机器和仓库路径解耦的纯流程定义（可选关联默认 `default_project_id`），在触发 Run 时指定实际目标 Project 与 Spec 文件。
 
 ## Invariants
 - **I1**: 所有 `/api/v1/*` 响应头（`X-Request-ID`）与响应体 `request_id` 保持一致，列表空结果必须序列化为 `[]` 而非 `null`。
 - **I2**: 探活接口（`/healthz`、`/readyz`）不受全局限流中间件阻断；启动期若数据库暂不可用，进程仍可启动对外提供探针（`/healthz` 返回 `200`，`/readyz` 返回 `503`）。
 - **I3**: 模板 `version` 在每次成功更新时单调递增；传入 `expected_version` 时绝不静默覆盖并发修改。
-- **I4**: 用户密码在数据库中仅存强哈希，严禁明文落盘或在任何响应/日志中回显；任意时刻系统中至少保留 1 名未禁用的 `admin` 账号；账号一旦被设为 `disabled = true`，其既有 JWT 在后续请求中立即失效（`401`）。
+- **I4**: 用户密码在数据库中仅以 `bcrypt` 强哈希存储（输入严格限制 `8..72` UTF-8 字节），严禁明文落盘或在任何响应/日志中回显；任意时刻系统中至少保留 1 名未禁用的 `admin` 账号；当账号被禁用、修改/重置密码或变更角色时，均递增 `token_version` 使该用户所有既有 JWT 立即失效（`401`），且受保护接口的权限判定一律以数据库实时 `role` 为准。
 
 ## Behavior
 
@@ -42,33 +43,35 @@ Partially implemented (待按 RFC 001/004 落地)
 
 ### 三、轻量团队认证与成员管理
 
-- **B7**: `POST /api/v1/auth/login` 无需鉴权，接收 `{ "username": "...", "password": "..." }`：
-  - 服务启动时若 `users` 表为空，依据服务端配置自动初始化首个 `admin` 账号（非 `prod` 环境默认 `admin`/`admin123`，`prod` 环境要求显式配置强密码）。
-  - 凭据匹配且账号未禁用（`disabled = false`）时签发 `HS256` 算法且含必填 `exp`、`sub`、`username`、`role` 声明的 Bearer JWT，返回 HTTP `200` 及 `{ "token": "...", "user": { "id", "username", "display_name", "role" }, "expires_in": <seconds> }`。
-- **B8**: 已登录用户个人接口（需有效 Bearer JWT）：
+- **B7**: `POST /api/v1/auth/login` 无需鉴权（受登录专项限流保护，超限按 E6 返回 `429`），接收 `{ "username": "...", "password": "..." }`：
+  - 服务启动时若 `users` 表为空，依据服务端配置自动初始化首个 `admin` 账号（非 `prod` 环境默认 `admin`/`admin123`；`prod` 环境若未配置长度 `8..72` 字节的 `FORGEFLOW_ADMIN_PASSWORD` 则启动期直接拒绝启动）。
+  - `username` 大小写不敏感匹配；用户不存在时仍执行固定哑 bcrypt 校验防时序侧信道；用户不存在、密码不匹配或账号已禁用统一返回完全一致的 `401` 错误响应。
+  - 凭据匹配且 `!disabled` 时签发 `HS256` 算法且含必填 `iss`、`exp`（按配置 TTL）、`sub`、`username`、`ver`（当前 `token_version`）声明的 Bearer JWT，返回 HTTP `200` 及 `{ "token": "...", "user": { "id", "username", "display_name", "role" }, "expires_in": <seconds> }`。
+- **B8**: 已登录用户个人接口（需有效 Bearer JWT，中间件校验签名、`HS256`、`iss`、`exp` 并查库校验用户存在、`!disabled`、`token_version == ver`，且以数据库实时 `role` 判定权限）：
   - `GET /api/v1/auth/me` 返回 HTTP `200` 及 `{ "id", "username", "display_name", "role" }`。
-  - `PUT /api/v1/auth/password` 接收 `{ "old_password": "...", "new_password": "..." }`（`new_password` 不少于 8 个字符），校验 `old_password` 正确后更新当前用户密码哈希，返回 HTTP `200`。
-- **B9**: 团队成员管理（仅 `admin` 角色可操作，普通 `member` 按 E5 返回 `403`）：
-  - `POST /api/v1/users` 创建团队成员：必填合法 `username`（2–32 位字母、数字、`-`/`_`/`.` 且全局唯一）、非空 `display_name`、`password`（不少于 8 个字符）与 `role`（`admin` | `member`，默认 `member`），返回 HTTP `201` 及不含密码字段的用户 DTO。
-  - `GET /api/v1/users` 按 `(created_at DESC, id DESC)` 一次性返回全量团队成员 `items`（空为 `[]`，绝不含 `password_hash`）与 `total`。
-  - `PUT /api/v1/users/:id` 更新成员 `display_name`、`role`、`disabled` 或重置 `password`（非空时须 >= 8 字符），返回 HTTP `200` 及用户 DTO；禁止将最后一名活跃 `admin` 降级或禁用。
-  - `DELETE /api/v1/users/:id` 删除指定成员，返回 HTTP `200`；禁止删除自身账号或最后一名活跃 `admin`。
+  - `PUT /api/v1/auth/password` 接收 `{ "old_password": "...", "new_password": "..." }`（`new_password` 须 `8..72` UTF-8 字节），校验 `old_password` 正确后更新密码哈希并递增 `token_version`（令该用户其他既有 JWT 立即失效），签发并返回 HTTP `200` 及 `{ "token", "expires_in" }` 新令牌。
+- **B9**: 团队成员管理（仅数据库实时 `role = "admin"` 可操作，普通 `member` 按 E5 返回 `403`）：
+  - `POST /api/v1/users` 创建团队成员：必填合法 `username`（规范化为小写，2–32 位 `[a-z0-9._-]` 且大小写不敏感全局唯一）、去空白后非空 `display_name`、`password`（`8..72` UTF-8 字节）与 `role`（`admin` | `member`，默认 `member`），返回 HTTP `201` 及用户 DTO（`id`、`username`、`display_name`、`role`、`disabled`、`created_at`、`updated_at`，绝不含 `password_hash`）。
+  - `GET /api/v1/users` 按 `(created_at DESC, id DESC)` 一次性返回全量团队成员 `items`（空为 `[]`）与 `total`。
+  - `PUT /api/v1/users/:id` 更新成员 `display_name`（非空非全空白）、`role`、`disabled` 或重置 `password`（非空时须 `8..72` 字节）；当 `role`、`disabled` 或 `password` 发生变化时递增 `token_version` 令旧 JWT 立即失效，返回 HTTP `200` 及用户 DTO；事务内禁止降级或禁用最后一名活跃 `admin`。
+  - `DELETE /api/v1/users/:id` 删除指定成员（先取消该用户活跃小助手回合，级联清理其小助手会话，历史 Run/审批保留其不可变 `username` 快照），返回 HTTP `200`；事务内禁止删除自身或最后一名活跃 `admin`。
 
 ## Errors
 
 ### 校验与入参错误（Validation）
-- **E3**: 创建/更新 Workflow 时缺失必填字段（如 `name` 为空或全空白）、`key` 格式非法、`definition` 非合法 JSON 对象、引用不存在的 `default_project_id`、传入已废弃的模板级仓库绑定字段（如 `worker_id`/`workspace_path`/`workspace_mode`）、列表分页参数 `page <= 0` 或 `page_size` 不在 `1..100`；或登录/改密/创建更新用户时缺失必填字段、`username` 格式非法、`role` 非法、密码少于 8 位、`old_password` 不匹配时，返回 HTTP `400` 及业务错误码 `100400`。
+- **E3**: 创建/更新 Workflow 时缺失必填字段（如 `name` 为空或全空白）、`key` 格式非法、`definition` 非合法 JSON 对象、引用不存在的 `default_project_id`、传入已废弃的模板级仓库绑定字段（如 `worker_id`/`workspace_path`/`workspace_mode`）、列表分页参数 `page <= 0` 或 `page_size` 不在 `1..100`；或登录/改密/创建更新用户时缺失必填字段、`username` 格式非法、`display_name` 全空白、`role` 非法、密码字节数不在 `8..72` 区间、`old_password` 不匹配时，返回 HTTP `400` 及业务错误码 `100400`。
 
 ### 运行时、状态与并发错误（Runtime）
 - **E1**: `GET /readyz` 在数据库连接不可用或启动恢复尚未就绪时返回 HTTP `503` 及业务错误码 `100503`（Service Unavailable）。
-- **E2**: 调用受保护 `/api/v1/*` 接口未携带、携带非 `HS256` 算法、缺少/过期 `exp`、无效签名或对应用户已被禁用的 Bearer JWT 时，或 `POST /api/v1/auth/login` 账号不存在、密码不匹配或已禁用时，返回 HTTP `401` 及业务错误码 `100401`。
-- **E4**: 查询、更新或删除不存在的 Workflow ID / User ID 时返回 HTTP `404`（`100404`）；创建重复 `key` / `username`、更新模板时 `expected_version` 与当前版本不一致、管理员尝试删除自身、或尝试降级/禁用/删除最后一名活跃 `admin` 时，返回 HTTP `409`（`100409`）。
+- **E2**: 调用受保护 `/api/v1/*` 接口未携带、携带非 `HS256` 算法、缺少/过期 `exp`、`iss` 不匹配、无效签名、对应用户已不存在/已禁用或 `ver != token_version` 的 Bearer JWT 时，或 `POST /api/v1/auth/login` 账号不存在、密码不匹配或已禁用时，返回 HTTP `401` 及业务错误码 `100401`。
+- **E4**: 查询或更新不存在的 Workflow ID、或查询/更新/删除不存在的 User ID 时返回 HTTP `404`（`100404`）；创建重复 `key` / `username`（大小写不敏感）、更新模板时 `expected_version` 与当前版本不一致、管理员尝试删除自身、或尝试降级/禁用/删除最后一名活跃 `admin` 时，返回 HTTP `409`（`100409`）。
 - **E5**: 非 `admin` 角色的已登录用户调用 `/api/v1/users*` 成员管理接口时，返回 HTTP `403` 及业务错误码 `100403`（Forbidden）。
+- **E6**: `POST /api/v1/auth/login` 触发登录专项限流或全局限流时，返回 HTTP `429` 及业务错误码 `100429`（Too Many Requests）。
 
 ### 明确不支持 / Must Not
-- 不得接受 `alg: none` 或非 `HS256` 签名的 JWT，不得接受缺少 `exp` 声明的永不过期 Token。
-- 不得对全空白字符 `name` 做静默截断或放行；不得在列表空结果中返回 JSON `null`。
-- 登录失败不得泄露“用户不存在”与“密码错误”的区分信息；任何响应与日志严禁暴露密码或 `password_hash`。
+- 不得接受 `alg: none` 或非 `HS256` 签名的 JWT，不得接受缺少 `exp`/`iss`/`ver` 声明的 Token；不得以 JWT 中的旧角色替代数据库实时 `role`。
+- 不得对超过 72 字节的密码做静默 bcrypt 截断，必须显式返回 `400`。
+- 登录失败不得泄露“用户不存在 / 密码错误 / 账号禁用”的区分信息，且须防时序侧信道；任何响应与日志严禁暴露密码或 `password_hash`。
 - 不再支持 `GET /api/v1/workflows` 的旧 `cursor` / `next_cursor` 分页与模板级 `worker_id`/`workspace_path` 字段。
 
 ## Examples
@@ -77,7 +80,7 @@ Partially implemented (待按 RFC 001/004 落地)
 {
   "key": "spec-to-code-delivery",
   "name": "Spec 驱动研发交付流",
-  "description": "Spec 评审 -> 方案设计 -> 人工审批 -> 编码与测试 -> 构建校验",
+  "description": "Spec 评审 -> 并行只读方案 -> 人工审批 -> 编码与测试 -> 构建校验",
   "default_project_id": 1,
   "definition": {
     "schema_version": "v1",

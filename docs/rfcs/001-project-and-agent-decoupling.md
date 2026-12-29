@@ -7,112 +7,122 @@
 
 ## Summary
 
-本提案引入一等资源 **Project（项目代码仓库）**，为 Worker 增加宿主机目录白名单 `allowed_roots`，将 **Agent 角色档案与单台 Worker 解耦**（改为按 `cli_type` 跨节点复用，可选绑定特定 Worker），并将 **Workflow 模板与具体仓库解耦**（模板只定义流程，触发 Run 时再选择 `Project` 与目标 `Spec` 文件）。同时通过既有 Worker 长轮询协议补齐远程/本地一致的仓库 Spec 列表、读取、写入与 Git 状态查询能力。
+本提案引入一等资源 **Project（项目代码仓库）**，为 Worker 增加宿主机仓库根目录白名单 `allowed_roots`、服务端强制约束的并发槽位 `max_concurrency`、任务租约（Lease）以及独立高优先级 `control` 控制任务通道；同时将 **Agent 角色档案与单台 Worker 解耦**（按 `cli_type` 跨节点复用，可选 `pinned_worker_id`），将 **Workflow 模板与具体仓库解耦**（模板只定义流程，触发 Run 时指定 `Project` 与目标 `Spec` 文件）。
 
 ## Problem Statement
 
-1. **Agent 无法跨节点复用**：当前 [Spec 004](../specs/004-agent-management.md) 强制每个 CLI Agent 绑定到单台 `worker_id`（`binding_mode = "pinned"`），团队新增远程开发机时，所有精心调好的角色 Agent（架构师、评审官、QA、编码 Agent）必须按机器重复创建。
-2. **Workflow 模板焊死仓库路径**：当前 [Spec 001](../specs/001-workflow-api.md) 把 `worker_id` 与 `workspace_path` 绑定在 Workflow 模板上，团队有 10 个仓库想跑同一套交付流水线时，必须复制 10 份模板或频繁修改模板配置。
-3. **小助手与 Workflow 缺乏共享仓库概念且不支持远程读写 Spec**：用户在小助手与 Workflow 两边反复手填绝对路径；且 Spec 读写直接在 Server 本地操作，选远程 Worker 直接报 `400` 断开闭环。
-4. **缺少 Worker 目录访问边界**：Worker 尚未声明允许访问的目录根目录白名单（`allowed_roots`），误填 `/` 或敏感宿主机路径存在安全隐患。
-5. **Server 本地执行与 Worker 执行双路径冗余**：系统已有内置本地 Worker（`is_builtin = true`），保留“不绑 Worker 时在 Server 进程内直接跑”的双路径会持续放大维护复杂度。
+1. **Agent 无法跨节点复用**：当前强制每个 CLI Agent 绑定到单台 `worker_id`（`binding_mode = "pinned"`），团队新增远程开发机时所有角色 Agent 必须重复创建。
+2. **Workflow 模板焊死仓库路径**：模板直接绑定 `worker_id` 与 `workspace_path`，多个仓库复用同一流水线需要反复复制模板。
+3. **小助手与 Workflow 缺乏共享仓库概念且不支持远程读写 Spec**：两边反复手填绝对路径，且选远程 Worker 无法写 Spec。
+4. **缺少 Worker 目录访问边界、任务租约与并发能力**：Worker 尚未声明 `allowed_roots`，单线程轮询无法真并行执行多 Spec Run，且 Worker 崩溃时无任务 Lease 过期回收会导致 Run 永久卡在 `running`。
+5. **Server 本地执行与 Worker 执行双路径冗余**：系统已有内置本地 Worker（`is_builtin = true`），保留无 Worker 直跑分支持续放大复杂度。
 
 ## Goals
 
-1. 引入 `Project` 作为小助手与 Workflow 共用的代码仓库资产，统一管理 `(worker_id, repo_path, default_branch, spec_dir, workspace_mode)`。
-2. 为 Worker 引入 `allowed_roots` 目录白名单，所有仓库绑定、Spec 读写、Worktree 创建与任务执行均受其强约束并防符号链接逃逸。
-3. 将 `Agent` 改为以 `cli_type` 为核心的逻辑角色资产，默认跨 Worker 复用，同时保留可选 `pinned_worker_id` 应对特殊机器需求。
-4. 将 `Workflow` 收敛为纯流程模板（仅保留可选 `default_project_id`）；触发 `Run` 时选定 `project_id` 与可选 `spec_path`，所有 `Run` 统一经由目标 `Project` 所属的 Worker 执行。
-5. 通过 Worker 长轮询通道代理 `list_specs` / `read_spec` / `write_spec` / `git_info`，彻底抹平本地与远程 Worker 的体验差异。
+1. 引入 `Project` 作为小助手与 Workflow 共用的代码仓库资产，统一管理 `(worker_id, repo_path, normalized_repo_path, default_branch, spec_dir, workspace_mode)`。
+2. 为 Worker 引入 `allowed_roots`（仅约束用户代码仓库目录，与内部 `work_root` 隔离）与内置 Worker 的 `worker.allowed_roots` 配置项，禁止 `/`，并通过 Worker `fs_resolve_repo` 解析真实规范路径防符号链接绕过。
+3. 引入 **Worker `control` / `step` 双通道协议与任务 Lease 租约机制**，由 Server 按 DB 活跃租约强制限制 `max_concurrency` 并定期回收崩溃孤儿任务。
+4. 将 `Agent` 改为以 `cli_type` 为核心的逻辑角色资产，默认跨 Worker 复用，保留可选 `pinned_worker_id`。
+5. 将 `Workflow` 收敛为纯流程模板（可选 `default_project_id`）；触发 `Run` 时选定 `project_id` 与可选 `spec_path`，100% 统一经目标 `Project` 所属 Worker 执行。
 
 ## Non-Goals
 
-- 不引入远程 Git Clone / 自动凭证托管（默认代码仓库已检出在对应本地或远程 Worker 的宿主机目录中）。
-- 不引入多副本 Worker 调度器或跨 Worker 分布式文件系统（单次 Run 仍严格固定在目标 `Project` 所属的单一 Worker 上执行）。
-- 不保留旧版“未绑定 Project/Worker 时由 Server 进程直接执行步骤”的兼容分支（当前无线上存量服务，直接清理）。
+- 不引入远程 Git Clone / 自动凭证托管（代码仓库已检出在对应本地或远程 Worker 宿主机目录中）。
+- 不引入多副本 Worker 调度器或跨 Worker 分布式文件系统（单次 Run 固定在目标 `Project` 所属单一 Worker 上执行）。
+- `allowed_roots` 是防路径误填与 Worker API 越界访问的工程护栏，**不等价于 OS 内核级容器沙箱**（需要 OS 级硬隔离时请直接用 Docker 运行 `forgeflow-worker`）。
+- 不保留旧版无 Worker 直跑分支。
 
 ## Guarantees（硬不变量）
 
-- **G1.** Worker 执行任何仓库操作（列/读/写 Spec、Git 查询、Worktree 创建、步骤执行）前，必须先经规范化与逐段符号链接解析校验目标路径严格位于该 Worker 的 `allowed_roots` 之内，越界一律拒绝（`400`）。
-- **G2.** `Project` 的 Spec 列表、读取与写入统一通过该 `Project` 所属 Worker 完成，严禁将远程 Worker 项目的 Spec 写入静默落盘到 Server 本机。
-- **G3.** `Run` 触发时强校验：`project_id` 对应 Project 存在且所属 Worker 未被 `revoked`；Workflow 引用的每个 `Agent` 若设置了 `pinned_worker_id` 须与该 Worker 一致，且该 Worker 已发现并可用对应的 `cli_type`。
-- **G4.** 仍被活跃 `Run` 引用的 `Project` 不可删除（`409`）；仍被 `Project`、`pinned` Agent 或活跃 `Run` 引用的 `Worker`（以及内置本地 Worker）不可删除（`409`）。
-- **G5.** `Project` 与 `Agent` 的创建、查询、更新严禁接受或回显任何明文 `api_key`/`apikey` 或宿主机无关路径信息。
+- **G1.** `allowed_roots` 仅接受合法规范 POSIX 绝对路径（严禁 `/`、`~`、`.`、`..`、空字符串或非目录），且与 Worker 内部 `work_root`（Worktree 临时存放目录）职责分离；Worker 执行任何仓库读写前必须校验目标 `realpath` 严格位于 `allowed_roots` 之内（Worktree 路径位于 `work_root` 之内），越界一律拒绝（`400`）。
+- **G2.** `Project` 的目录解析、Spec 列表/读取/写入与 Git 操作一律经目标 `Project` 所属 Worker 的 `control` 通道完成，严禁将远程 Worker 操作静默落盘至 Server 本机。
+- **G3.** `Run` 触发时强校验：`project_id` 对应 Project 存在且所属 Worker 未被 `revoked`；Workflow 引用的每个 `Agent` 若设置了 `pinned_worker_id` 须与该 Worker 一致，且该 Worker 已发现可用对应的 `cli_type`。
+- **G4.** 历史 Run 通过快照持久化项目元信息（`runs.project_id` 可空 `ON DELETE SET NULL`），因此只有存在**活跃（非终态）Run** 的 Project 不可删除（`409`）；内置 Worker 及仍被 `Project`、`pinned` Agent 或活跃 Run 引用的 Worker 不可删除（`409`）。
+- **G5.** 不得接受或回显明文 `api_key`/`apikey`；API 仅回显 `Project` 自身 `repo_path` 与 `Worker` 声明的 `allowed_roots`，不得暴露其他宿主机无关路径。
 
 ## Design
 
 ### Terms（关键术语）
 
-- **Allowed Roots（`allowed_roots`）**：Worker 在注册与心跳时上报的宿主机允许访问目录前缀列表（绝对路径，默认 `[work_root]`），构成该节点的文件系统安全围栏。
-- **Project**：代表绑定在某台 Worker 上的一个代码仓库配置，含 `worker_id`、`repo_path`、`default_branch`、`spec_dir`、`workspace_mode`。
-- **Worker Control Task**：复用既有 Worker 长轮询协议下发的高优先级短耗时同步任务（如 `fs_list_specs`、`fs_read_spec`、`fs_write_spec`、`git_info`），用于 Server 无需反连 Worker 即可操作远端仓库。
-- **Max Concurrency（`max_concurrency`）**：Worker 声明的可并发执行步骤槽位上限（正整数，默认 `4`，范围 `1..64`），支持同一台 Worker 同时并行执行多条多 Spec `git_worktree` Run 与单条 Run 内的并行步骤分支。
+- **Allowed Roots（`allowed_roots`）**：Worker 在注册与心跳时上报的宿主机允许登记为 `Project` 的代码目录根列表（内置本地 Worker 通过 `config.yaml` 的 `worker.allowed_roots` 或环境变量 `FORGEFLOW_ALLOWED_ROOTS` 配置）。
+- **Work Root（`work_root`）**：Worker 内部私有工作目录（必填规范绝对路径），专用于存放 `git_worktree` 与 `isolated_copy` 临时工作区，与 `allowed_roots` 隔离。
+- **Worker Control Task（`worker_control_tasks`）**：独立于 `worker_tasks` 的高优先级任务表，承载无 `run_id`/`step_run_id` 或控制面短任务：`fs_resolve_repo`、`fs_list_specs`、`fs_read_spec`、`fs_write_spec`、`git_info`、`git_diff`、`git_push`、`git_merge`、`git_discard`、`assistant_turn`。
+- **Task Lease**：Worker 领取任务时由 Server 签发的 `lease_id` 与过期时间 `lease_expires_at`（默认 90s，Worker 每 30s 经心跳或 `/status` 续租），用于崩溃孤儿自动回收与幂等完成校验。
 
 ### Core Model & Flow
 
 ```mermaid
 flowchart TB
-    W["Worker<br/>allowed_roots + discovered runtimes"]
-    P["Project<br/>worker_id + repo_path + spec_dir + workspace_mode"]
+    W["Worker<br/>allowed_roots + work_root + max_concurrency + runtimes"]
+    P["Project<br/>worker_id + repo_path + normalized_repo_path + spec_dir + workspace_mode"]
     A["Agent (角色)<br/>cli_type + optional pinned_worker_id + skills + prompt"]
     WF["Workflow (纯流程)<br/>optional default_project_id + steps"]
-    R["Run<br/>workflow_id + project_id + spec_path + base_branch"]
+    R["Run<br/>workflow_id + nullable project_id (+ snapshot) + spec_path + base_branch"]
 
-    W -->|"1:N 宿主"| P
+    W -->|"1:N ON DELETE RESTRICT"| P
     A -. "执行时校验 cli_type 匹配" .-> W
     WF --> R
-    P --> R
+    P -. "ON DELETE SET NULL + 快照" .-> R
 ```
 
-1. **数据库模型变更概要**：
-   - `workers` 表新增 `allowed_roots JSONB NOT NULL DEFAULT '[]'`、`max_concurrency INT NOT NULL DEFAULT 4`。
-   - 新增 `projects` 表：`id`, `key` (UNIQUE), `name`, `description`, `worker_id` (FK), `repo_path`, `default_branch`, `spec_dir` (默认 `'docs/specs'`), `workspace_mode` (默认 `'git_worktree'`), `created_at`, `updated_at`；唯一约束或索引覆盖 `(worker_id, repo_path)` 避免重复登记同一目录。
-   - `agents` 表移除 `binding_mode` 列，将 `worker_id` 改为可空 `pinned_worker_id BIGINT REFERENCES workers(id)`，保留 `cli_type TEXT NOT NULL`（允许值集合：`claude` | `codex` | `opencode` | `gemini`）。
-   - `workflows` 表移除 `worker_id`、`workspace_path`、`workspace_mode`，新增可空 `default_project_id BIGINT REFERENCES projects(id)`。
-   - `runs` 表新增 `project_id BIGINT NOT NULL REFERENCES projects(id)`、`worker_id BIGINT NOT NULL`（快照锁定）、`repo_path TEXT NOT NULL`、`workspace_mode TEXT NOT NULL`、`spec_path TEXT NOT NULL DEFAULT ''`、`base_branch TEXT NOT NULL DEFAULT ''`。
+1. **数据库模型与外键契约（完整 `ON DELETE` 策略）**：
+   - `workers` 表新增：`allowed_roots JSONB NOT NULL DEFAULT '[]'`（由应用层/心跳填充，心跳省略时保留原值）、`max_concurrency INT NOT NULL DEFAULT 4`（范围 `1..64`）。
+   - 新增 `projects` 表：`id`、`key` (UNIQUE)、`name`、`description`、`worker_id BIGINT NOT NULL REFERENCES workers(id) ON DELETE RESTRICT`、`repo_path TEXT NOT NULL`、`normalized_repo_path TEXT NOT NULL`（Worker `fs_resolve_repo` 解析后的真实规范路径）、`default_branch TEXT NOT NULL DEFAULT ''`、`spec_dir TEXT NOT NULL DEFAULT 'docs/specs'`、`workspace_mode TEXT NOT NULL DEFAULT 'git_worktree'`、`created_at`、`updated_at`；唯一索引 `UNIQUE (worker_id, normalized_repo_path)`。
+   - `agents` 表移除 `binding_mode` 与旧 `worker_id`，新增可空 `pinned_worker_id BIGINT REFERENCES workers(id) ON DELETE RESTRICT`，`cli_type TEXT NOT NULL` 仅允许 `claude` | `codex` | `opencode` | `gemini`。
+   - `workflows` 表移除 `worker_id`/`workspace_path`/`workspace_mode`，新增 `default_project_id BIGINT REFERENCES projects(id) ON DELETE SET NULL`。
+   - `runs` 表新增：`project_id BIGINT REFERENCES projects(id) ON DELETE SET NULL`、`project_key TEXT NOT NULL`、`project_name TEXT NOT NULL`、`worker_id BIGINT NOT NULL`（快照无 FK）、`repo_path TEXT NOT NULL`、`normalized_repo_path TEXT NOT NULL`（供 `in_place` 局部唯一索引使用）、`workspace_mode TEXT NOT NULL`、`spec_path TEXT NOT NULL DEFAULT ''`、`base_branch TEXT NOT NULL DEFAULT ''`、`triggered_by_user_id BIGINT REFERENCES users(id) ON DELETE SET NULL`、`triggered_by TEXT NOT NULL`。
+   - `worker_tasks` 表新增 `lease_id TEXT`、`leased_at TIMESTAMPTZ`、`lease_expires_at TIMESTAMPTZ`（专用于 `step` 通道的 Run 步骤执行）。
+   - 新增 `worker_control_tasks` 表：`id`、`worker_id BIGINT NOT NULL`、`kind TEXT NOT NULL`、`payload JSONB NOT NULL`、`status TEXT NOT NULL`、`lease_id TEXT`、`leased_at TIMESTAMPTZ`、`lease_expires_at TIMESTAMPTZ`、`result JSONB`、`error_message TEXT`、`created_at`、`updated_at`（专用于 `control` 通道任务，彻底避免污染 `worker_tasks.run_id NOT NULL`）。
 
-2. **Worker 同步控制任务通道与多槽位并发执行（NAT 友好）**：
-   - Worker 维持一个轻量并发控制协程（高优先级 `control` 通道）拉取 `fs_list_specs`、`fs_read_spec`、`fs_write_spec`、`git_info`、`git_push`、`git_merge`、`git_discard`，与耗时 `step` 任务隔离，避免长耗时编码任务阻塞 Spec 浏览或 Diff 审查。
-   - Worker 执行通道按 `max_concurrency` 槽位（默认 `4`）并发拉取并运行不同步骤/不同 Worktree 的任务（替代原单线程串行 `RunPollLoop`），并随心跳上报当前 `active_tasks` 与 `max_concurrency`，使同一仓库多 Spec 并行开发真正物理并发。
-   - Server 对同步控制请求设定有界等待超时（默认 15s）：目标 Worker 离线直接返回 `503`，等待超时返回 `504`。
+2. **Worker 双通道 Wire 协议、分级超时与租约回收**：
+   - **长轮询接口**：`POST /api/v1/workers/:id/poll` 接收 `{ "channel": "step" | "control", "timeout_sec": 10 }`：
+     - `channel = "step"`：Server 查询数据库活跃租约数（`status = 'running' AND lease_expires_at > now()`），严格校验 `< worker.max_concurrency` 后再派发，绝不信任 Worker 自报 `active_tasks`。
+     - `channel = "control"`：独立于 `step` 槽位（每 Worker 默认最多并发 8 个短控制任务 + 独立 `assistant_turn` 配额），确保长达 15 分钟的编码任务绝不阻塞 Spec 浏览、写入、小助手对话或 Git 交付操作。
+   - **控制任务独立回报接口**：
+     - `GET /api/v1/workers/:id/control-tasks/:task_id/status`（续租 + 感知取消）
+     - `POST /api/v1/workers/:id/control-tasks/:task_id/events`（用于 `assistant_turn` 实时事件推送）
+     - `POST /api/v1/workers/:id/control-tasks/:task_id/complete`（须携带匹配 `lease_id`）
+   - **分级超时**：`fs_resolve_repo` / `fs_list_specs` / `fs_read_spec` / `fs_write_spec` / `git_info` 默认 `15s`；`git_diff` / `git_push` / `git_merge` / `git_discard` 默认 `120s`（可配置）；`assistant_turn` 默认 `300s`（可配置）。
+   - **崩溃租约回收**：Server 后台每 15s 扫描一次 `lease_expires_at < now()` 的 `worker_tasks` 与 `worker_control_tasks`，自动标记为 `failed`（`worker lease expired`）并推进对应 Run/控制等待者失败，释放并发槽位。
+
+3. **心跳收缩 `allowed_roots` 处理策略**：
+   - 心跳省略 `allowed_roots` 时保留旧值；显式传入新列表并移除某根目录后，既有 `Project` 记录不被静默删除，但后续对该越界 Project 的 `specs`/`git-info`/触发 Run 请求统一返回 `400`（`project repo_path is outside worker allowed_roots`），前端亦标示为不可用直至修复。
 
 ### Slicing Plan（增量切片计划）
 
-1. **Slice 1（Worker `allowed_roots` 与控制任务协议）**：更新 `workers` 表、注册/心跳上报 `allowed_roots`、Worker 侧并发控制任务通道与路径安全围栏。
-2. **Slice 2（Project 管理与远程 Spec 读写 — Spec 007）**：落地 `projects` 表、CRUD API、以及经 Worker 代理的 `specs` 列表/读取/写入与 `git-info` 接口。
-3. **Slice 3（Agent 解耦与 Workflow/Run 绑定 — Spec 004 / 001 / 002）**：重构 `agents` 为跨节点逻辑角色、`workflows` 改为 `default_project_id`、`runs` 统一绑定 `project_id` + `spec_path` 并彻底移除 Server 本地无 Worker 直跑分支。
+1. **Slice 1（Worker `allowed_roots`、双通道协议、Lease 租约与服务端并发约束）**：落地 `workers`/`worker_tasks`/`worker_control_tasks` 迁移、内置 Worker `allowed_roots` 配置、Lease 续约与过期回收、双通道 `poll` 与控制任务回报接口。
+2. **Slice 2（Project 管理与远程 Spec/Git 代理 — Spec 007）**：落地 `projects` 表、`fs_resolve_repo` 规范路径校验、CRUD API 及 `specs` / `git-info` 代理接口。
+3. **Slice 3（Agent 解耦与 Workflow/Run 绑定 — Spec 004 / 001 / 002）**：重构 `agents`、`workflows`、`runs` 快照外键模型，移除 Server 无 Worker 直跑分支。
 
 ## Failure Behavior（失败、中断与并发边界）
 
-- **入参/静态非法（400）**：`repo_path` 非绝对路径或不在 Worker `allowed_roots` 内；`spec_dir` / `spec_path` / `filename` 含 `..` 或绝对路径；`cli_type` 不在支持集合中；设置了 `pinned_worker_id` 但目标 Worker 未发现该 `cli_type`；触发 Run 未指定有效 `project_id` 或缺少 Workflow 引用的 `${run.spec_path}`；目标 Project 所属 Worker 处于 `revoked` 状态。
-- **并发与竞态（409）**：同一 `(worker_id, normalized_repo_path)` 重复创建 Project；删除仍有活跃 Run 的 Project；删除仍被 Project / pinned Agent / 活跃 Run 引用的 Worker；`in_place` 模式下同一 `(worker_id, normalized_repo_path)` 并发触发多个非终态 Run。
-- **Worker 离线或超时（503 / 504）**：调用 `GET/POST /api/v1/projects/:id/specs` 或 `git-info` 时目标 Worker 处于 `offline` 状态立即返回 `503`；Worker 在线但未在 15s 内回传控制结果返回 `504` 并取消该控制任务。
-- **崩溃与重启恢复**：Server 重启后所有未完成的控制任务自动标为过期取消，不再被 Worker 误执行；已提交的 `Project` 与 `Agent` 配置持久化于 PostgreSQL 不受影响。
+- **入参/静态非法（400）**：`allowed_roots` 含 `/`、`~`、`.`、`..`、空字符串或非目录；`max_concurrency` 不在 `1..64`；`repo_path` 不在 `allowed_roots` 内或非存在目录；`cli_type` 非支持值；`pinned_worker_id` 对应 Worker 未发现该 `cli_type`；触发 Run 缺失有效 `project_id` 或引用的 `${run.spec_path}`。
+- **并发与竞态（409）**：同一 `(worker_id, normalized_repo_path)` 重复创建 Project；删除仍有活跃 Run 的 Project；删除仍被 Project / `pinned` Agent / 活跃 Run 引用的 Worker；`complete` 携带过期或不匹配的 `lease_id` 或冲突终态载荷。
+- **Worker 离线或超时（503 / 504）**：创建 Project 需解析路径或调用 `specs`/`git-info` 时目标 Worker 离线立即返回 `503`；控制通道超时返回 `504` 并标记该控制任务取消。
+- **崩溃与重启恢复**：Server 重启自动取消所有未完成 `worker_control_tasks` 与孤儿 `worker_tasks`；Worker 崩溃后任务租约到期（默认 90s）自动被 Server 回收并置失败，释放槽位。
 
 ## Performance
 
-- 面向 ≤10 人团队（典型 3~10 台 Worker、10~30 个 Project、几十个 Agent）：`GET /api/v1/projects`、`GET /api/v1/agents`、`GET /api/v1/workers` 均为小表，一次性返回无分页压力。
-- 控制任务与执行步骤任务分离轮询通道，保证正在跑 15 分钟编码任务的 Worker 依然能在 100ms 级别响应 Spec 文件列表与写入请求。
+- 面向 ≤10 人团队（3~10 台 Worker、10~30 个 Project、几十个 Agent）：资产列表一次性返回无分页压力；租约回收扫描与 `ClaimNextWorkerTask` 均走 `(worker_id, status)` 索引，毫秒级完成。
 
 ## Compatibility & Rollout
 
-- **破坏性变更（已确认可抛弃存量兼容）**：当前处于开发期无线上存量服务，直接通过全新迁移脚本重构 `agents` / `workflows` / `runs` 结构并删除 Server 本地无 Worker 直跑逻辑、旧测试与旧前端表单。
-- Server 与 Worker 需同步升级（新版 Worker 上报 `allowed_roots` 并消费控制任务通道）。
+- **破坏性变更（无线上存量，直接清理）**：重构 `agents`/`workflows`/`runs` 结构，删除旧 Server 无 Worker 执行分支、旧 `binding_mode`/`custom_clis` 与旧测试；Server 与 Worker 同步升级。
 
 ## Security
 
-- Worker 侧对所有路径执行 `filepath.Clean` + 逐段 `Lstat` / `EvalSymlinks` 校验，确保真实落盘路径与父目录均严格位于 `allowed_roots` 子树内，彻底防路径穿越与符号链接逃逸。
-- `GET /api/v1/projects/:id/specs/*path` 限制单文件最大 16 MiB 并附带 `X-Content-Type-Options: nosniff`、`Content-Security-Policy: default-src 'none'; sandbox`。
-- `POST /api/v1/projects/:id/specs` 限制单文件最大 2 MiB，仅允许 `.md` 扩展名。
+- Worker 对所有路径采用 `filepath.Clean` + 逐段 `Lstat`/`EvalSymlinks` 与打开文件前 `O_NOFOLLOW` 校验，禁止绕过 `allowed_roots` 或 `work_root`。
+- 对 `Agent` 与 `Assistant` 的 `extra_args` 施加危险参数黑名单（禁止 `--dangerously-skip-permissions`、`--yolo`、`--approval-mode=yolo`、`--add-dir` 等绕过安全参数）。
+- `GET /projects/:id/specs/*path` 上限 `16 MiB` + `nosniff`/`CSP sandbox`；`POST /projects/:id/specs` 上限 `2 MiB`、仅 `.md`、临时文件 + `rename` 原子落盘。
 
 ## Alternatives Considered
 
 | 方案 | 优点 | 缺点 / 未采纳原因 |
 |---|---|---|
-| 维持 Agent 强制绑定单台 Worker | 创建时即可确定机器上安装了该 CLI | 多机场景下角色资产零复用，每加一台开发机就要重配全套 Agent |
-| Server 通过 SSH 直连远程机器读写 Spec | 无需扩展 Worker 协议 | 需要额外托管 SSH 私钥且要求 Server 能直连内网开发机，违背 Worker 主动出站架构 |
-| 引入 Project + Worker 独立控制通道（采纳） | 资产正交复用、本地/远程协议完全一致、零入站网络依赖 | 需扩展 Worker 增加一个轻量控制轮询协程，复杂度可控 |
+| 要求 `allowed_roots` 必须包含 `work_root` | 少一条校验分支 | 被迫把 Worker 内部临时目录暴露成允许创建 Project 的合法根，违背隔离直觉 |
+| 复用 `worker_tasks` 并将 `run_id` 改可空承载控制任务 | 少一张表 | 把无 Run 生命周期的短同步 RPC 与 Run 步骤状态机耦合在同一张表里，索引和约束混乱 |
+| 独立 `worker_control_tasks` + `allowed_roots`/`work_root` 职责分离 + 任务 Lease（采纳） | 数据模型清晰、Worker 崩溃可自愈、长短任务互不阻塞 | 增加一张轻量控制任务表，复杂度低且收益高 |
 
 ## Open Questions
 
-- 无阻塞性未决问题（已确认：Agent 默认按 `cli_type` 跨节点复用并保留可选 `pinned_worker_id`；当前不背负历史兼容包袱）。
+- 无阻塞性未决问题（已吸收首轮 Review 全部 P0/P1 意见并定稿）。

@@ -46,5 +46,5 @@ docs/rfcs/
 |---|---|---|---|
 | [001](001-project-and-agent-decoupling.md) | Project 仓库抽象、Worker 目录安全边界与 Agent 跨节点解耦 | Proposed | [001](../specs/001-workflow-api.md), [004](../specs/004-agent-management.md), [007](../specs/007-project-management.md) |
 | [002](002-cli-spec-assistant.md) | 基于 Worker CLI 的仓库级单实例 Spec 需求小助手 | Proposed | [005](../specs/005-skill-management.md), [006](../specs/006-ai-assistant.md), [007](../specs/007-project-management.md) |
-| [003](003-workflow-simplification-and-git-delivery.md) | Workflow 三节点收敛、结构化事件流与 Git Worktree 交付闭环 | Proposed | [002](../specs/002-workflow-execution.md), [003](../specs/003-ai-dev-workflow.md) |
+| [003](003-workflow-simplification-and-git-delivery.md) | Workflow 三节点收敛、线性可写编排、事件流与 Git Worktree 交付闭环 | Proposed | [002](../specs/002-workflow-execution.md), [003](../specs/003-ai-dev-workflow.md) |
 | [004](004-team-users-and-pagination.md) | 小团队轻量多用户体系与统一页码分页规范 | Proposed | [001](../specs/001-workflow-api.md), [002](../specs/002-workflow-execution.md), [006](../specs/006-ai-assistant.md) |

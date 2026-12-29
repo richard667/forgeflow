@@ -1,4 +1,4 @@
-# RFC 003: Workflow 三节点收敛、结构化事件流与 Git Worktree 交付闭环
+# RFC 003: Workflow 三节点收敛、线性可写编排、事件流与 Git Worktree 交付闭环
 
 - **Status:** Proposed
 - **Date:** 2026-12-29
@@ -7,135 +7,139 @@
 
 ## Summary
 
-本提案对研发工作流引擎做两项关键演进：**（1）做减法**——将工作流节点从 5 种×3 套 AI 后端收敛为 **`agent` / `command` / `approval`** 3 种核心节点，彻底移除历史遗留的 `chat`、`harness`、`definition.models`、`push_back` 与 `pkg/proxy`，并升级 `approval` 支持产物/Diff 审查与定向打回重试；**（2）补闭环**——将 `git_worktree` 升级为命名分支（`forgeflow/run-<id>`）+ 分步自动 Commit + Diff 持久化 + 远端/本地统一的 `push` / `merge` / `discard` 交付收口，同时引入 `write_paths` Glob 规则与结构化 `step_events` 实时观测。
+本提案对研发工作流引擎完成三项核心收敛：**（1）三节点瘦身**——收敛为 `agent` / `command` / `approval` 三核心节点，彻底删除 `chat`、`harness`、`definition.models`、`push_back`、`assistant_ref` 与 `pkg/proxy`；**（2）清晰并发模型**——**跨 Run（多 Spec）靠独立 Worktree 与 Worker `max_concurrency` 100% 真并行，单 Run 内仅允许 `readonly` 节点并行、所有可写步骤（可写 `agent` 与 `command`）在 DAG 中严格线性串行**，从根源消除同 Worktree 踩踏、复杂 Glob 交集判定与非线性回滚难题；**（3）完整 Git Branch-First 交付闭环**——命名分支 `forgeflow/run-<id>`、精准路径 Commit（禁 `git add -A`）、`approval retry` 自动 Git 回滚、临时集成 Worktree 安全 Merge（含主目录脏/未提交 Spec 撞车明确 `409` 分类）与实时结构化 `step_events`。
 
 ## Problem Statement
 
-1. **节点与 AI 概念重叠严重**：`agent` 与 `harness` 如今都能引用 CLI Agent，又混杂了旧版 `models`/Hugging Face/`proxy` 与已迁移至小助手的 `chat`/`push_back`，导致前端画布、IR 校验和状态机复杂度居高不下。
-2. **隔离模式下代码改完即丢失**：当前 `git_worktree` 使用 `git worktree add --detach`，且 Worker 闲置 30 分钟或退出时会执行 `git worktree remove --force`，AI 写完的代码没有分支、没有 Commit、没有 Diff 展示，也没有合回/推送机制。
-3. **目录前缀型 `write_paths` 不贴合真实代码库**：如 Go 项目的 `foo.go` 与 `foo_test.go` 位于同一目录，仅靠目录前缀互斥会导致并行编码与写测试无法区分写范围。
-4. **运行过程黑盒**：多分钟的 CLI Agent 任务仅输出扁平文本日志，用户无法直观看到 Agent 正在读什么文件、改了什么代码或卡在哪一步。
+1. **节点与 AI 概念重叠严重**：5 种节点 × 3 套 AI 后端导致画布、校验与状态机复杂度畸高。
+2. **隔离模式下代码改完即丢失**：旧 `git_worktree` 采用 `--detach` 且 30 分钟自动销毁目录，无分支、无 Commit、无 Diff、无收口。
+3. **同 Run 并行可写步骤踩踏 Worktree**：如果允许同一 Run 内多个可写节点共享同一 Worktree 并行执行，会出现 `git add` 互相提交对方未完成文件、争 `.git/index.lock`、文件审计误判回滚、临时注入 Skills 互删，以及 `approval retry` 无法线性回滚等严重竞态。
+4. **直接对主工作区执行 `git merge` 会破坏工作区或被未提交 Spec 阻断**：小助手刚写好的 untracked Spec 带入 Run 分支后，主工作区仍存在同名 untracked 文件，直接 `git merge` 必然失败。
+5. **长任务可观测性弱与日志缓冲无界**：原有日志上传缺少分片与内存上限（高输出命令存在 OOM / 413 丢日志风险），也缺乏结构化事件进度展示。
 
 ## Goals
 
-1. Workflow 节点严格收敛为 3 种：`agent`（统一 CLI 角色节点）、`command`（命令脚本）、`approval`（人工审查门禁，支持 `approve` / `reject` / `retry`）。
-2. 彻底清理 `chat`、`harness`、`definition.models`、`assistant_ref`、`push_back` 与 `pkg/proxy` 相关的死重代码与状态机分支。
-3. 为 `agent` 节点支持 `${run.spec_path}` 标准输入变量与带排除项的 Glob `write_paths`（如 `["**/*.go", "!**/*_test.go"]`）。
-4. 建立完整的 **Git Branch-First Worktree 交付闭环**：自动拉出命名分支 `forgeflow/run-<id>`、每步自动 Commit、持久化 Diff 摘要与变更、并在 Run 详情页提供 `Diff Review` + `Push` / `Merge` / `Discard` 收口操作。
-5. 增加结构化步骤事件流（`step_events`），在 Run 详情页实时呈现思考摘要、工具调用与文件变更进度。
+1. 节点收敛为 `agent` / `command` / `approval` 三种，彻底删除旧代码与旧测试。
+2. 确立“**跨 Run 真并行 + 单 Run 内仅 `readonly` 并行、可写步骤线性串行**”的零踩踏模型，同时允许并行 `readonly` 节点输出归档 `output_file`（写向 Run 归档而非仓库，继续支持并行出开发/测试方案）。
+3. 精准定义 `permission_mode` 单调收紧（`readonly < write_paths < full_auto`）与确定性 POSIX Glob `write_paths` 运行期审计规则（空列表拒收、禁止 `git add -A`）。
+4. 完善 `approval retry` 的精确 Git 回滚（按 `step.base_commit` 回退分支并清空重置步骤 `outputs`）与 `max_retries` 公式（`(revision - 1) < max_retries`）。
+5. 落地基于**临时集成 Worktree** 的安全 `git/merge`、`git/push`（`--force-with-lease`）、`git/discard` 与 `git_diff` 交付闭环，以及完整的 `delivery_status` 状态机表。
+6. 落地结构化 `step_events` 实时观测，并同步修复 `CompleteWorkerTask` 按次独立产物目录原子切换与 `syncStreamBuf` 有界分片日志上传。
 
 ## Non-Goals
 
-- 不直接对接 GitHub/GitLab API 自动创建 PR（提供 `git push` 推送分支并返回分支名，由团队在自有 Git 平台提 PR，避免引入各厂商 Token 耦合）。
-- 不实现自动 AI 解决 Git Merge 冲突（合并遇冲突时干净中止合并并返回冲突文件列表，交由人工处理）。
-- 不保留 `chat`/`harness`/`definition.models` 的旧格式兼容（当前无线上服务，直接统一为新契约）。
+- 不直接集成 GitHub/GitLab API 自动提 PR（提供 `git/push` 推送命名分支即可）。
+- 不支持同一 Run 内部并行执行多个可写代码步骤（多 Spec 并行开发请并行触发多个独立 `git_worktree` Run）。
+- 不实现自动 AI 解 Git Merge 冲突（遇冲突在临时 Worktree 干净 `merge --abort` 并返回 `409` + 冲突文件清单）。
 
 ## Guarantees（硬不变量）
 
-- **G1.** `git_worktree` 模式下，目标 `Project` 的 `repo_path` 必须是合法 Git 仓库且目标 `base_branch` 存在（否则明确失败，**严禁静默降级为 `isolated_copy`**）；每次 Run 独占命名分支 `forgeflow/run-<id>`，支持同一仓库并行启动多条 Run 分别开发不同 Spec；若触发指定的 `spec_path` 在源仓库工作区中尚未提交或比 `base_branch` 更新，Worker 必须自动仅同步该 `spec_path` 进新 Worktree 并打初始 Commit；即使临时 Worktree 目录被回收，已提交的 Git 分支与 Commit 绝不静默丢失（仅在用户显式调用 `discard` 时删除分支）。
-- **G2.** 对同一 `Run` 的所有状态变更与 Git 收口操作（`cancel`、`approve`、`push`、`merge`、`discard`）均在数据库行锁下串行化；Worker 内部对同一 `repo_path` 的 `.git` 共享元数据操作（`git worktree add/remove`、`git merge`）施加毫秒级本地互斥锁防止 `.git/index.lock` 冲突，而耗时编码、测试与分支内 Commit 在各自 Worktree 中全程无锁真并行；`merge` 遇冲突必须执行 `git merge --abort` 保持目标工作区干净并返回 `409`。
-- **G3.** `write_paths` 支持标准 Glob 与 `!` 排除规则；任何 `agent` 节点若发生越界文件增删改（含符号链接逃逸），Worker 必须在标记节点失败前还原越界改动，绝不将其提交至 Run 分支。
-- **G4.** `approval` 的 `retry` 决策仅重置目标上游 `agent` 节点及其依赖下游，绝不破坏无关并行分支，且严格受 `max_retries` 上限约束（超限返回 `409`）。
-- **G5.** `Run` 一旦进入终态（`succeeded` / `failed` / `cancelled`），任何并发步骤回调、迟到日志或事件上报均不得覆写终态（`409`）。
+- **G1.** **跨 Run 真并行、单 Run 可写线性**：同一 Project 可在 `git_worktree` 模式下并发启动多条不同 Spec 的 Run；单条 Run 内部仅允许 `readonly` 节点并行，任意两个可写节点（有效 `permission_mode != "readonly"` 的 `agent` 或 `command`）必须在 DAG 中存在明确祖先/后代顺序（否则静态发布/触发拒绝 `400`），从而保证 `forgeflow/run-<id>` 提交历史严格线性且零同 Worktree 踩踏。
+- **G2.** **Git Branch-First 不丢代码与幂等恢复**：`git_worktree` 要求目标目录为合法 Git 仓库且 `base_branch` 存在（严禁静默降级 `isolated_copy`）；未提交或更新的 `spec_path` 仅同步该单文件并打初始 Commit；`waiting_approval` 恢复或重启时幂等 attach 已有 `forgeflow/run-<id>` 分支并校验 `head_commit`；活跃/待审批 Run 不参与闲置 Worktree 回收，分支仅在显式 `discard` 时删除。
+- **G3.** **精准提交与防越界回滚**：严格按 `inject overlay -> capture baseline -> run CLI -> cleanup overlay -> audit -> git add -- <audited paths> && git commit` 顺序执行，**严禁 `git add -A`**；Worker 注入的 `.claude/**`、`.agents/**`、`AGENTS.md` 从审计与提交中显式排除；越界改动与 `.git/` 篡改在判失败前全量还原，绝不提交至 Run 分支。
+- **G4.** **`approval retry` 精确线性回滚**：重试 `target_step_key` 时记录并回滚 `forgeflow/run-<id>` 至 `target_step.base_commit`，清空被重置步骤及下游的 `outputs`/`commit_sha`/`error_message`/`approved_by`（保留按 `(revision, attempt)` 隔离的历史日志与事件），且严格满足 `(revision - 1) < max_retries`。
+- **G5.** **安全不脏主工作区的 Merge**：`git/merge` 绝不隐式 `git checkout` 或直接修改用户主工作区，一律在临时集成 Worktree 中执行合并；冲突必 `git merge --abort` 返回 `409 (merge_conflict)`；若 `target_branch` 正被主工作区检出且存在脏文件或同名 untracked 文件，默认返回明确 `409`（`worktree_dirty` / `untracked_blocking_files` + `blocking_files`），绝不静默覆盖用户文件。
+- **G6.** **终态不可逆与产物真原子切换**：`Run` 进入终态后拒绝一切迟到回调/日志/事件（`409`）；Worker 产物落盘至按次独立目录 `run-<id>/<task_id>-<attempt>/`，DB 事务提交后再切换生效指针，杜绝提交失败覆盖旧产物；Worker 日志缓冲区有界（8 MiB 截断保护）且单批 `/logs` 分片 ≤ 512 KiB。
 
 ## Design
 
 ### Terms（关键术语）
 
-- **Delivery Status（`delivery_status`）**：`git_worktree` 模式下 Run 分支的交付状态：`none`（非 worktree 或无代码变更）| `pending`（有分支变更待收口）| `pushed`（已推送远端）| `merged`（已合回目标分支）| `discarded`（已清理丢弃）。
-- **Approval Retry**：人工在 `approval` 节点选择 `decision = "retry"` 并附带修改意见，触发指定上游 `agent` 节点带着人工评审意见重新执行一轮（`revision + 1`）。
-- **Step Event**：步骤执行期间由 Worker 实时上报的结构化观测事件（`thinking` / `tool_call` / `tool_result` / `file_change` / `status`）。
+- **Writable Step（可写步骤）**：有效 `permission_mode` 为 `write_paths` 或 `full_auto` 的 `agent` 节点，以及所有 `command` 节点（因 shell 命令可任意修改工作区）。
+- **Effective Permission Mode**：由所引用 Agent 默认 `permission_mode` 与步骤 `with.permission_mode` 计算得出，严格遵守**单调只收紧不放宽**：`readonly < write_paths < full_auto`。
+- **Delivery Status（`delivery_status`）**：`none` | `pending` | `pushed` | `merged` | `discarded`。
 
 ### Core Model & Flow
 
 ```mermaid
 flowchart LR
-    S["触发 Run<br/>(Project + spec_path)"] --> WT["Worker 创建分支 Worktree<br/>forgeflow/run-&lt;id&gt;"]
-    WT --> A1["agent (readonly)<br/>Spec 评审门禁"]
-    A1 --> A2["agent (write_paths)<br/>开发方案"]
-    A1 --> A3["agent (write_paths)<br/>测试方案"]
-    A2 --> AP1["approval<br/>方案审批 (支持 retry)"]
-    A3 --> AP1
-    AP1 -. "retry + comment" .-> A2
-    AP1 --> A4["agent (write_paths)<br/>编写代码 + 自动 Commit"]
-    A4 --> A5["agent (write_paths)<br/>编写测试 + 自动 Commit"]
-    A5 --> CMD["command<br/>make check && make test"]
-    CMD --> DONE["Run Succeeded<br/>Diff Review -> Push / Merge / Discard"]
+    S["触发 Run<br/>(Project + spec_path + base_branch)"] --> WT["Worker 创建分支 Worktree<br/>forgeflow/run-&lt;id&gt; (+ 同步未提交 spec)"]
+    WT --> R1["agent (readonly)<br/>Spec 评审门禁"]
+    R1 --> P1["agent (readonly, 归档 output_file)<br/>开发方案 (可并行)"]
+    R1 --> P2["agent (readonly, 归档 output_file)<br/>测试方案 (可并行)"]
+    P1 --> AP1["approval<br/>方案审批 (支持 retry)"]
+    P2 --> AP1
+    AP1 -. "retry + comment" .-> P1
+    AP1 --> W1["agent (write_paths)<br/>编写业务代码 -> 精准 Commit"]
+    W1 --> W2["agent (write_paths)<br/>编写测试代码 -> 精准 Commit"]
+    W2 --> CMD["command (线性串行)<br/>make check && make test"]
+    CMD --> DONE["Run Succeeded<br/>Diff Review -> Push / 临时Worktree Merge / Discard"]
 ```
 
-1. **三节点定义精简**：
-   - `steps[].type` 仅允许：`"agent"` | `"command"` | `"approval"`。
-   - 顶层 `definition` 移除 `models`、`workspace`；仅保留 `schema_version`、`params`、`steps`、`outputs`。
-   - `agent` 节点 `with` 字段：
-     - `agent_ref`（必填，指向 Spec 004 逻辑 Agent `key`）
-     - `prompt`（必填，支持 `${run.spec_path}`、`${run.branch}`、`${params.<k>}`、`${steps.<k>.outputs.<o>}`）
-     - `input_files`（可选 `[]string`，支持相对路径与变量引用）
-     - `permission_mode`（可选，覆盖或收紧为 `readonly` | `write_paths` | `full_auto`）
-     - `write_paths`（可选 `[]string`，支持 glob 如 `**/*.go` 与否定排除 `!**/*_test.go`）
-     - `output_format`（可选 `"text"` | `"json"`，默认 `"text"`）
-     - `output_file`（可选，相对路径，自动写入并校验）
-     - `fail_on_reject`（可选 `bool`，当为 `true` 时要求 `output_format = "json"` 且 `$.approved` 为严格布尔 `true`，否则节点 `failed`）
-     - `fallback_cli_types`（可选 `[]string`，主 CLI 失败时在同一 Worker 上按序降级尝试其他已发现 CLI）
-   - `approval` 节点 `with` 字段：
-     - `message`（可选提示语）
-     - `review_files`（可选 `[]string`，在审批卡片高亮预览的产物/文档路径）
-     - `show_git_diff`（可选 `bool`，默认 `true`，在审批界面内嵌当前分支 Diff）
-     - `on_reject_retry`（可选 `{ "target_step_key": "...", "max_retries": 3 }`，允许人工打回重跑上游 `agent` 节点）。
+1. **三节点定义与 POSIX Glob `write_paths` 精确规范**：
+   - `steps[].type` 仅允许 `"agent"` | `"command"` | `"approval"`；顶层禁止 `models`、`workspace`。
+   - `permission_mode` 单调收紧：若 Agent 默认 `readonly`，节点配置 `write_paths`/`full_auto` 在静态校验直接返回 `400`。
+   - `write_paths` 语法与规则：
+     - 有效 `permission_mode = "write_paths"` 时**必填且至少包含一条正向规则**（空列表返回 `400`，彻底堵死空列表等于全仓可写的漏洞）；
+     - 统一 `/` 分隔的相对路径，禁止绝对路径、`..`、空段；`*`/`?` 不跨 `/`；`**` 作为完整路径段匹配 0 个或多个目录；全路径锚定；无通配符路径（如 `docs/a.md`）仅精确匹配该文件，目录子树须写 `docs/**`；
+     - `!` 否定规则**永远优先于正向规则**（拒绝只有否定规则的列表）；在大小写不敏感文件系统（如 macOS）按小写折叠统一比对；
+     - 可写步骤若声明 `output_file`，该路径必须命中自身 `write_paths`；`readonly` 节点声明 `output_file` 时，由 Worker 将 CLI 文本/JSON 结果保存为步骤归档产物而不写入仓库工作区（且并行 `readonly` 节点的 `output_file` 不可重名，防归档覆盖）。
+   - `fallback_cli_types`：主 CLI 启动不可用或非零退出时在剩余 `timeout_sec` 预算内依次降级；**若主 CLI 已触发 `timeout_sec` 超时则直接失败，不叠加多次超时**。
+   - `fail_on_reject = true`：当 JSON 解析合法且 `$.approved === false` 时**不触发 `step.retry`**，立即置为 `failed` 阻断下游；仅 JSON 解析非法或缺失 JSONPath 时允许按 `step.retry` 重试。
 
-2. **Git Worktree 交付闭环、多 Spec 并行隔离与接口**：
-   - `runs` 表新增：`branch_name`、`base_commit`、`head_commit`、`delivery_status`、`diff_stat` (JSONB)、`diff_patch` (TEXT，限 2 MiB 摘要)。
-   - 新增 `step_events` 表：`id`、`run_id`、`step_key`、`revision`、`attempt`、`seq`、`event_type`、`payload` (JSONB)、`created_at`。
-   - **未提交 Spec 自动带入 Worktree**：在 `git_worktree` 创建 `forgeflow/run-<id>` 后，若本次 Run 指定的 `spec_path` 在源仓库工作区存在且相对 `base_branch` 为 untracked 或已修改状态，Worker 经路径与符号链接校验后仅将该单份 `spec_path` 复制进新 Worktree 并打初始提交 `forgeflow(run-<id>): include spec <spec_path>`——从而支持在主仓库刚聊完多份未提交 Spec 后立即并行开多条 Workflow 各带各的 Spec 开发，不污染主分支、互不串台。
-   - **同仓库多 Run 并发执行与 `.git` 短锁**：多条 `git_worktree` Run 在 Worker 的 `max_concurrency` 槽位内物理并行执行；Worker 仅对同一 `repo_path` 的 `git worktree add/remove` 与 `git merge` 元数据操作加短互斥锁，杜绝 `.git/index.lock` 竞态。
-   - Worker 在可写 `agent` 步骤成功后执行 `git add -A && git commit -m "forgeflow(run-<id>): <step_key>"`（若有实际变更），并在 `TaskCompletion` 中附带 `commit_sha`、`changed_files`、`diff_stat`、`diff_patch`。
-   - 新增 4 个 Run 交付接口与 1 个事件查询接口：
-     - `GET /api/v1/runs/:id/diff`
-     - `POST /api/v1/runs/:id/git/push`（可选 `{ "remote": "origin", "force": false }`）
-     - `POST /api/v1/runs/:id/git/merge`（可选 `{ "target_branch": "<默认 Project.default_branch>", "strategy": "merge" | "ff_only" }`）
-     - `POST /api/v1/runs/:id/git/discard`
-     - `GET /api/v1/runs/:id/steps/:step_key/events`（支持 `revision` / `attempt` / `after_seq`）。
+2. **Git Worktree 生命周期与 `delivery_status` 状态转移表**：
+   - `base_branch` 解析顺序：`Run.base_branch` → `Project.default_branch` → 两者均空且 `workspace_mode = "git_worktree"` 时返回 `400`；触发 Run 时解析并锁定 `base_commit`。
+   - `${run.branch}` 变量语义：`git_worktree` 模式下为 `forgeflow/run-<id>`，`isolated_copy`/`in_place` 模式下为空字符串 `""`。
+   - `spec_path` 同步：校验位于 `Project.spec_dir` 下且为常规 `.md` 文件（非符号链接）；若相对 `base_commit` 未提交或已修改，同步该单文件进 Worktree 并提交 `forgeflow(run-<id>): include spec <spec_path>`（有任意领先于 `base_commit` 的 Commit——含此初始 Spec Commit——即置 `delivery_status = "pending"`）。
+   - `approval retry` 回滚：在 Run 行锁事务内读取目标步骤 `base_commit` 与最新 `revision`（防重试非幂等），校验 `(revision - 1) < max_retries`，通过控制任务或恢复阶段将 `forgeflow/run-<id>` reset 至 `target_step.base_commit` 并更新 `head_commit`、`delivery_status`，清空重置步骤及下游的 `outputs`/`commit_sha`/`error_message`/`approved_by`。
+   - **临时集成 Worktree Merge 流程（P0-3）**：
+     1. 仓库短锁下基于 `target_branch`（校验 `!= branch_name` 且为合法 ref）在 `work_root` 下创建临时集成 Worktree；
+     2. 在临时 Worktree 执行 `git merge --no-ff`（或 `git merge --ff-only`）：
+        - 冲突 → 临时 Worktree 内 `git merge --abort` 并清理 → `409` `{ "reason": "merge_conflict", "conflicted_files": [...] }`；
+        - `ff_only` 分叉 → 清理 → `409` `{ "reason": "not_fast_forward" }`；
+     3. 合并产出 `<new_sha>` 后更新目标分支：
+        - 若 `target_branch` 未被主工作区检出：`git update-ref refs/heads/<target_branch> <new_sha> <old_sha>` 原子更新；
+        - 若 `target_branch` 正被主工作区检出：先检脏状态与同名 untracked 文件：
+          - 有未提交改动 → `409` `{ "reason": "worktree_dirty", "blocking_files": [...] }`；
+          - 有同名 untracked 文件（如未提交 Spec）→ 默认 `409` `{ "reason": "untracked_blocking_files", "blocking_files": [...] }`；当请求显式传 `replace_identical_untracked: true` 且 Worker 校验阻挡文件内容与目标树字节完全一致时，先移至备份并快进更新（内容不同仍 `409`）；
+          - 干净 → 主工作区执行 `git merge --ff-only <new_sha>`。
+     4. 清理临时集成 Worktree。
 
-3. **并行可写 `agent` 节点的静态防冲突规则**：
-   - 若两个无祖先/后代关系的 `agent` 节点均可能写文件（有效 `permission_mode != "readonly"`）：
-     - 两者均必须为 `write_paths` 模式且声明非空规则；
-     - 静态检查判定其规则集合是否互斥（支持目录前缀不相交、或通过否定规则 `!pattern` 显式互补，如 `["**/*.go", "!**/*_test.go"]` 与 `["**/*_test.go"]`）；无法静态证明互斥的并行写节点在发布/触发阶段返回 `400`。
+   | 接口 | 允许的 Run 状态 | 允许的 `delivery_status` | 成功后状态 | 典型冲突 / 幂等 |
+   |---|---|---|---|---|
+   | `GET /runs/:id/diff` | 任意（已建分支） | `none`/`pending`/`pushed`/`merged` | 不变 | `discarded` → `409` |
+   | `POST /runs/:id/git/push` | 终态（`succeeded`/`failed`/`cancelled`） | `pending`/`pushed`/`merged` | `pushed`（若已 `merged` 保持 `merged`） | `none` → `400`；`discarded` → `409`；重复 push 幂等 `200` |
+   | `POST /runs/:id/git/merge` | 仅 `succeeded` | `pending`/`pushed`/`merged` | `merged` | `none` → `400`；`discarded` → `409`；同目标重复 merge 幂等 `200`；冲突/脏树 → 结构化 `409` |
+   | `POST /runs/:id/git/discard` | 终态（`succeeded`/`failed`/`cancelled`） | 任意 | `discarded` | 重复 discard 幂等 `200`；活跃 Run → `409` |
+
+3. **产物真原子发布与日志有界分片（顺带吸收代码 Review 修复）**：
+   - `CompleteWorkerTask` 将每次尝试产物写入隔离目录 `<artifacts_dir>/run-<id>/task-<tid>-att-<n>/`，在 DB 事务提交成功后才将对应目录指针置为当前可见，彻底杜绝提交失败覆盖旧文件。
+   - Worker `syncStreamBuf` 总保留内存上限 `8 MiB`（超出附加 `[truncated]` 标记），`/logs` 增量上传按单批最大 `512 KiB` 分片发送，杜绝 413 死循环与 OOM。
 
 ### Slicing Plan（增量切片计划）
 
-1. **Slice 1（三节点收敛与旧模块清理）**：清理 `chat`/`harness`/`models`/`push_back`/`pkg/proxy`，将 IR 与引擎统一为 `agent`/`command`/`approval` + Glob `write_paths` + `${run.spec_path}` + `approval retry`。
-2. **Slice 2（结构化 `step_events` 流式可观测）**：落地 `step_events` 表、Worker `/tasks/:id/events` 上报与 `GET .../steps/:step_key/events` 查询接口及前端时间线渲染。
-3. **Slice 3（Git Branch-First Worktree 与交付收口）**：改造 Worker Worktree 为命名分支 + 自动 Commit + Diff 采集，实现 `diff`/`push`/`merge`/`discard` 接口与 Run 详情页 Diff Review UI。
+1. **Slice 1（三节点收敛、线性可写校验与旧模块清理）**：清理 `chat`/`harness`/`models`/`push_back`/`pkg/proxy`，落地 3 核心节点、`permission_mode` 单调收紧、POSIX Glob `write_paths`、`${run.spec_path}`、`approval retry`（含 Git 回滚），并同步修补 `CompleteWorkerTask` 与 `syncStreamBuf`。
+2. **Slice 2（结构化 `step_events` 实时观测）**：落地 `step_events` 表、Worker `/tasks/:id/events` 上报与 `GET .../events` 增量拉取。
+3. **Slice 3（Git Branch-First Worktree 与临时集成 Worktree 收口）**：落地命名分支、未提交 Spec 初始 Commit、恢复 attach、精准 `git add --`、临时 Worktree Merge、`git_diff`/`git_push`/`git_merge`/`git_discard` 与前端 Diff Review UI。
 
 ## Failure Behavior（失败、中断与并发边界）
 
-- **入参/静态非法（400）**：使用已废弃节点类型（`chat`/`harness`）或顶层 `models`；并行可写 `agent` 未声明互斥 `write_paths`；`approval.on_reject_retry.target_step_key` 非上游 `agent` 节点；调用 `approve` 时 `decision` 非法或 `decision = "retry"` 未填 `comment` 或未配置 `on_reject_retry`；在非 Git 仓库或不存在的 `base_branch` 上以 `git_worktree` 触发 Run；对 `in_place` / `isolated_copy` 模式的 Run 调用 `git/push|merge|discard`。
-- **并发与竞态（409）**：对同一 Run 并发执行 `push`/`merge`/`discard` 或对已 `discarded` 的 Run 执行 `push`/`merge`；`merge` 产生 Git 冲突（自动 `git merge --abort` 并返回冲突文件清单）；`approval retry` 超过 `max_retries`；对非 `waiting_approval` 节点审批或对终态 Run 取消/迟到上报日志与事件。
-- **超时与取消（503 / 504）**：执行 `push`/`merge`/`discard` 时目标 Worker 离线返回 `503`、执行超时返回 `504`；远端认证失败或拒收返回 `502` 并透传脱敏后的 Git 错误摘要。
-- **崩溃与重启恢复**：Server 重启自动将孤儿 `running` Run/Step 标为 `failed` 并取消遗留任务；但此前已完成步骤所提交的 `forgeflow/run-<id>` 分支 Commit 完整保留，用户依然可查看 Diff、继续人工接管或执行 `discard`。
+- **入参/静态非法（400）**：使用已移除节点/顶层 `models`；单 Run 内并行可写节点（含并行 `command`）；空 `write_paths` 或放宽 `permission_mode`；`extra_args` 含危险参数；`spec_path` 非法或不在 `Project.spec_dir`；`base_branch` 为空或非法；`target_branch == branch_name`；非法 `remote`（仅允许 `^[A-Za-z0-9._-]+$` 且不以 `-` 开头）；对非 `git_worktree` Run 调用 Git 收口。
+- **并发与竞态（409）**：`approval retry` 达 `(revision - 1) >= max_retries`；对终态 Run 审批/取消/迟到回调；`git/merge` 返回结构化 `reason`（`merge_conflict` / `not_fast_forward` / `worktree_dirty` / `untracked_blocking_files`）；对 `discarded` Run 执行 `diff`/`push`/`merge`。
+- **超时与基础设施错误（502 / 503 / 504）**：Worker 离线返回 `503`；Git 操作超 120s 返回 `504`（提示客户端通过 `GET /runs/:id` 与 `/diff` 核实最终状态，`merge` 超时必尝试 `--abort` 清理临时 Worktree）；远端 push 鉴权/拒收返回 `502` 并脱敏错误。
+- **崩溃与重启恢复**：Server 重启回收孤儿任务并标 Run `failed`；Worker 崩溃后任务租约到期自动回收；已提交的 `forgeflow/run-<id>` 分支 Commit 完好保留，重启后 `waiting_approval` 节点可幂等 attach 分支继续执行。
 
 ## Performance
 
-- `step_events` 仅记录结构化事件（每条 payload 截断至 4 KiB），`GET .../events?after_seq=<n>` 支持增量拉取，避免前端轮询反复拉全量。
-- `diff_patch` 存库摘要上限 2 MiB，实时完整 Diff 查询接口上限 16 MiB（超限返回 `413` 并保留 `diff_stat` 文件清单），保护单副本内存。
+- `step_events` 单条 payload 截断 4 KiB，按 `after_seq` 增量拉取；日志单批 ≤ 512 KiB 且内存有界 8 MiB；`diff_patch` 落库摘要上限 2 MiB，实时 `git_diff` 控制任务上限 16 MiB（超限返回 `413` 并保留 `diff_stat`）。
 
 ## Compatibility & Rollout
 
-- **破坏性变更（已确认）**：直接删除 `chat`/`harness`/`models`/`push_back`、`pkg/proxy` 及旧 conformance 用例与前端旧表单，全新精简上线，无双轨维护成本。
+- **破坏性变更（无线上存量，直接清理）**：彻底删除 `chat`/`harness`/`models`/`push_back`、`pkg/proxy` 与旧 conformance 测试。
 
 ## Security
 
-- Git `branch_name` / `remote` / `target_branch` 参数严格校验合法 Git ref 字符集，严禁以 `-` 开头（防止 Git CLI 参数注入），所有 `git` 命令均以独立参数数组调用且禁止 shell 拼接。
-- `write_paths` Glob 校验前先逐段检查符号链接，防止通过软链绕过白名单修改仓库外或白名单外文件。
-- `git push` 复用宿主机 Git 凭据，错误信息经过凭据脱敏后返回，绝不泄露 URL 中的内嵌 Token/密码。
+- 所有 `git` 命令均以参数数组调用，禁止 shell 拼接；`branch_name`/`base_branch`/`target_branch`/`remote` 严禁 `-` 开头防参数注入；`force: true` 使用 `--force-with-lease`。
+- `write_paths` 审计与 `.git/` 完整性检查先经符号链接检查，防软链逃逸；`git push` 错误消息脱敏内嵌凭据。
 
 ## Alternatives Considered
 
 | 方案 | 优点 | 缺点 / 未采纳原因 |
 |---|---|---|
-| 保留 `chat`/`harness`/`models` 并标 `Deprecated` | 兼容旧模板 | 当前尚无任何线上用户，保留 3 套平行路径只会让测试、前端和引擎持续负重 |
-| 并行编码节点各自建独立子 Worktree 再自动三方合并 | 放宽写冲突限制 | 合并冲突处理链路重，对 ≤10 人小团队性价比低；用 Glob 互斥 + 串行 `code -> test` 已足够清晰可靠 |
-| 收敛为 3 节点 + 命名分支 Worktree + `approval retry`（采纳） | 心智模型最清晰、代码交付闭环完整、维护成本降半 | 需一次性重构 IR、Run 引擎与画布，但在无存量期收益最大 |
+| 单 Run 内支持并行可写 `agent` + 每步子 Worktree 自动合并 + NFA/DFA Glob 交集判定 | 单条 Run 内也能并行编码 | 需自研正则语言交集编译器 + 复杂非线性提交图 + 重试合并图回滚，复杂度极高且在 ≤10 人团队场景价值极低（多 Spec 已支持跨 Run 真并行） |
+| 直接在主工作区执行 `git merge` | 代码少几行 | 会直接撞未提交 Spec 文件或破坏用户正在编辑的主工作区 |
+| 跨 Run 真并行 + 单 Run 可写线性串行 + 临时集成 Worktree Merge（采纳） | 彻底消灭 Worktree 踩踏、零 DFA 复杂度、重试回滚严格线性、主工作区安全无损 | 单 Run 内编码与写测试须串行（本就更符合实际研发流程） |
 
 ## Open Questions
 
-- 无阻塞性未决问题（已拍板：彻底抛弃旧节点与 `models`，一步到位收敛为 3 节点 + Git 分支交付闭环）。
+- 无阻塞性未决问题（已完整吸收首轮 Review 的 P0-1/2/3、P1-5/6/7/8 与代码 Review 建议）。
