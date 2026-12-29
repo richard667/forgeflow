@@ -13,6 +13,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/richard667/forgeflow/config"
+	"github.com/richard667/forgeflow/utils"
 )
 
 // Message 表示发送给 LLM 的单条对话消息。
@@ -117,10 +120,29 @@ type httpClient struct {
 }
 
 // NewHTTPClient 构造基于标准 net/http 的多协议 LLM 客户端。
+func allowPrivateLLMEndpoints() bool {
+	if cfg := config.Get(); cfg != nil {
+		return cfg.LLM.IsPrivateEndpointsAllowed(cfg.Env)
+	}
+	return true
+}
+
+func allowedAPIKeyEnvList() []string {
+	if cfg := config.Get(); cfg != nil {
+		return cfg.LLM.AllowedAPIKeyEnvs
+	}
+	return nil
+}
+
+// NewHTTPClient 构造标准多协议 LLM HTTP 客户端（内置防 SSRF / DNS Rebinding 拨号与重定向校验）。
 func NewHTTPClient(hc *http.Client) Client {
 	if hc == nil {
+		transport := http.DefaultTransport.(*http.Transport).Clone()
+		transport.DialContext = utils.SafeDialContext(allowPrivateLLMEndpoints)
 		hc = &http.Client{
-			Timeout: 120 * time.Second,
+			Timeout:       120 * time.Second,
+			Transport:     transport,
+			CheckRedirect: utils.SafeCheckRedirect(allowPrivateLLMEndpoints),
 		}
 	}
 	return &httpClient{hc: hc}
@@ -143,11 +165,17 @@ func (c *httpClient) Chat(ctx context.Context, req Request) (Response, error) {
 		if strings.TrimSpace(baseURL) == "" {
 			baseURL = "https://api.openai.com/v1"
 		}
+		if err := utils.ValidateLLMBaseURL(baseURL, allowPrivateLLMEndpoints()); err != nil {
+			return Response{}, err
+		}
 		return c.callOpenAICompatible(ctx, baseURL, apiKey, req)
 	case "huggingface":
 		baseURL := req.BaseURL
 		if strings.TrimSpace(baseURL) == "" {
 			baseURL = "https://router.huggingface.co/v1"
+		}
+		if err := utils.ValidateLLMBaseURL(baseURL, allowPrivateLLMEndpoints()); err != nil {
+			return Response{}, err
 		}
 		return c.callOpenAICompatible(ctx, baseURL, apiKey, req)
 	case "anthropic":
@@ -155,20 +183,27 @@ func (c *httpClient) Chat(ctx context.Context, req Request) (Response, error) {
 		if strings.TrimSpace(baseURL) == "" {
 			baseURL = "https://api.anthropic.com"
 		}
+		if err := utils.ValidateLLMBaseURL(baseURL, allowPrivateLLMEndpoints()); err != nil {
+			return Response{}, err
+		}
 		return c.callAnthropic(ctx, baseURL, apiKey, req)
 	default:
 		return Response{}, fmt.Errorf("unsupported model provider %q", req.Provider)
 	}
 }
 
-// ResolveAPIKey 从环境变量解析模型凭据；声明了 api_key_env 但值为空时返回 MissingAPIKeyError。
+// ResolveAPIKey 从环境变量解析模型凭据；先拦截平台/系统敏感变量，声明了合法 api_key_env 但值为空时返回 MissingAPIKeyError。
 func ResolveAPIKey(envName string) (string, error) {
-	if strings.TrimSpace(envName) == "" {
+	trimmed := strings.TrimSpace(envName)
+	if trimmed == "" {
 		return "", nil
 	}
-	val := strings.TrimSpace(os.Getenv(envName))
+	if err := utils.ValidateAllowedAPIKeyEnv(trimmed, allowedAPIKeyEnvList()); err != nil {
+		return "", err
+	}
+	val := strings.TrimSpace(os.Getenv(trimmed))
 	if val == "" {
-		return "", &MissingAPIKeyError{EnvName: envName}
+		return "", &MissingAPIKeyError{EnvName: trimmed}
 	}
 	return val, nil
 }

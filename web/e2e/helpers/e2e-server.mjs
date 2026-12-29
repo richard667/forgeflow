@@ -36,7 +36,9 @@ execFileSync('go', ['run', './scripts/e2e_db_reset'], {
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'forgeflow-e2e-'))
 const workRoot = path.join(tmpDir, 'workroot')
+const artifactsDir = path.join(tmpDir, 'artifacts')
 fs.mkdirSync(workRoot, { recursive: true })
+fs.mkdirSync(artifactsDir, { recursive: true })
 
 const cfgPath = path.join(tmpDir, 'config.e2e.yaml')
 const cfgContent = `env: dev
@@ -60,6 +62,8 @@ worker:
   heartbeat_timeout_sec: 60
   public_url: "http://127.0.0.1:${SERVER_PORT}"
   work_root: "${workRoot}"
+storage:
+  artifacts_dir: "${artifactsDir}"
 `
 fs.writeFileSync(cfgPath, cfgContent, 'utf8')
 

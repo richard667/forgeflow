@@ -34,8 +34,8 @@ Implemented
   - `openai_compatible`（兼容 OpenAI / DeepSeek / vLLM / Ollama 等 OpenAI Chat Completions 协议）
   - `anthropic`
   - `huggingface`（支持 Hugging Face Inference Providers / Inference Endpoints / TGI OpenAI-compatible 端点）
-  - 字段包含：`provider`（必填）、`model`（必填，如 `Qwen/Qwen2.5-Coder-32B-Instruct`、`claude-sonnet-4-20250514`）、`base_url`（可选）、`api_key_env`（可选，仅允许声明环境变量名，禁止明文写入密钥）及推理参数（`temperature`、`max_tokens`）。
-- **B2**: 在 [002-workflow-execution.md](002-workflow-execution.md) B2 规定的静态预检时机（发布为 `active` 或触发 Run），引擎必须额外校验：所有 `with.model_ref` 在 `models` 中已定义、`provider` 合法、`definition` 中不含明文 `api_key` 字段、`on_reject.target_step_key` 指向已存在的上游 `chat` 节点，且 `chat` / `agent` / `harness` 各自的 `with` 满足必填项约束。
+  - 字段包含：`provider`（必填）、`model`（必填，如 `Qwen/Qwen2.5-Coder-32B-Instruct`、`claude-sonnet-4-20250514`）、`base_url`（可选，仅允许 `http`/`https` 协议且禁止云元数据与默认禁止生产环境私网/回环 SSRF 目标）、`api_key_env`（可选，仅允许声明非平台敏感的环境变量名，严禁读取 `FORGEFLOW_*`、`DATABASE_URL`、`TEST_DATABASE_URL`、云/系统敏感变量，禁止明文写入密钥）及推理参数（`temperature`、`max_tokens`）。
+- **B2**: 在 [002-workflow-execution.md](002-workflow-execution.md) B2 规定的静态预检时机（发布为 `active` 或触发 Run），引擎必须额外校验：所有 `with.model_ref` 在 `models` 中已定义、`provider` 合法、`base_url` 满足协议与防 SSRF 规则、`api_key_env` 不在禁止的平台敏感环境变量集合中（若配置了允许白名单则必须在白名单内）、`definition` 中不含明文 `api_key` 字段、`on_reject.target_step_key` 指向已存在的上游 `chat` 节点，且 `chat` / `agent` / `harness` 各自的 `with` 满足必填项约束。
 
 ### 二、节点 1：`chat`（多轮需求对话、双向定稿与 Spec 生成）
 
@@ -77,7 +77,7 @@ Implemented
 ## Errors
 
 ### 校验与入参错误（Validation）
-- **E1**: 违反 B1–B2、B9、B11（引用未声明 `model_ref`、不支持的 `provider`、在 `definition` 中明文写入 `api_key`、`on_reject.target_step_key` 非上游 `chat` 节点、并行 `harness` 节点 `write_paths` 重叠、引用不存在的 `agent_ref`/`assistant_ref`、绑定 Worker 不满足 CLI Agent 条件或缺少节点必填 `with` 字段）时，发布为 `active` 或触发 Run 被拒绝，返回 HTTP `400` 及业务错误码 `100400`。
+- **E1**: 违反 B1–B2、B9、B11（引用未声明 `model_ref`、不支持的 `provider`、非法 `base_url` 协议或被禁 SSRF 目标、被禁的平台敏感 `api_key_env`、在 `definition` 中明文写入 `api_key`、`on_reject.target_step_key` 非上游 `chat` 节点、并行 `harness` 节点 `write_paths` 重叠、引用不存在的 `agent_ref`/`assistant_ref`、绑定 Worker 不满足 CLI Agent 条件或缺少节点必填 `with` 字段）时，发布为 `active` 或触发 Run 被拒绝，返回 HTTP `400` 及业务错误码 `100400`。
 
 ### 运行时、状态与并发错误（Runtime）
 - **E2**: 运行期 `api_key_env` 指定的环境变量缺失或为空时，节点置为 `failed` 并记录脱敏错误原因（严禁打印密钥内容）。

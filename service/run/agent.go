@@ -544,7 +544,7 @@ func (s *runService) handlePushBack(
 	def *ir.Definition,
 	reviewStep *ir.StepDef,
 	reviewRow gen.WorkflowStepRun,
-	res StepExecResult,
+	res *StepExecResult,
 ) bool {
 	pb := res.PushBack
 	if pb == nil {
@@ -565,33 +565,42 @@ func (s *runService) handlePushBack(
 		now := time.Now().UTC()
 		errMsg := "max_revisions_exceeded"
 		outBytes, _ := json.Marshal(nonNilMap(res.Outputs))
-		_, _ = dal.Get().UpsertStepAttempt(ctx, gen.UpsertStepAttemptParams{
-			RunID:        runRow.ID,
-			StepKey:      reviewStep.Key,
-			Revision:     reviewRow.Revision,
-			Attempt:      maxInt32(reviewRow.Attempt, 1),
-			Status:       int16(consts.StepStatusFailed),
-			Stdout:       res.Stdout,
-			Stderr:       errMsg,
-			ExitCode:     nil,
-			Artifacts:    []byte(`[]`),
-			Outputs:      outBytes,
-			ErrorMessage: &errMsg,
-			StartedAt:    derefTime(reviewRow.StartedAt, now),
-			FinishedAt:   &now,
+		_ = retryDB(ctx, "push_back.max_revisions_upsert_attempt", func(rctx context.Context) error {
+			_, uErr := dal.Get().UpsertStepAttempt(rctx, gen.UpsertStepAttemptParams{
+				RunID:        runRow.ID,
+				StepKey:      reviewStep.Key,
+				Revision:     reviewRow.Revision,
+				Attempt:      maxInt32(reviewRow.Attempt, 1),
+				Status:       int16(consts.StepStatusFailed),
+				Stdout:       res.Stdout,
+				Stderr:       errMsg,
+				ExitCode:     nil,
+				Artifacts:    []byte(`[]`),
+				Outputs:      outBytes,
+				ErrorMessage: &errMsg,
+				StartedAt:    derefTime(reviewRow.StartedAt, now),
+				FinishedAt:   &now,
+			})
+			return uErr
 		})
-		_, _ = dal.Get().UpdateStepRunStateIfActive(ctx, gen.UpdateStepRunStateIfActiveParams{
-			RunID:        runRow.ID,
-			StepKey:      reviewStep.Key,
-			Status:       int16(consts.StepStatusFailed),
-			Revision:     reviewRow.Revision,
-			Attempt:      maxInt32(reviewRow.Attempt, 1),
-			ExitCode:     nil,
-			Output:       outBytes,
-			ErrorMessage: &errMsg,
-			StartedAt:    reviewRow.StartedAt,
-			FinishedAt:   &now,
-		})
+		if uErr := retryDB(ctx, "push_back.max_revisions_update_step", func(rctx context.Context) error {
+			_, sErr := dal.Get().UpdateStepRunStateIfActive(rctx, gen.UpdateStepRunStateIfActiveParams{
+				RunID:        runRow.ID,
+				StepKey:      reviewStep.Key,
+				Status:       int16(consts.StepStatusFailed),
+				Revision:     reviewRow.Revision,
+				Attempt:      maxInt32(reviewRow.Attempt, 1),
+				ExitCode:     nil,
+				Output:       outBytes,
+				ErrorMessage: &errMsg,
+				StartedAt:    reviewRow.StartedAt,
+				FinishedAt:   &now,
+			})
+			return sErr
+		}); uErr != nil && !errors.Is(uErr, pgx.ErrNoRows) {
+			logger.Error(ctx, "push_back max_revisions update step failed after retries",
+				zap.Int64("run_id", runRow.ID), zap.String("step_key", reviewStep.Key), zap.Error(uErr))
+		}
 		s.dispatch(runRow.ID)
 		return true
 	}
@@ -604,86 +613,90 @@ func (s *runService) handlePushBack(
 	}
 	sort.Strings(descKeys)
 
-	err = dal.WithTx(ctx, func(q gen.Querier) error {
-		lockedRun, lErr := q.GetRunByIDForUpdate(ctx, runRow.ID)
-		if lErr != nil {
-			return fmt.Errorf("lock run for push_back: %w", lErr)
-		}
-		if consts.RunStatus(lockedRun.Status).IsTerminal() {
-			return pgx.ErrNoRows
-		}
-		maxTurn, tErr := q.GetMaxChatTurn(ctx, gen.GetMaxChatTurnParams{
-			RunID:   runRow.ID,
-			StepKey: pb.TargetStepKey,
-		})
-		if tErr != nil {
-			return fmt.Errorf("get max chat turn: %w", tErr)
-		}
-		if _, fErr := q.CreateChatMessage(ctx, gen.CreateChatMessageParams{
-			RunID:           runRow.ID,
-			StepKey:         pb.TargetStepKey,
-			Revision:        newRev,
-			Turn:            maxTurn + 1,
-			Role:            "review_feedback",
-			Content:         pb.Comments,
-			ReadyToComplete: false,
-			DraftSpec:       nil,
-		}); fErr != nil {
-			return fmt.Errorf("insert review_feedback: %w", fErr)
-		}
-		if _, txErr := q.UpdateStepRunStateIfActive(ctx, gen.UpdateStepRunStateIfActiveParams{
-			RunID:        runRow.ID,
-			StepKey:      pb.TargetStepKey,
-			Status:       int16(consts.StepStatusWaitingInput),
-			Revision:     targetRow.Revision,
-			Attempt:      targetRow.Attempt,
-			ExitCode:     nil,
-			Output:       []byte(`{}`),
-			ErrorMessage: nil,
-			StartedAt:    targetRow.StartedAt,
-			FinishedAt:   nil,
-		}); txErr != nil {
-			return fmt.Errorf("guard target chat step before revision bump: %w", txErr)
-		}
-		if _, txErr := q.UpdateStepRunState(ctx, gen.UpdateStepRunStateParams{
-			RunID:        runRow.ID,
-			StepKey:      pb.TargetStepKey,
-			Status:       int16(consts.StepStatusWaitingInput),
-			Revision:     newRev,
-			Attempt:      targetRow.Attempt,
-			ExitCode:     nil,
-			Output:       []byte(`{}`),
-			ErrorMessage: nil,
-			StartedAt:    targetRow.StartedAt,
-			FinishedAt:   nil,
-		}); txErr != nil {
-			return fmt.Errorf("reset target chat step to waiting_input: %w", txErr)
-		}
-		for _, dk := range descKeys {
-			if txErr := q.ResetStepRunForRevision(ctx, gen.ResetStepRunForRevisionParams{
-				RunID:    runRow.ID,
-				StepKey:  dk,
-				Status:   int16(consts.StepStatusPending),
-				Revision: newRev,
-			}); txErr != nil {
-				return fmt.Errorf("reset downstream step %q: %w", dk, txErr)
+	err = retryDB(ctx, "push_back.transaction", func(rctx context.Context) error {
+		return dal.WithTx(rctx, func(q gen.Querier) error {
+			lockedRun, lErr := q.GetRunByIDForUpdate(rctx, runRow.ID)
+			if lErr != nil {
+				return fmt.Errorf("lock run for push_back: %w", lErr)
 			}
-		}
-		// R08/R50: 仅取消受本次打回影响的目标步骤及后代步骤的排队/在途 Worker 任务，绝不误伤并行独立分支。
-		affectedStepKeys := append([]string{pb.TargetStepKey}, descKeys...)
-		if cErr := q.CancelWorkerTasksByRunAndStepKeys(ctx, gen.CancelWorkerTasksByRunAndStepKeysParams{
-			RunID:   runRow.ID,
-			Column2: affectedStepKeys,
-		}); cErr != nil {
-			return fmt.Errorf("cancel stale worker tasks on push_back: %w", cErr)
-		}
-		return nil
+			if consts.RunStatus(lockedRun.Status).IsTerminal() {
+				return pgx.ErrNoRows
+			}
+			maxTurn, tErr := q.GetMaxChatTurn(rctx, gen.GetMaxChatTurnParams{
+				RunID:   runRow.ID,
+				StepKey: pb.TargetStepKey,
+			})
+			if tErr != nil {
+				return fmt.Errorf("get max chat turn: %w", tErr)
+			}
+			if _, fErr := q.CreateChatMessage(rctx, gen.CreateChatMessageParams{
+				RunID:           runRow.ID,
+				StepKey:         pb.TargetStepKey,
+				Revision:        newRev,
+				Turn:            maxTurn + 1,
+				Role:            "review_feedback",
+				Content:         pb.Comments,
+				ReadyToComplete: false,
+				DraftSpec:       nil,
+			}); fErr != nil {
+				return fmt.Errorf("insert review_feedback: %w", fErr)
+			}
+			if _, txErr := q.UpdateStepRunStateIfActive(rctx, gen.UpdateStepRunStateIfActiveParams{
+				RunID:        runRow.ID,
+				StepKey:      pb.TargetStepKey,
+				Status:       int16(consts.StepStatusWaitingInput),
+				Revision:     targetRow.Revision,
+				Attempt:      targetRow.Attempt,
+				ExitCode:     nil,
+				Output:       []byte(`{}`),
+				ErrorMessage: nil,
+				StartedAt:    targetRow.StartedAt,
+				FinishedAt:   nil,
+			}); txErr != nil {
+				return fmt.Errorf("guard target chat step before revision bump: %w", txErr)
+			}
+			if _, txErr := q.UpdateStepRunState(rctx, gen.UpdateStepRunStateParams{
+				RunID:        runRow.ID,
+				StepKey:      pb.TargetStepKey,
+				Status:       int16(consts.StepStatusWaitingInput),
+				Revision:     newRev,
+				Attempt:      targetRow.Attempt,
+				ExitCode:     nil,
+				Output:       []byte(`{}`),
+				ErrorMessage: nil,
+				StartedAt:    targetRow.StartedAt,
+				FinishedAt:   nil,
+			}); txErr != nil {
+				return fmt.Errorf("reset target chat step to waiting_input: %w", txErr)
+			}
+			for _, dk := range descKeys {
+				if txErr := q.ResetStepRunForRevision(rctx, gen.ResetStepRunForRevisionParams{
+					RunID:    runRow.ID,
+					StepKey:  dk,
+					Status:   int16(consts.StepStatusPending),
+					Revision: newRev,
+				}); txErr != nil {
+					return fmt.Errorf("reset downstream step %q: %w", dk, txErr)
+				}
+			}
+			// R08/R50: 仅取消受本次打回影响的目标步骤及后代步骤的排队/在途 Worker 任务，绝不误伤并行独立分支。
+			affectedStepKeys := append([]string{pb.TargetStepKey}, descKeys...)
+			if cErr := q.CancelWorkerTasksByRunAndStepKeys(rctx, gen.CancelWorkerTasksByRunAndStepKeysParams{
+				RunID:   runRow.ID,
+				Column2: affectedStepKeys,
+			}); cErr != nil {
+				return fmt.Errorf("cancel stale worker tasks on push_back: %w", cErr)
+			}
+			return nil
+		})
 	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return true
 		}
-		logger.Error(ctx, "push_back transaction failed", zap.Int64("run_id", runRow.ID), zap.Error(err))
+		logger.Error(ctx, "push_back transaction failed after retries", zap.Int64("run_id", runRow.ID), zap.Error(err))
+		res.Status = consts.StepStatusFailed
+		res.ErrorMessage = fmt.Sprintf("push_back transaction failed after retries: %v", err)
 		return false
 	}
 

@@ -12,6 +12,8 @@ import (
 	"net/http"
 	"sort"
 	"strings"
+
+	"github.com/richard667/forgeflow/utils"
 )
 
 // ChatStream 以真实 SSE 流式方式调用上游 LLM，实时回调 thinking / tool_call / delta 事件。
@@ -31,17 +33,26 @@ func (c *httpClient) ChatStream(ctx context.Context, req Request, onEvent func(S
 		if strings.TrimSpace(baseURL) == "" {
 			baseURL = "https://api.openai.com/v1"
 		}
+		if err := utils.ValidateLLMBaseURL(baseURL, allowPrivateLLMEndpoints()); err != nil {
+			return Response{}, err
+		}
 		return c.streamOpenAICompatible(ctx, baseURL, apiKey, req, onEvent)
 	case "huggingface":
 		baseURL := req.BaseURL
 		if strings.TrimSpace(baseURL) == "" {
 			baseURL = "https://router.huggingface.co/v1"
 		}
+		if err := utils.ValidateLLMBaseURL(baseURL, allowPrivateLLMEndpoints()); err != nil {
+			return Response{}, err
+		}
 		return c.streamOpenAICompatible(ctx, baseURL, apiKey, req, onEvent)
 	case "anthropic":
 		baseURL := req.BaseURL
 		if strings.TrimSpace(baseURL) == "" {
 			baseURL = "https://api.anthropic.com"
+		}
+		if err := utils.ValidateLLMBaseURL(baseURL, allowPrivateLLMEndpoints()); err != nil {
+			return Response{}, err
 		}
 		return c.streamAnthropic(ctx, baseURL, apiKey, req, onEvent)
 	default:
@@ -466,9 +477,10 @@ func (c *httpClient) streamAnthropic(
 }
 
 func (c *httpClient) doStreamRequest(httpReq *http.Request, apiKey string) (*http.Response, error) {
-	// 流式客户端不设全局 120s 死超时，交由请求 ctx 控制生命周期
+	// 流式客户端不设全局 120s 死超时，交由请求 ctx 控制生命周期，同时继承安全 Transport 与防重定向 SSRF 校验。
 	streamHC := &http.Client{
-		Transport: c.hc.Transport,
+		Transport:     c.hc.Transport,
+		CheckRedirect: c.hc.CheckRedirect,
 	}
 	resp, err := streamHC.Do(httpReq)
 	if err != nil {

@@ -23,7 +23,7 @@ Implemented
 - **I3**: 模型调用失败、流式中断或缺少凭据时，绝不持久化半截失败消息。
 
 ## Behavior
-- **B1**: `POST /api/v1/assistants`（需 Bearer JWT）创建 AI 小助手，接收合法 JSON 请求体：必填非空 `name`、合法 `provider`（`openai_compatible` | `anthropic` | `huggingface`）、非空 `model`；`key` 为可选字段（未传或留空时由服务端自动生成全局唯一随机标识符，如 `assistant-xxxxxxxx`）；可选 `description`、`base_url`、`api_key`（用户直接配置的密钥，服务端必须使用 AES-256-GCM 加密后存库）、`api_key_env`（可选环境变量名兜底）、`system_prompt`、`temperature`、`max_tokens`、`workspace_path`（可选，绑定的本地代码仓库/项目目录路径，用于直接将生成的 Spec 写入仓库）、`spec_dir`（可选，Spec 输出相对子目录，默认 `"docs/specs"`）、`skill_keys`（`[]string`：若请求未传 `skill_keys` 字段，服务端自动确保平台内置 `grill-me` 需求访谈 Skill 存在并默认绑定；若显式传入空数组 `[]` 则不绑定；若传入自定义列表则校验均存在，且包含 `"grill-me"` 时按需自动初始化）。返回 HTTP `201` 及完整 Assistant DTO，响应中**严禁回显明文 `api_key`**，仅返回 `has_api_key`（bool）与脱敏掩码 `api_key_masked`（如 `sk-****1234`）。
+- **B1**: `POST /api/v1/assistants`（需 Bearer JWT）创建 AI 小助手，接收合法 JSON 请求体：必填非空 `name`、合法 `provider`（`openai_compatible` | `anthropic` | `huggingface`）、非空 `model`；`key` 为可选字段（未传或留空时由服务端自动生成全局唯一随机标识符，如 `assistant-xxxxxxxx`）；可选 `description`、`base_url`（仅允许 `http`/`https` 协议并校验防 SSRF 规则）、`api_key`（用户直接配置的密钥，服务端必须使用 AES-256-GCM 加密后存库）、`api_key_env`（可选环境变量名兜底，禁止读取 `FORGEFLOW_*`、`DATABASE_URL` 等平台敏感变量）、`system_prompt`、`temperature`、`max_tokens`、`workspace_path`（可选，绑定的本地代码仓库/项目目录路径，用于直接将生成的 Spec 写入仓库）、`spec_dir`（可选，Spec 输出相对子目录，默认 `"docs/specs"`）、`skill_keys`（`[]string`：若请求未传 `skill_keys` 字段，服务端自动确保平台内置 `grill-me` 需求访谈 Skill 存在并默认绑定；若显式传入空数组 `[]` 则不绑定；若传入自定义列表则校验均存在，且包含 `"grill-me"` 时按需自动初始化）。返回 HTTP `201` 及完整 Assistant DTO，响应中**严禁回显明文 `api_key`**，仅返回 `has_api_key`（bool）与脱敏掩码 `api_key_masked`（如 `sk-****1234`）。
 - **B2**: `GET /api/v1/assistants`（需 Bearer JWT）支持可选 `keyword` 过滤，按 `(created_at DESC, id DESC)` 一次性返回全部匹配小助手列表 `items`（空结果必须为 `[]` 而非 `null`，均脱敏不含明文 `api_key`）与 `total`。
 - **B3**: `GET /api/v1/assistants/:id` 与 `PUT /api/v1/assistants/:id`（需 Bearer JWT）按 ID 查询或更新 AI 小助手（更新时若未传 `api_key` 或为空字符串则保留原加密密钥；传非空 `api_key` 则重新加密轮换；传 `clear_api_key: true` 则清空已存密钥），返回 HTTP `200` 及脱敏 DTO；`DELETE /api/v1/assistants/:id`（需 Bearer JWT）删除指定小助手及其独立会话记录，返回 HTTP `200`。
 - **B4**: 独立会话管理（需 Bearer JWT）：
@@ -33,6 +33,7 @@ Implemented
   - `GET /api/v1/assistants/:id/sessions/:session_id/messages` 按时间正序返回该会话的全部历史消息（每条含 `id`、`role`、`content`、`thinking`、`tool_calls`、`created_at`）。
   - `DELETE /api/v1/assistants/:id/sessions/:session_id` 删除指定会话及消息，返回 HTTP `200`。
 - **B5**: `POST /api/v1/assistants/:id/sessions/:session_id/messages`（需 Bearer JWT）向会话发送消息 `{ "content": "...", "stream": false|true }`：
+  - 同一会话具备互斥保护：并发向同一会话发送消息时拒绝并发请求并返回 HTTP `409`（`100409`），避免历史顺序交错。
   - 无论 `stream` 为 `false` 还是 `true`，均豁免较短的全局 HTTP `WriteTimeout`/`RequestTimeout`，按推理超时上下文控制。
   - 服务端将小助手的 `system_prompt` 与所绑定 `Skills` 的正文指令拼装为系统上下文，连同历史消息与本条用户消息调用目标 LLM 端点（内存中解密 `api_key` 或读取 `api_key_env`，严禁日志打印明文密钥）。
   - 当 `stream` 为 `false`（默认）时，持久化用户消息与 AI 回复（含提取到的 `thinking` 与 `tool_calls`）并返回 HTTP `200` JSON（`data` 含 `user_message`、`assistant_message`、`session`）。
@@ -44,12 +45,12 @@ Implemented
 ## Errors
 
 ### 校验与入参错误（Validation）
-- **E2**: 创建/更新小助手缺失必填字段、包含非法 `provider`、引用不存在的 `skill_keys`，发送消息时 `content` 为空，或写入 Spec 时未配置有效本地目录、目标绑定远端 Worker、路径包含 `..`/绝对路径或符号链接（symlink）逃逸工作区时，返回 HTTP `400` 及业务错误码 `100400`。
+- **E2**: 创建/更新小助手缺失必填字段、包含非法 `provider`、非法 `base_url`（非 `http`/`https` 或命中防 SSRF 黑名单）、禁止读取的平台敏感 `api_key_env`、引用不存在的 `skill_keys`，发送消息时 `content` 为空，或写入 Spec 时未配置有效本地目录、目标绑定远端 Worker、路径包含 `..`/绝对路径或符号链接（symlink）逃逸工作区时，返回 HTTP `400` 及业务错误码 `100400`。
 
 ### 运行时、状态与并发错误（Runtime）
 - **E1**: 调用 `/api/v1/assistants*` 未携带或携带无效 Bearer JWT 时，返回 HTTP `401` 及业务错误码 `100401`。
-- **E3**: 查询、更新、删除或对话不存在的小助手或会话 ID 时，返回 HTTP `404`（`100404`）；创建重复 `key` 的小助手时返回 HTTP `409`（`100409`）。
-- **E4**: 发送消息时既未配置托管 `api_key` 也未配置有效 `api_key_env`（严禁匿名直连上游）、或上游 LLM 端点返回错误/流式中断/超时时，不得写入半截失败消息，在未发送 SSE 响应头前返回 HTTP `503`（`100503`）或 `504`（`100504`）（已进入 SSE 流则推送 `event: error`），且错误消息中不得包含明文密钥。
+- **E3**: 查询、更新、删除或对话不存在的小助手或会话 ID 时，返回 HTTP `404`（`100404`）；创建重复 `key` 的小助手或向同一会话并发发送消息时返回 HTTP `409`（`100409`）。
+- **E4**: 发送消息时既未配置托管 `api_key` 也未配置有效 `api_key_env`（严禁匿名直连上游）、或上游 LLM 端点返回错误/流式中断/超时时，不得写入半截失败消息，在未发送 SSE 响应头前返回 HTTP `503`（`100503`）或 `504`（`100504`）（已进入 SSE 流则推送 `event: error`），且对外错误消息仅返回分类摘要、不得透传上游原始响应体或明文密钥。
 
 ### 明确不支持 / Must Not
 - 严禁在未配置有效 API 凭据时匿名调用上游 LLM 端点。

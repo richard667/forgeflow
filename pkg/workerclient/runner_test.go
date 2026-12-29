@@ -2,9 +2,13 @@ package workerclient
 
 import (
 	"context"
+	"io"
+	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -504,3 +508,85 @@ func TestF08_WorkerReadonlyOutputFileWritePathsAndCleanCopy(t *testing.T) {
 		t.Fatalf("[F08] expected in-memory artifact upload, got %+v", comp.Artifacts)
 	}
 }
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestUploadLogs_ChecksHTTPStatusAndDrainsBody(t *testing.T) {
+	bodyDrained := false
+	r := &Runner{
+		ServerURL:   "http://example.invalid",
+		WorkerID:    1,
+		WorkerToken: "tok",
+		HTTPClient: &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusConflict,
+					Body:       io.NopCloser(strings.NewReader(`{"code":100409,"message":"already terminal"}`)),
+					Header:     make(http.Header),
+				}, nil
+			}),
+		},
+	}
+	if err := r.uploadLogs(context.Background(), 99, "out", ""); err == nil || !strings.Contains(err.Error(), "409") {
+		t.Fatalf("expected uploadLogs to return error on HTTP 409, got %v", err)
+	}
+
+	r.HTTPClient = &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body: &drainTrackCloser{
+					Reader:  strings.NewReader(`{"code":0,"data":{"appended":true}}`),
+					onDrain: func() { bodyDrained = true },
+				},
+				Header: make(http.Header),
+			}, nil
+		}),
+	}
+	if err := r.uploadLogs(context.Background(), 99, "out", ""); err != nil {
+		t.Fatalf("expected uploadLogs 200 to succeed, got %v", err)
+	}
+	if !bodyDrained {
+		t.Fatalf("expected uploadLogs to drain resp.Body for keep-alive reuse")
+	}
+
+	// Verify live incremental log flush callback fires during long-running command
+	var mu sync.Mutex
+	var streamed []string
+	ctx := context.WithValue(context.Background(), logFlushCtxKey{}, func(outChunk, errChunk string) {
+		mu.Lock()
+		streamed = append(streamed, outChunk)
+		mu.Unlock()
+	})
+	cmd := exec.Command("sh", "-c", "printf 'first-chunk\n'; sleep 1.8; printf 'second-chunk\n'")
+	stdout, _, code, _, _, err := runCmdWithProcessGroup(ctx, cmd)
+	if err != nil || code != 0 {
+		t.Fatalf("streaming cmd failed: code=%d err=%v", code, err)
+	}
+	if !strings.Contains(stdout, "first-chunk") || !strings.Contains(stdout, "second-chunk") {
+		t.Fatalf("missing output chunks: %q", stdout)
+	}
+	mu.Lock()
+	joined := strings.Join(streamed, "")
+	mu.Unlock()
+	if !strings.Contains(joined, "first-chunk") {
+		t.Fatalf("expected live streaming callback to receive first-chunk before command exit, got %q", joined)
+	}
+}
+
+type drainTrackCloser struct {
+	io.Reader
+	onDrain func()
+}
+
+func (d *drainTrackCloser) Read(p []byte) (int, error) {
+	n, err := d.Reader.Read(p)
+	if err == io.EOF && d.onDrain != nil {
+		d.onDrain()
+	}
+	return n, err
+}
+
+func (d *drainTrackCloser) Close() error { return nil }

@@ -3,8 +3,10 @@ package run
 import (
 	"errors"
 	"io"
+	"mime"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -237,6 +239,15 @@ func GetArtifact(c *gin.Context) {
 		return
 	}
 
+	c.Header("X-Content-Type-Options", "nosniff")
+	c.Header("Content-Security-Policy", "default-src 'none'; sandbox")
+	filename := filepath.Base(relPath)
+	if filename == "." || filename == "/" || filename == "" {
+		filename = "artifact"
+	}
+	if disp := mime.FormatMediaType("attachment", map[string]string{"filename": filename}); disp != "" {
+		c.Header("Content-Disposition", disp)
+	}
 	c.Data(http.StatusOK, artifact.ContentType, artifact.Data)
 }
 

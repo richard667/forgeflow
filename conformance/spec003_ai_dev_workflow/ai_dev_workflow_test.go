@@ -1511,3 +1511,60 @@ func TestSpec003_B8_E5_R50_R51_InvalidReviewBlockedAndIndependentBranchUntouched
 		t.Fatalf("[R50] expected independent_cmd succeeded once (attempt=1), got %+v", ind)
 	}
 }
+
+// TestSpec003_B1_B2_E1_ProtectedAPIKeyEnvAndSSRFBaseURLRejected 验证工作流模型配置禁止读取平台敏感环境变量及云元数据/非 http(s) SSRF 地址。
+func TestSpec003_B1_B2_E1_ProtectedAPIKeyEnvAndSSRFBaseURLRejected(t *testing.T) {
+	harness.ResetDB(t, "")
+	srv := harness.StartServer(t, "")
+	token := srv.SignToken(t, "admin")
+
+	st, _, raw := srv.DoJSON(t, http.MethodPost, "/api/v1/workflows", token, []byte(`{"name":"SSRF Guard WF","definition":{}}`))
+	if st != http.StatusCreated {
+		t.Fatalf("create draft: %d %s", st, string(raw))
+	}
+	var wf apiEnvelope[workflowDTO]
+	harness.MustDecodeJSON(t, raw, &wf)
+	wfPath := fmt.Sprintf("/api/v1/workflows/%d", wf.Data.ID)
+
+	badCases := []struct {
+		name  string
+		model map[string]any
+	}{
+		{
+			name:  "protected_jwt_secret_env",
+			model: map[string]any{"provider": "openai_compatible", "model": "gpt-4o", "api_key_env": "FORGEFLOW_JWT_SECRET"},
+		},
+		{
+			name:  "protected_master_key_env",
+			model: map[string]any{"provider": "openai_compatible", "model": "gpt-4o", "api_key_env": "FORGEFLOW_MASTER_KEY"},
+		},
+		{
+			name:  "imds_base_url",
+			model: map[string]any{"provider": "openai_compatible", "model": "gpt-4o", "base_url": "http://169.254.169.254/latest/meta-data/"},
+		},
+		{
+			name:  "file_scheme_base_url",
+			model: map[string]any{"provider": "openai_compatible", "model": "gpt-4o", "base_url": "file:///etc/passwd"},
+		},
+	}
+
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			body, _ := json.Marshal(map[string]any{
+				"name":   "SSRF Guard WF",
+				"status": "active",
+				"definition": map[string]any{
+					"schema_version": "v1",
+					"models":         map[string]any{"m1": tc.model},
+					"steps": []map[string]any{
+						{"key": "s1", "name": "S1", "type": "agent", "with": map[string]any{"model_ref": "m1", "prompt": "hi"}},
+					},
+				},
+			})
+			st, _, raw := srv.DoJSON(t, http.MethodPut, wfPath, token, body)
+			if st != http.StatusBadRequest {
+				t.Fatalf("[%s] expected 400 on activation, got %d body=%s", tc.name, st, string(raw))
+			}
+		})
+	}
+}

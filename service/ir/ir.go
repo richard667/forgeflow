@@ -10,8 +10,13 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/richard667/forgeflow/config"
 	"github.com/richard667/forgeflow/consts"
+	"github.com/richard667/forgeflow/utils"
 )
+
+// MaxWorkflowSteps 限制单条工作流定义允许的最大步骤数，防止超大 DAG 传递闭包放大 CPU/内存开销。
+const MaxWorkflowSteps = 100
 
 var (
 	envNamePattern  = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
@@ -239,6 +244,9 @@ func validateDefinitionInternal(raw json.RawMessage, strictKeys bool) (*Definiti
 	if len(def.Steps) == 0 {
 		return nil, errors.New("definition.steps: must be a non-empty array")
 	}
+	if strictKeys && len(def.Steps) > MaxWorkflowSteps {
+		return nil, fmt.Errorf("definition.steps: exceeds maximum allowed steps (%d)", MaxWorkflowSteps)
+	}
 
 	def.StepMap = make(map[string]*StepDef, len(def.Steps))
 	for i := range def.Steps {
@@ -341,6 +349,12 @@ func findPlaintextAPIKey(v any, curPath string) (string, bool) {
 }
 
 func validateModels(models map[string]ModelConfig) error {
+	allowPrivate := true
+	var allowedEnvs []string
+	if cfg := config.Get(); cfg != nil {
+		allowPrivate = cfg.LLM.IsPrivateEndpointsAllowed(cfg.Env)
+		allowedEnvs = cfg.LLM.AllowedAPIKeyEnvs
+	}
 	for alias, cfg := range models {
 		prefix := fmt.Sprintf("definition.models.%s", alias)
 		if strings.TrimSpace(alias) == "" {
@@ -354,8 +368,16 @@ func validateModels(models map[string]ModelConfig) error {
 		if strings.TrimSpace(cfg.Model) == "" {
 			return fmt.Errorf("%s.model: is required", prefix)
 		}
-		if cfg.APIKeyEnv != "" && !envNamePattern.MatchString(cfg.APIKeyEnv) {
-			return fmt.Errorf("%s.api_key_env: invalid environment variable name %q", prefix, cfg.APIKeyEnv)
+		if err := utils.ValidateLLMBaseURL(cfg.BaseURL, allowPrivate); err != nil {
+			return fmt.Errorf("%s.base_url: %w", prefix, err)
+		}
+		if cfg.APIKeyEnv != "" {
+			if !envNamePattern.MatchString(cfg.APIKeyEnv) {
+				return fmt.Errorf("%s.api_key_env: invalid environment variable name %q", prefix, cfg.APIKeyEnv)
+			}
+			if err := utils.ValidateAllowedAPIKeyEnv(cfg.APIKeyEnv, allowedEnvs); err != nil {
+				return fmt.Errorf("%s.api_key_env: %w", prefix, err)
+			}
 		}
 		if cfg.MaxTokens != nil && *cfg.MaxTokens <= 0 {
 			return fmt.Errorf("%s.max_tokens: must be positive", prefix)

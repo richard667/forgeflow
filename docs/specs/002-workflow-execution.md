@@ -36,7 +36,7 @@ Implemented
   - `steps`（必填，非空数组）：步骤列表，每个步骤包含统一公共字段 `key`（工作流内唯一且为合法可寻址标识符）、`name`、`type`（允许集合为 `command` | `approval` | `chat` | `agent` | `harness`）、可选 `depends_on`（`[]string`）、`timeout_sec`（正整数）、`retry`（`{ "limit": int, "interval_sec": int }`）、`outputs`（声明产出的映射，键名须为合法可寻址标识符）以及节点专属配置 `with`（object）。
   - `outputs`（可选，object）：整条工作流最终导出的结果引用映射。
 - **B2**: 静态定义与 DAG 预检在两个时机触发：**将模板更新为 `active`（发布）时**以及**触发 Run（`POST /api/v1/workflows/:id/runs`）时**；`draft` 草稿保存仅按 [001-workflow-api.md](001-workflow-api.md) 校验 JSON 对象格式。静态预检必须验证：
-  - `steps` 非空、`key` 唯一且合法、`type` 合法、所有 `depends_on` 存在且有向图无环；
+  - `steps` 非空且不超过最大步骤数上限（100）、`key` 唯一且合法、`type` 合法、所有 `depends_on` 存在且有向图无环；
   - 变量引用 `${steps.<step_key>.outputs.<k>}` 在步骤内（含 `with` 与 `outputs[].path`）仅指向自身前置上游已声明的输出键，在顶层 `outputs` 中须指向已存在步骤及其已声明的输出键；
   - 所有声明的工作区路径（包括 `outputs` 中 `from = "file"` 的 `path` 以及节点 `with` 中的文件路径与白名单路径）必须为工作区内相对路径，禁止绝对路径或包含 `..` 的路径穿越。
 - **B3**: 统一的 `outputs` 提取声明规则适用于所有节点类型（包括 `approval` 节点的自定义别名映射，如 `from = "json", path = "$.approved"`），每条输出映射为对象 `{ "from": "file" | "json" | "builtin", "path": "..." }`：
@@ -55,14 +55,14 @@ Implemented
 - **B6**: DAG 并行调度与汇聚：当某节点全部 `depends_on` 节点均处于 `succeeded` 时该节点就绪；无互相依赖的多个就绪节点可并行运行；多上游汇聚节点必须等待全部前置均 `succeeded` 后启动。任意节点重试耗尽后仍 `failed` 时，其未开始的下游节点标记为 `skipped`，待在途并行节点结束后 `Run` 置为 `failed`；任意节点置为 `cancelled` 时，其未开始的下游节点标记为 `skipped`，且 `Run` 最终归于 `cancelled`（不得置为 `succeeded`）；全部节点终结且无节点失败或取消时，渲染并汇总顶层 `outputs`（顶层输出渲染失败则 `Run` 置为 `failed`），成功后 `Run` 置为 `succeeded`。
 - **B7**: `GET /api/v1/runs/:id`（需 Bearer JWT）返回 HTTP `200` 及完整 `Run` 详情，包括 `status`、`workflow_version`、`params`、`outputs`、`started_at`、`finished_at` 以及所有 `steps`（每个 `StepRun` 含 `step_key`、`type`、`status`、`revision`、`attempt`、`exit_code`、`outputs`、`error_message`、`started_at`、`finished_at`）。
 - **B8**: `GET /api/v1/runs/:id/steps/:step_key/logs`（需 Bearer JWT）返回 HTTP `200` 及该步骤的 `stdout`、`stderr` 日志内容与产物路径列表；支持按 `revision`、`attempt` 或单独传 `?attempt=<n>` 查询各次历史尝试的独立隔离日志。
-- **B9**: `GET /api/v1/runs/:id/artifacts/*path`（需 Bearer JWT）读取该 Run 工作区（或服务端归档区）中指定相对路径的产物文件内容并返回 HTTP `200` 与对应 `Content-Type`；隔离模式（`isolated_copy` / `git_worktree`）的 Worker Run 读取产物时严禁回退读取源仓库中的陈旧同名文件；路径非法或包含 `..` 穿越时返回 HTTP `400`（`100400`），产物不存在时返回 HTTP `404`（`100404`）。
+- **B9**: `GET /api/v1/runs/:id/artifacts/*path`（需 Bearer JWT）读取该 Run 工作区（或服务端配置的持久化归档目录）中指定相对路径的产物文件内容并返回 HTTP `200`、对应 `Content-Type` 与安全响应头（`X-Content-Type-Options: nosniff`、`Content-Security-Policy: default-src 'none'; sandbox`、`Content-Disposition: attachment`）；单文件读取上限为 `16 MiB`（超限返回 HTTP `413` / `100413`）；隔离模式（`isolated_copy` / `git_worktree`）的 Worker Run 读取产物时严禁回退读取源仓库中的陈旧同名文件；路径非法或包含 `..` 穿越时返回 HTTP `400`（`100400`），产物不存在时返回 HTTP `404`（`100404`）。
 
 ### 三、基础节点执行与控制（`command` / `approval` / `cancel`）
 
 - **B10**: `type = "command"` 节点在工作目录中执行 `with.cmd`（支持注入 `with.env`），捕获 `stdout`/`stderr` 与进程退出码 `exit_code`。退出码为 `0` 且 `outputs` 中声明的 `from = "file"` 产物均存在时置为 `succeeded`；非 `0` 或超时时按 `retry` 重试，每次重试 `attempt` 从 `1` 起严格连续递增无跳号且日志独立隔离，耗尽后置为 `failed`。
 - **B11**: 遇到 `type = "approval"` 节点时，将该 `StepRun` 置为 `waiting_approval` 并按 B5 规则更新 `Run` 状态；调用 `POST /api/v1/runs/:id/steps/:step_key/approve`（需 Bearer JWT，请求体中 `approved` 为必填 `bool`，`comment` 为可选 `string`）后：同意则按 B3 提取并发布该步骤声明的 `outputs` 别名映射、节点置为 `succeeded` 并恢复调度下游；拒绝则节点置为 `failed` 并按 B6 跳过下游、结束 `Run`。
 - **B12**: `POST /api/v1/runs/:id/cancel`（需 Bearer JWT）可取消处于 `pending`、`running`、`waiting_approval` 或 `waiting_input` 的执行实例：立即中止所有在途子进程与外部调用，将 `Run` 与未完成节点置为 `cancelled`，已记录日志与历史产物保留可读；并发多次取消同一 Run 时仅首次成功返回 `200`，其余严格返回 `409`（`100409`），不得产生 `500`。
-- **B13**: `GET /api/v1/runs`（需 Bearer JWT）支持可选过滤 `workflow_id`（正整数）、`status`（合法 Run 状态字符串）与可选正整数 `limit`（省略时一次性返回所有匹配记录，传入时按上限截断），按 `(created_at DESC, id DESC)` 返回 `items`（空结果必须为 `[]` 而非 `null`，每条含 `id`、`workflow_id`、`workflow_key`、`workflow_name`、`workflow_version`、`status`、`trigger_type`、`triggered_by`、`started_at`、`finished_at`、`created_at`）与 `total`。
+- **B13**: `GET /api/v1/runs`（需 Bearer JWT）支持可选过滤 `workflow_id`（正整数）、`status`（合法 Run 状态字符串）与可选正整数 `limit`（上限 `1000`，省略时默认按安全上限 `1000` 返回），按 `(created_at DESC, id DESC)` 返回 `items`（空结果必须为 `[]` 而非 `null`，每条含 `id`、`workflow_id`、`workflow_key`、`workflow_name`、`workflow_version`、`status`、`trigger_type`、`triggered_by`、`started_at`、`finished_at`、`created_at`）与符合过滤条件的真实总条数 `total`。
 
 ### 四、Run 级单 Worker 亲和与长轮询任务协议
 
@@ -74,7 +74,7 @@ Implemented
     - 校验 `artifacts` 相对路径安全且无文件/目录树冲突（如 `doc` 与 `doc/child`），校验失败返回 `400` 且原子保留任务为 `running`、不落半截文件；
     - 合并已通过 `/logs` 流式上报的日志，不丢失既有日志；
     - 报告 `status = "succeeded"` 但 `exit_code != 0` 时绝不标记成功，按失败处理；
-    - 仅当本次尝试成功时才归档发布其 `artifacts`，失败尝试附带的产物不得污染后续重试；
+    - 仅当本次尝试成功且数据库事务行锁 CAS 通过后才发布其 `artifacts`（事务冲突/失败绝不覆盖已有产物），失败尝试附带的产物不得污染后续重试；
     - 相同终态与一致载荷重复上报幂等返回 `200`，不同终态或冲突载荷返回 `409`（`100409`）。
 - **B15**: **工作目录并发策略**：当模板 `workspace_mode = "in_place"` 时，对 `workspace_path` 做路径规范化（如去除末尾 `/.` 别名）并在数据库层强约束同一 `(worker_id, workspace_path)` 在任意时刻仅允许一个非终态 Run 运行，高并发同时触发严格仅 1 次返回 `201`，其余冲突返回 HTTP `409`（`100409`）；当 `workspace_mode = "isolated_copy"` 或 `"git_worktree"` 时，允许同一模板并发触发多个 Run，Worker 为每次 Run 准备独立隔离目录或 Git Worktree。
 

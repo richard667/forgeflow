@@ -919,3 +919,122 @@ func TestSpec006_B4_F09_NonStreamingAssistantNotCutByShortGlobalTimeout(t *testi
 		t.Fatalf("[F09] non-streaming assistant call cut off by global timeout: status=%d body=%s", st, string(raw))
 	}
 }
+
+// TestSpec006_B5_E2_E3_E4_SSRFEnvSanitizedUpstreamAndSessionMutex 验证小助手拦截敏感 env 与 SSRF 地址、上游错误不透传原文、以及同会话并发发送返回 409 互斥。
+func TestSpec006_B5_E2_E3_E4_SSRFEnvSanitizedUpstreamAndSessionMutex(t *testing.T) {
+	harness.ResetDB(t, "")
+	srv := harness.StartServer(t, "")
+	token := srv.SignToken(t, "admin")
+
+	// 1. E2: Protected api_key_env & SSRF base_url rejected with 400
+	badPayloads := []map[string]any{
+		{"name": "Bad Env", "provider": "openai_compatible", "model": "gpt-4o", "api_key_env": "FORGEFLOW_MASTER_KEY"},
+		{"name": "Bad IMDS", "provider": "openai_compatible", "model": "gpt-4o", "base_url": "http://169.254.169.254/latest/meta-data/"},
+		{"name": "Bad Scheme", "provider": "openai_compatible", "model": "gpt-4o", "base_url": "file:///etc/passwd"},
+	}
+	for i, bp := range badPayloads {
+		b, _ := json.Marshal(bp)
+		st, _, raw := srv.DoJSON(t, http.MethodPost, "/api/v1/assistants", token, b)
+		if st != http.StatusBadRequest {
+			t.Fatalf("bad payload %d expected 400, got %d body=%s", i, st, string(raw))
+		}
+	}
+
+	// 2. E4: Upstream raw body (internal trace/account) MUST NOT leak to client
+	failLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"error":"internal-account-trace-xyz-999"}`))
+	}))
+	defer failLLM.Close()
+
+	createFail, _ := json.Marshal(map[string]any{
+		"name":     "Err Sanitize Bot",
+		"provider": "openai_compatible",
+		"base_url": failLLM.URL + "/v1",
+		"model":    "gpt-4o-mini",
+		"api_key":  "sk-err-test",
+	})
+	st, _, raw := srv.DoJSON(t, http.MethodPost, "/api/v1/assistants", token, createFail)
+	if st != http.StatusCreated {
+		t.Fatalf("create err bot: %d %s", st, string(raw))
+	}
+	var errBot assistantSingleResp
+	harness.MustDecodeJSON(t, raw, &errBot)
+
+	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/assistants/%d/sessions", errBot.Data.ID), token, []byte(`{"title":"err"}`))
+	if st != http.StatusCreated {
+		t.Fatalf("create session: %d %s", st, string(raw))
+	}
+	var errSess struct {
+		Data struct {
+			ID int64 `json:"id"`
+		} `json:"data"`
+	}
+	harness.MustDecodeJSON(t, raw, &errSess)
+
+	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/assistants/%d/sessions/%d/messages", errBot.Data.ID, errSess.Data.ID), token, []byte(`{"content":"hi"}`))
+	if st != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 on upstream 500, got %d body=%s", st, string(raw))
+	}
+	if strings.Contains(string(raw), "internal-account-trace-xyz-999") {
+		t.Fatalf("raw upstream error trace leaked to client: %s", string(raw))
+	}
+
+	// 3. B5/E3: Concurrent SendMessage on the SAME session returns 409 Conflict
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	slowLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-release
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"role": "assistant", "content": "done"}}},
+		})
+	}))
+	defer slowLLM.Close()
+
+	createSlow, _ := json.Marshal(map[string]any{
+		"name":     "Mutex Bot",
+		"provider": "openai_compatible",
+		"base_url": slowLLM.URL + "/v1",
+		"model":    "gpt-4o-mini",
+		"api_key":  "sk-mutex-test",
+	})
+	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/assistants", token, createSlow)
+	if st != http.StatusCreated {
+		t.Fatalf("create mutex bot: %d %s", st, string(raw))
+	}
+	var slowBot assistantSingleResp
+	harness.MustDecodeJSON(t, raw, &slowBot)
+
+	st, _, raw = srv.DoJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/assistants/%d/sessions", slowBot.Data.ID), token, []byte(`{"title":"mutex"}`))
+	if st != http.StatusCreated {
+		t.Fatalf("create mutex session: %d %s", st, string(raw))
+	}
+	var slowSess struct {
+		Data struct {
+			ID int64 `json:"id"`
+		} `json:"data"`
+	}
+	harness.MustDecodeJSON(t, raw, &slowSess)
+
+	msgURL := fmt.Sprintf("/api/v1/assistants/%d/sessions/%d/messages", slowBot.Data.ID, slowSess.Data.ID)
+	firstDone := make(chan int, 1)
+	go func() {
+		st1, _, _ := srv.DoJSON(t, http.MethodPost, msgURL, token, []byte(`{"content":"first"}`))
+		firstDone <- st1
+	}()
+	<-entered
+	st2, _, raw2 := srv.DoJSON(t, http.MethodPost, msgURL, token, []byte(`{"content":"second concurrent"}`))
+	close(release)
+	st1 := <-firstDone
+	if st1 != http.StatusOK {
+		t.Fatalf("first message expected 200, got %d", st1)
+	}
+	if st2 != http.StatusConflict {
+		t.Fatalf("concurrent second message on same session expected 409, got %d body=%s", st2, string(raw2))
+	}
+}

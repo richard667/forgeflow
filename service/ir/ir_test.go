@@ -2,6 +2,7 @@ package ir
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -358,5 +359,43 @@ func TestParseDefinitionSnapshot_R47AllowsLegacyKeysWhileStrictRejects(t *testin
 	normalRaw := json.RawMessage(`{"schema_version":"v1","steps":[{"key":"prep_turn","name":"Prep","type":"command","with":{"cmd":"echo ok"}}]}`)
 	if _, err := ParseDefinitionSnapshot(normalRaw); err != nil {
 		t.Fatalf("[R47] ParseDefinitionSnapshot must accept keys with t/r/n, got err: %v", err)
+	}
+}
+
+func TestValidateDefinition_SecurityEnvSSRFAndStepCap(t *testing.T) {
+	badEnv := json.RawMessage(`{
+		"schema_version": "v1",
+		"models": {"m1": {"provider": "openai_compatible", "model": "gpt-4o", "api_key_env": "FORGEFLOW_JWT_SECRET"}},
+		"steps": [{"key": "s1", "name": "S1", "type": "command", "with": {"cmd": "echo hi"}}]
+	}`)
+	if _, err := ValidateDefinition(badEnv); err == nil {
+		t.Fatalf("expected protected FORGEFLOW_JWT_SECRET api_key_env rejected")
+	}
+
+	badSSRF := json.RawMessage(`{
+		"schema_version": "v1",
+		"models": {"m1": {"provider": "openai_compatible", "model": "gpt-4o", "base_url": "http://169.254.169.254/latest/meta-data/"}},
+		"steps": [{"key": "s1", "name": "S1", "type": "command", "with": {"cmd": "echo hi"}}]
+	}`)
+	if _, err := ValidateDefinition(badSSRF); err == nil {
+		t.Fatalf("expected IMDS base_url rejected")
+	}
+
+	// Exceeding MaxWorkflowSteps (101 steps) must be rejected
+	steps := make([]map[string]any, 0, MaxWorkflowSteps+1)
+	for i := 0; i <= MaxWorkflowSteps; i++ {
+		steps = append(steps, map[string]any{
+			"key":  fmt.Sprintf("step_%d", i),
+			"name": fmt.Sprintf("Step %d", i),
+			"type": "command",
+			"with": map[string]any{"cmd": "echo ok"},
+		})
+	}
+	tooMany, _ := json.Marshal(map[string]any{
+		"schema_version": "v1",
+		"steps":          steps,
+	})
+	if _, err := ValidateDefinition(tooMany); err == nil {
+		t.Fatalf("expected workflow with %d steps rejected", MaxWorkflowSteps+1)
 	}
 }

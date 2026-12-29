@@ -323,3 +323,38 @@ func (q *Queries) GetWorkerTaskByID(ctx context.Context, arg GetWorkerTaskByIDPa
 	)
 	return i, err
 }
+
+const getWorkerTaskByIDForUpdate = `-- name: GetWorkerTaskByIDForUpdate :one
+SELECT id, worker_id, run_id, step_run_id, step_key, task_type, status, payload, stdout, stderr, result, created_at, updated_at, revision, attempt
+FROM worker_tasks
+WHERE id = $1 AND worker_id = $2
+FOR UPDATE
+`
+
+type GetWorkerTaskByIDForUpdateParams struct {
+	ID       int64
+	WorkerID int64
+}
+
+func (q *Queries) GetWorkerTaskByIDForUpdate(ctx context.Context, arg GetWorkerTaskByIDForUpdateParams) (WorkerTask, error) {
+	row := q.db.QueryRow(ctx, getWorkerTaskByIDForUpdate, arg.ID, arg.WorkerID)
+	var i WorkerTask
+	err := row.Scan(
+		&i.ID,
+		&i.WorkerID,
+		&i.RunID,
+		&i.StepRunID,
+		&i.StepKey,
+		&i.TaskType,
+		&i.Status,
+		&i.Payload,
+		&i.Stdout,
+		&i.Stderr,
+		&i.Result,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.Revision,
+		&i.Attempt,
+	)
+	return i, err
+}

@@ -205,6 +205,7 @@ func StartServerWithOptions(t *testing.T, opts ServerOptions) *ServerInstance {
 
 	addr := pickFreeAddr(t)
 	jwtSecret := "conformance-test-secret"
+	artifactsDir := filepath.Join(workDir, "artifacts")
 	cfgPath := filepath.Join(workDir, fmt.Sprintf("config-%d.yaml", time.Now().UnixNano()))
 	cfgContent := fmt.Sprintf(`env: dev
 server:
@@ -222,7 +223,9 @@ auth:
   jwt_secret: %q
   jwt_issuer: "forgeflow"
   jwt_ttl_hours: 1
-`, addr, writeTimeout, reqTimeout, dbDSN, jwtSecret)
+storage:
+  artifacts_dir: %q
+`, addr, writeTimeout, reqTimeout, dbDSN, jwtSecret, artifactsDir)
 	if err := os.WriteFile(cfgPath, []byte(cfgContent), 0o600); err != nil {
 		t.Fatalf("write temp config: %v", err)
 	}

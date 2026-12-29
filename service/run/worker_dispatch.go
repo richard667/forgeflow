@@ -18,9 +18,11 @@ import (
 	"github.com/richard667/forgeflow/consts/errcode"
 	"github.com/richard667/forgeflow/dal"
 	"github.com/richard667/forgeflow/dal/gen"
+	"github.com/richard667/forgeflow/logger"
 	"github.com/richard667/forgeflow/pkg/llm"
 	assistantsvc "github.com/richard667/forgeflow/service/assistant"
 	"github.com/richard667/forgeflow/service/ir"
+	"go.uber.org/zap"
 )
 
 // WorkerChatTurn 表示下发给 Worker 的历史对话消息条目（用于 CLI Session Resume 失败时兜底拼接）。
@@ -376,13 +378,30 @@ func (s *runService) AppendWorkerTaskLogs(ctx context.Context, workerID, taskID 
 		return fmt.Errorf("append worker task logs: %w", err)
 	}
 
-	// F08/F15: 按 worker_tasks 绑定的 (revision, attempt) 增量追加到 step_attempts，避免每次日志上报往返传输整段大文本。
-	if sr, sErr := dal.Get().GetStepRun(ctx, gen.GetStepRunParams{
+	// F08/F15: 按 worker_tasks 绑定的 (revision, attempt) 增量追加到 step_attempts，错误显式返回绝不静默丢日志。
+	sr, sErr := dal.Get().GetStepRun(ctx, gen.GetStepRunParams{
 		RunID:   row.RunID,
 		StepKey: row.StepKey,
-	}); sErr == nil && sr.Revision == row.Revision {
-		now := time.Now().UTC()
-		_ = dal.Get().AppendStepAttemptLogs(ctx, gen.AppendStepAttemptLogsParams{
+	})
+	if sErr != nil {
+		if errors.Is(sErr, pgx.ErrNoRows) {
+			return errcode.Conflict("step run for worker task not found")
+		}
+		return fmt.Errorf("load step run for worker log append: %w", sErr)
+	}
+	if sr.Revision != row.Revision {
+		logger.Warn(ctx, "ignoring worker log append for superseded revision",
+			zap.Int64("task_id", taskID),
+			zap.Int64("run_id", row.RunID),
+			zap.String("step_key", row.StepKey),
+			zap.Int32("task_revision", row.Revision),
+			zap.Int32("step_revision", sr.Revision),
+		)
+		return errcode.Conflict("worker task revision superseded")
+	}
+	now := time.Now().UTC()
+	if aErr := retryDB(ctx, "worker.append_step_attempt_logs", func(rctx context.Context) error {
+		return dal.Get().AppendStepAttemptLogs(rctx, gen.AppendStepAttemptLogsParams{
 			RunID:     row.RunID,
 			StepKey:   row.StepKey,
 			Revision:  row.Revision,
@@ -392,6 +411,8 @@ func (s *runService) AppendWorkerTaskLogs(ctx context.Context, workerID, taskID 
 			Stderr:    stderr,
 			StartedAt: derefTime(sr.StartedAt, now),
 		})
+	}); aErr != nil {
+		return fmt.Errorf("append step attempt logs: %w", aErr)
 	}
 	return nil
 }
@@ -460,7 +481,15 @@ func (s *runService) CompleteWorkerTask(ctx context.Context, workerID, taskID in
 		return errcode.Conflict("run is already in terminal state")
 	}
 
-	// F04/R52/R53: 校验全部产物路径（含大小写无关路径树前缀冲突），仅当任务成功且退出码为 0 时才在独立暂存目录落盘后原子发布，失败绝不留半成品！
+	// F04/R52/R53: 校验全部产物路径（含大小写无关路径树前缀冲突），仅先写入独立暂存目录；
+	// 严格在事务内通过 FOR UPDATE 行锁完成状态 CAS 后才发布到最终路径，避免并发/事务失败提前覆盖最终产物！
+	type stagedFile struct {
+		stagePath string
+		finalPath string
+		relPath   string
+	}
+	var stagedFiles []stagedFile
+
 	shouldPublishArtifacts := st == "succeeded" && (comp.ExitCode == nil || *comp.ExitCode == 0)
 	if len(comp.Artifacts) > 0 {
 		targetRoot := runArtifactRoot(runRow.ID, runRow.WorkspaceDir, runRow.WorkspaceMode, runRow.WorkerID != nil)
@@ -504,12 +533,7 @@ func (s *runService) CompleteWorkerTask(ctx context.Context, workerID, taskID in
 				}
 				defer func() { _ = os.RemoveAll(stageDir) }()
 
-				stagedFiles := make([]struct {
-					stagePath string
-					finalPath string
-					relPath   string
-				}, 0, len(resolved))
-
+				stagedFiles = make([]stagedFile, 0, len(resolved))
 				for _, art := range resolved {
 					stPath := filepath.Join(stageDir, filepath.FromSlash(art.relPath))
 					if mkErr := os.MkdirAll(filepath.Dir(stPath), 0o750); mkErr != nil {
@@ -518,20 +542,11 @@ func (s *runService) CompleteWorkerTask(ctx context.Context, workerID, taskID in
 					if wErr := os.WriteFile(stPath, []byte(art.content), 0o600); wErr != nil {
 						return fmt.Errorf("stage write artifact %q: %w", art.relPath, wErr)
 					}
-					stagedFiles = append(stagedFiles, struct {
-						stagePath string
-						finalPath string
-						relPath   string
-					}{stagePath: stPath, finalPath: art.fullPath, relPath: art.relPath})
-				}
-
-				for _, sf := range stagedFiles {
-					if mkErr := os.MkdirAll(filepath.Dir(sf.finalPath), 0o750); mkErr != nil {
-						return fmt.Errorf("mkdir for uploaded artifact %q: %w", sf.relPath, mkErr)
-					}
-					if rErr := os.Rename(sf.stagePath, sf.finalPath); rErr != nil {
-						return fmt.Errorf("publish uploaded artifact %q: %w", sf.relPath, rErr)
-					}
+					stagedFiles = append(stagedFiles, stagedFile{
+						stagePath: stPath,
+						finalPath: art.fullPath,
+						relPath:   art.relPath,
+					})
 				}
 			}
 		}
@@ -539,7 +554,8 @@ func (s *runService) CompleteWorkerTask(ctx context.Context, workerID, taskID in
 
 	finalComp := comp
 	err = dal.WithTx(ctx, func(q gen.Querier) error {
-		fresh, lErr := q.GetWorkerTaskByID(ctx, gen.GetWorkerTaskByIDParams{
+		// 使用 FOR UPDATE 锁定任务行，彻底串行化针对同一 task 的并发完成上报。
+		fresh, lErr := q.GetWorkerTaskByIDForUpdate(ctx, gen.GetWorkerTaskByIDForUpdateParams{
 			ID:       taskID,
 			WorkerID: workerID,
 		})
@@ -547,7 +563,7 @@ func (s *runService) CompleteWorkerTask(ctx context.Context, workerID, taskID in
 			if errors.Is(lErr, pgx.ErrNoRows) {
 				return errcode.NotFound("worker task not found")
 			}
-			return fmt.Errorf("reload worker task in tx: %w", lErr)
+			return fmt.Errorf("lock worker task in tx: %w", lErr)
 		}
 		if fresh.Status == "succeeded" || fresh.Status == "failed" || fresh.Status == "cancelled" {
 			if fresh.Status == st {
@@ -578,6 +594,27 @@ func (s *runService) CompleteWorkerTask(ctx context.Context, workerID, taskID in
 			}
 			return fmt.Errorf("complete worker task: %w", cErr)
 		}
+
+		// 仅在事务行锁与终态 CAS 均成功后发布暂存产物；若发布失败则清理已搬运文件并返回错误回滚事务。
+		if len(stagedFiles) > 0 {
+			published := make([]string, 0, len(stagedFiles))
+			for _, sf := range stagedFiles {
+				if mkErr := os.MkdirAll(filepath.Dir(sf.finalPath), 0o750); mkErr != nil {
+					for _, p := range published {
+						_ = os.Remove(p)
+					}
+					return fmt.Errorf("mkdir for uploaded artifact %q: %w", sf.relPath, mkErr)
+				}
+				if rErr := os.Rename(sf.stagePath, sf.finalPath); rErr != nil {
+					for _, p := range published {
+						_ = os.Remove(p)
+					}
+					return fmt.Errorf("publish uploaded artifact %q: %w", sf.relPath, rErr)
+				}
+				published = append(published, sf.finalPath)
+			}
+		}
+
 		finalComp = merged
 		return nil
 	})
@@ -646,10 +683,14 @@ func decodeStoredWorkerCompletion(row gen.WorkerTask) WorkerTaskCompletion {
 	return mergeWorkerTaskLogs(comp, row.Stdout, row.Stderr)
 }
 
-// runArtifactRoot 返回服务端存放/校验 Run 产物的目录：非 in_place 的 Worker Run 使用独立归档目录，避免污染源仓库且隔离并发运行（R15/F08）。
+// runArtifactRoot 返回服务端存放/校验 Run 产物的目录：非 in_place 的 Worker Run 使用配置化的持久归档目录，避免系统 /tmp 清理导致产物丢失且隔离并发运行（R15/F08）。
 func runArtifactRoot(runID int64, workspaceDir, workspaceMode string, hasWorker bool) string {
 	if hasWorker && strings.TrimSpace(workspaceMode) != "in_place" {
-		return filepath.Join(os.TempDir(), "forgeflow-run-artifacts", fmt.Sprintf("run-%d", runID))
+		baseDir := filepath.Join(".", "data", "artifacts")
+		if cfg := config.Get(); cfg != nil && strings.TrimSpace(cfg.Storage.ArtifactsDir) != "" {
+			baseDir = strings.TrimSpace(cfg.Storage.ArtifactsDir)
+		}
+		return filepath.Join(baseDir, fmt.Sprintf("run-%d", runID))
 	}
 	return workspaceDir
 }

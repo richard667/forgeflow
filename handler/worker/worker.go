@@ -2,12 +2,14 @@ package worker
 
 import (
 	"fmt"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/richard667/forgeflow/config"
 	"github.com/richard667/forgeflow/consts/common"
 	"github.com/richard667/forgeflow/consts/errcode"
 	"github.com/richard667/forgeflow/logger"
@@ -108,13 +110,19 @@ func CreateEnrollToken(c *gin.Context) {
 		}
 	}
 
-	scheme := "http"
-	if c.Request.TLS != nil || strings.EqualFold(c.GetHeader("X-Forwarded-Proto"), "https") {
-		scheme = "https"
-	}
+	// 优先使用服务端显式配置的 worker.public_url（FORGEFLOW_PUBLIC_URL），避免客户端可控 Host 头污染安装命令。
 	serverURL := ""
-	if c.Request.Host != "" {
-		serverURL = fmt.Sprintf("%s://%s", scheme, c.Request.Host)
+	cfg := config.Get()
+	if cfg != nil && strings.TrimSpace(cfg.Worker.PublicURL) != "" {
+		serverURL = strings.TrimSpace(cfg.Worker.PublicURL)
+	} else if cfg == nil || cfg.Env != "prod" {
+		if safeHost := sanitizeRequestHost(c.Request.Host); safeHost != "" {
+			scheme := "http"
+			if c.Request.TLS != nil || strings.EqualFold(c.GetHeader("X-Forwarded-Proto"), "https") {
+				scheme = "https"
+			}
+			serverURL = fmt.Sprintf("%s://%s", scheme, safeHost)
+		}
 	}
 
 	res, err := service.Get().Worker.CreateEnrollToken(ctx, workersvc.CreateEnrollTokenInput{
@@ -423,6 +431,22 @@ func CompleteTask(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, common.OK(reqID, completeTaskResp{Completed: true}))
+}
+
+// sanitizeRequestHost 仅接受合法 host[:port] 字符串，拦截空白、斜杠或 Shell 元字符注入。
+func sanitizeRequestHost(raw string) string {
+	h := strings.TrimSpace(raw)
+	if h == "" || strings.ContainsAny(h, " \t\r\n/\\@'\"`$;|&<>") {
+		return ""
+	}
+	host := h
+	if parsedHost, _, err := net.SplitHostPort(h); err == nil {
+		host = parsedHost
+	}
+	if strings.TrimSpace(host) == "" {
+		return ""
+	}
+	return h
 }
 
 // ExtractBearerToken 从 Authorization 头提取 Bearer Token（供 Worker 调度路由复用）。

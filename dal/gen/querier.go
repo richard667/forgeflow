@@ -64,6 +64,7 @@ type Querier interface {
 	GetWorkerByID(ctx context.Context, id int64) (Worker, error)
 	GetWorkerEnrollTokenByHash(ctx context.Context, tokenHash string) (WorkerEnrollToken, error)
 	GetWorkerTaskByID(ctx context.Context, arg GetWorkerTaskByIDParams) (WorkerTask, error)
+	GetWorkerTaskByIDForUpdate(ctx context.Context, arg GetWorkerTaskByIDForUpdateParams) (WorkerTask, error)
 	GetWorkflowByID(ctx context.Context, id int64) (Workflow, error)
 	GetWorkflowByKey(ctx context.Context, key string) (Workflow, error)
 	InsertAgentSkill(ctx context.Context, arg InsertAgentSkillParams) error

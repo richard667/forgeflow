@@ -1794,7 +1794,180 @@ func TestSpec002_B4_B13_F15_R38_TriggerExpectedVersionAndOptionalListLimit(t *te
 		Total int              `json:"total"`
 	}]
 	harness.MustDecodeJSON(t, raw, &limited)
-	if len(limited.Data.Items) != 1 || limited.Data.Total != 1 {
-		t.Fatalf("[F15] expected 1 limited run, got %+v", limited.Data)
+	if len(limited.Data.Items) != 1 || limited.Data.Total != 2 {
+		t.Fatalf("[F15] expected 1 limited item with true Total=2, got %+v", limited.Data)
+	}
+}
+
+// TestSpec002_B9_B14_ArtifactLimitSecurityHeadersBodyLimitAndTxPublish 验证产物安全响应头与 16MB 413 限额、全局 4MB 请求体 413 限额，以及 CompleteWorkerTask 并发冲突绝不覆盖已发布产物。
+func TestSpec002_B9_B14_ArtifactLimitSecurityHeadersBodyLimitAndTxPublish(t *testing.T) {
+	harness.ResetDB(t, "")
+	srv := harness.StartServer(t, "")
+	token := srv.SignToken(t, "admin")
+
+	// 1. Oversized HTTP body (>4 MiB) MUST return 413 (100413)
+	bigPayload := []byte(`{"name":"big","description":"` + strings.Repeat("x", 4*1024*1024+1024) + `","definition":{}}`)
+	st, _, raw := srv.DoJSON(t, http.MethodPost, "/api/v1/workflows", token, bigPayload)
+	if st != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for >4MiB request body, got %d body=%s", st, string(raw))
+	}
+
+	// 2. Artifact security headers + >16 MiB artifact 413 limit
+	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workflows", token, []byte(`{"name":"Art Limits WF","definition":{}}`))
+	if st != http.StatusCreated {
+		t.Fatalf("create wf: %d %s", st, string(raw))
+	}
+	var wf apiEnvelope[workflowDTO]
+	harness.MustDecodeJSON(t, raw, &wf)
+	wfPath := fmt.Sprintf("/api/v1/workflows/%d", wf.Data.ID)
+
+	wsDir := t.TempDir()
+	actDef, _ := json.Marshal(map[string]any{
+		"name":           "Art Limits WF",
+		"status":         "active",
+		"workspace_path": wsDir,
+		"definition": map[string]any{
+			"schema_version": "v1",
+			"workspace":      wsDir,
+			"steps": []map[string]any{
+				{
+					"key":  "mk_files",
+					"name": "Make Files",
+					"type": "command",
+					"with": map[string]any{"cmd": "printf '<h1>hi</h1>' > page.html && dd if=/dev/zero of=huge.bin bs=1048576 count=17 2>/dev/null"},
+				},
+			},
+		},
+	})
+	st, _, raw = srv.DoJSON(t, http.MethodPut, wfPath, token, actDef)
+	if st != http.StatusOK {
+		t.Fatalf("activate wf: %d %s", st, string(raw))
+	}
+	st, _, raw = srv.DoJSON(t, http.MethodPost, wfPath+"/runs", token, []byte(`{}`))
+	if st != http.StatusCreated {
+		t.Fatalf("trigger wf: %d %s", st, string(raw))
+	}
+	var run1 apiEnvelope[runDTO]
+	harness.MustDecodeJSON(t, raw, &run1)
+	pollRunStatus(t, srv, token, run1.Data.ID, "succeeded")
+
+	// Small HTML artifact returns 200 WITH defense-in-depth headers
+	st, hdr, body := srv.DoJSON(t, http.MethodGet, fmt.Sprintf("/api/v1/runs/%d/artifacts/page.html", run1.Data.ID), token, nil)
+	if st != http.StatusOK || string(body) != "<h1>hi</h1>" {
+		t.Fatalf("read page.html: status=%d body=%q", st, string(body))
+	}
+	if hdr.Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("expected X-Content-Type-Options: nosniff, got %q", hdr.Get("X-Content-Type-Options"))
+	}
+	if !strings.Contains(hdr.Get("Content-Disposition"), "attachment") {
+		t.Fatalf("expected Content-Disposition attachment, got %q", hdr.Get("Content-Disposition"))
+	}
+	if hdr.Get("Content-Security-Policy") == "" {
+		t.Fatalf("expected Content-Security-Policy sandbox header on artifact response")
+	}
+
+	// 17 MiB artifact exceeds 16 MiB limit -> 413 (100413)
+	st, _, raw = srv.DoJSON(t, http.MethodGet, fmt.Sprintf("/api/v1/runs/%d/artifacts/huge.bin", run1.Data.ID), token, nil)
+	if st != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for 17MiB artifact, got %d body=%s", st, string(raw))
+	}
+
+	// 3. CompleteWorkerTask row lock + in-tx artifact publish: concurrent conflicting completion MUST NOT overwrite winning artifact
+	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workers/enroll-tokens", token, []byte(`{"note":"tx-pub"}`))
+	if st != http.StatusCreated {
+		t.Fatalf("enroll token: %d %s", st, string(raw))
+	}
+	var et struct {
+		Data struct {
+			Token string `json:"token"`
+		} `json:"data"`
+	}
+	harness.MustDecodeJSON(t, raw, &et)
+	enrBody, _ := json.Marshal(map[string]any{
+		"enroll_token": et.Data.Token,
+		"name":         "tx-pub-worker",
+		"runtimes":     []map[string]any{{"cli_type": "claude", "binary_path": "/bin/echo", "version": "1.0", "available": true}},
+	})
+	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workers/enroll", "", enrBody)
+	if st != http.StatusCreated {
+		t.Fatalf("enroll: %d %s", st, string(raw))
+	}
+	var enrolled struct {
+		Data struct {
+			WorkerID    int64  `json:"worker_id"`
+			WorkerToken string `json:"worker_token"`
+		} `json:"data"`
+	}
+	harness.MustDecodeJSON(t, raw, &enrolled)
+
+	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workflows", token, []byte(`{"name":"Tx Publish WF","definition":{}}`))
+	if st != http.StatusCreated {
+		t.Fatalf("create tx wf: %d %s", st, string(raw))
+	}
+	var wf2 apiEnvelope[workflowDTO]
+	harness.MustDecodeJSON(t, raw, &wf2)
+	wf2Path := fmt.Sprintf("/api/v1/workflows/%d", wf2.Data.ID)
+	act2, _ := json.Marshal(map[string]any{
+		"name":           "Tx Publish WF",
+		"status":         "active",
+		"worker_id":      enrolled.Data.WorkerID,
+		"workspace_path": t.TempDir(),
+		"workspace_mode": "isolated_copy",
+		"definition": map[string]any{
+			"schema_version": "v1",
+			"steps": []map[string]any{
+				{
+					"key":     "produce",
+					"name":    "Produce",
+					"type":    "command",
+					"with":    map[string]any{"cmd": "echo hi"},
+					"outputs": map[string]any{"out": map[string]any{"from": "file", "path": "out/result.txt"}},
+				},
+			},
+		},
+	})
+	st, _, raw = srv.DoJSON(t, http.MethodPut, wf2Path, token, act2)
+	if st != http.StatusOK {
+		t.Fatalf("activate tx wf: %d %s", st, string(raw))
+	}
+	st, _, raw = srv.DoJSON(t, http.MethodPost, wf2Path+"/runs", token, []byte(`{}`))
+	if st != http.StatusCreated {
+		t.Fatalf("trigger tx wf: %d %s", st, string(raw))
+	}
+	var run2 apiEnvelope[runDTO]
+	harness.MustDecodeJSON(t, raw, &run2)
+
+	pollPath := fmt.Sprintf("/api/v1/workers/%d/poll", enrolled.Data.WorkerID)
+	st, _, raw = srv.DoJSON(t, http.MethodPost, pollPath, enrolled.Data.WorkerToken, []byte(`{"timeout_sec":5}`))
+	if st != http.StatusOK {
+		t.Fatalf("poll: %d %s", st, string(raw))
+	}
+	var polled struct {
+		Data struct {
+			Task *struct {
+				ID int64 `json:"id"`
+			} `json:"task"`
+		} `json:"data"`
+	}
+	harness.MustDecodeJSON(t, raw, &polled)
+	if polled.Data.Task == nil {
+		t.Fatalf("expected claimed task")
+	}
+
+	compPath := fmt.Sprintf("/api/v1/workers/%d/tasks/%d/complete", enrolled.Data.WorkerID, polled.Data.Task.ID)
+	// First completion succeeds with "WINNER-V1"
+	st, _, raw = srv.DoJSON(t, http.MethodPost, compPath, enrolled.Data.WorkerToken, []byte(`{"status":"succeeded","exit_code":0,"artifacts":[{"path":"out/result.txt","content":"WINNER-V1"}]}`))
+	if st != http.StatusOK {
+		t.Fatalf("winner complete: %d %s", st, string(raw))
+	}
+	// Conflicting completion with "LOSER-V2" MUST return 409 AND MUST NOT overwrite out/result.txt!
+	st, _, raw = srv.DoJSON(t, http.MethodPost, compPath, enrolled.Data.WorkerToken, []byte(`{"status":"succeeded","exit_code":0,"artifacts":[{"path":"out/result.txt","content":"LOSER-V2"}]}`))
+	if st != http.StatusConflict {
+		t.Fatalf("conflicting complete expected 409, got %d body=%s", st, string(raw))
+	}
+	pollRunStatus(t, srv, token, run2.Data.ID, "succeeded")
+	st, _, artData := srv.DoJSON(t, http.MethodGet, fmt.Sprintf("/api/v1/runs/%d/artifacts/out/result.txt", run2.Data.ID), token, nil)
+	if st != http.StatusOK || string(artData) != "WINNER-V1" {
+		t.Fatalf("expected winning artifact WINNER-V1 preserved, got status=%d data=%q", st, string(artData))
 	}
 }

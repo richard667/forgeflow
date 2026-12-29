@@ -2,6 +2,7 @@ package agent
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strconv"
@@ -245,6 +246,10 @@ func Delete(c *gin.Context) {
 func readBoundedBody(r io.Reader) ([]byte, error) {
 	raw, err := io.ReadAll(io.LimitReader(r, maxAgentBodyBytes+1))
 	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			return nil, errcode.PayloadTooLarge("request body exceeds maximum allowed size")
+		}
 		return nil, errcode.InvalidParam("failed to read request body")
 	}
 	if len(raw) > maxAgentBodyBytes {

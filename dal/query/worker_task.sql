@@ -43,6 +43,12 @@ SELECT id, worker_id, run_id, step_run_id, step_key, task_type, status, payload,
 FROM worker_tasks
 WHERE id = $1 AND worker_id = $2;
 
+-- name: GetWorkerTaskByIDForUpdate :one
+SELECT id, worker_id, run_id, step_run_id, step_key, task_type, status, payload, stdout, stderr, result, created_at, updated_at, revision, attempt
+FROM worker_tasks
+WHERE id = $1 AND worker_id = $2
+FOR UPDATE;
+
 -- name: AppendWorkerTaskLogs :one
 UPDATE worker_tasks
 SET

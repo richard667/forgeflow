@@ -42,6 +42,10 @@ func main() {
 	logger.Init(cfg.Env)
 	defer logger.Sync()
 
+	if cfg.Crypto.MasterKeyDerived {
+		logger.Warn(context.Background(), "crypto.master_key is not configured; using dev-only key derived from jwt_secret — set FORGEFLOW_MASTER_KEY before exposing to any network")
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
@@ -69,6 +73,7 @@ func main() {
 		middleware.Recovery(),
 		middleware.AccessLog(),
 		middleware.RateLimit(cfg.Server.RateLimitRPS, cfg.Server.RateLimitBurst),
+		middleware.MaxBodySize(4<<20, 32<<20),
 		middleware.Timeout(cfg.Server.RequestTimeout()),
 	)
 
@@ -96,10 +101,12 @@ func main() {
 	}
 
 	srv := &http.Server{
-		Addr:         cfg.Server.Addr,
-		Handler:      router,
-		ReadTimeout:  cfg.Server.ReadTimeout(),
-		WriteTimeout: cfg.Server.WriteTimeout(),
+		Addr:              cfg.Server.Addr,
+		Handler:           router,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       cfg.Server.ReadTimeout(),
+		WriteTimeout:      cfg.Server.WriteTimeout(),
+		MaxHeaderBytes:    1 << 20,
 	}
 
 	errCh := make(chan error, 1)

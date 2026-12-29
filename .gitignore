@@ -1,4 +1,5 @@
 bin/
+data/
 coverage.out
 .env
 *.local.yaml

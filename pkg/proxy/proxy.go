@@ -14,7 +14,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/richard667/forgeflow/config"
 	"github.com/richard667/forgeflow/pkg/llm"
+	"github.com/richard667/forgeflow/utils"
 )
 
 // UpstreamConfig 描述密钥隔离代理对应的真实上游模型配置。
@@ -36,19 +38,39 @@ type Server struct {
 	streamHC *http.Client
 }
 
+func allowPrivateProxyUpstreams() bool {
+	if cfg := config.Get(); cfg != nil {
+		return cfg.LLM.IsPrivateEndpointsAllowed(cfg.Env)
+	}
+	return true
+}
+
 // Start 启动监听 127.0.0.1:0 的本地密钥隔离代理，供外部 harness CLI 使用占位凭证透明访问模型。
 func Start(upstream UpstreamConfig) (*Server, error) {
+	if err := utils.ValidateLLMBaseURL(upstream.BaseURL, allowPrivateProxyUpstreams()); err != nil {
+		return nil, fmt.Errorf("invalid proxy upstream base_url: %w", err)
+	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, fmt.Errorf("listen local model proxy: %w", err)
 	}
 	placeholder := generatePlaceholderToken()
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.DialContext = utils.SafeDialContext(allowPrivateProxyUpstreams)
+	checkRedirect := utils.SafeCheckRedirect(allowPrivateProxyUpstreams)
 	ps := &Server{
 		BaseURL:     "http://" + ln.Addr().String(),
 		Placeholder: placeholder,
 		upstream:    upstream,
-		hc:          &http.Client{Timeout: 120 * time.Second},
-		streamHC:    &http.Client{}, // F12: 流式透传不设总超时，由请求 ctx 生命周期控制。
+		hc: &http.Client{
+			Timeout:       120 * time.Second,
+			Transport:     transport,
+			CheckRedirect: checkRedirect,
+		},
+		streamHC: &http.Client{
+			Transport:     transport,
+			CheckRedirect: checkRedirect,
+		}, // F12: 流式透传不设总超时，由请求 ctx 生命周期控制，同时防 SSRF/DNS Rebinding。
 	}
 
 	mux := http.NewServeMux()

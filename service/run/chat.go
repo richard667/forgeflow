@@ -15,8 +15,10 @@ import (
 	"github.com/richard667/forgeflow/consts/errcode"
 	"github.com/richard667/forgeflow/dal"
 	"github.com/richard667/forgeflow/dal/gen"
+	"github.com/richard667/forgeflow/logger"
 	"github.com/richard667/forgeflow/pkg/llm"
 	"github.com/richard667/forgeflow/service/ir"
+	"go.uber.org/zap"
 )
 
 const chatFormatInstruction = "\n\nWhen you have gathered enough requirement details to propose finalizing the specification, respond with a JSON object: {\"assistant_message\": \"...\", \"ready_to_complete\": true, \"draft_spec\": \"# Spec ...\"}; otherwise reply normally or with ready_to_complete=false."
@@ -199,25 +201,37 @@ func (e *chatExecutor) Execute(ctx context.Context, ec *StepExecContext) StepExe
 	}
 
 	parsed := parseChatReply(replyRaw)
-	maxTurn, err := dal.Get().GetMaxChatTurn(context.Background(), gen.GetMaxChatTurnParams{
-		RunID:   ec.RunID,
-		StepKey: ec.Step.Key,
-	})
-	if err != nil {
+	persistCtx, persistCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer persistCancel()
+
+	var maxTurn int32
+	if err := retryDB(persistCtx, "chat.initial_get_max_turn", func(rctx context.Context) error {
+		mt, gErr := dal.Get().GetMaxChatTurn(rctx, gen.GetMaxChatTurnParams{
+			RunID:   ec.RunID,
+			StepKey: ec.Step.Key,
+		})
+		if gErr != nil {
+			return gErr
+		}
+		maxTurn = mt
+		return nil
+	}); err != nil {
 		return StepExecResult{Status: consts.StepStatusFailed, ErrorMessage: fmt.Sprintf("get max chat turn: %v", err)}
 	}
 
-	_, err = dal.Get().CreateChatMessage(context.Background(), gen.CreateChatMessageParams{
-		RunID:           ec.RunID,
-		StepKey:         ec.Step.Key,
-		Revision:        ec.Revision,
-		Turn:            maxTurn + 1,
-		Role:            "assistant",
-		Content:         parsed.AssistantMessage,
-		ReadyToComplete: parsed.ReadyToComplete,
-		DraftSpec:       parsed.DraftSpec,
-	})
-	if err != nil {
+	if err := retryDB(persistCtx, "chat.initial_create_message", func(rctx context.Context) error {
+		_, cErr := dal.Get().CreateChatMessage(rctx, gen.CreateChatMessageParams{
+			RunID:           ec.RunID,
+			StepKey:         ec.Step.Key,
+			Revision:        ec.Revision,
+			Turn:            maxTurn + 1,
+			Role:            "assistant",
+			Content:         parsed.AssistantMessage,
+			ReadyToComplete: parsed.ReadyToComplete,
+			DraftSpec:       parsed.DraftSpec,
+		})
+		return cErr
+	}); err != nil {
 		return StepExecResult{Status: consts.StepStatusFailed, ErrorMessage: fmt.Sprintf("persist initial chat message: %v", err)}
 	}
 
@@ -225,6 +239,32 @@ func (e *chatExecutor) Execute(ctx context.Context, ec *StepExecContext) StepExe
 		Status: consts.StepStatusWaitingInput,
 		Stdout: parsed.AssistantMessage,
 	}
+}
+
+// revertChatStepToWaiting 在同步对话/定稿失败时将步骤从 running 安全回退至 waiting_input（带有限重试与错误日志，防止 DB 瞬时抖动导致永久卡死）。
+func (s *runService) revertChatStepToWaiting(runID int64, stepKey string) {
+	bgCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if cur, gErr := dal.Get().GetRunByID(bgCtx, runID); gErr == nil && consts.RunStatus(cur.Status).IsTerminal() {
+		return
+	}
+	err := retryDB(bgCtx, "chat.revert_to_waiting", func(rctx context.Context) error {
+		_, casErr := dal.Get().CompareAndSwapStepStatus(rctx, gen.CompareAndSwapStepStatusParams{
+			RunID:    runID,
+			StepKey:  stepKey,
+			Status:   int16(consts.StepStatusWaitingInput),
+			Status_2: int16(consts.StepStatusRunning),
+		})
+		return casErr
+	})
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		logger.Error(bgCtx, "failed to revert chat step to waiting_input",
+			zap.Int64("run_id", runID),
+			zap.String("step_key", stepKey),
+			zap.Error(err),
+		)
+	}
+	s.dispatch(runID)
 }
 
 // SendChatMessage 向处于 waiting_input 的 chat 步骤提交用户消息并返回同步 AI 回复（Spec 003 B4 & E3/E4 / R48）。
@@ -264,18 +304,7 @@ func (s *runService) SendChatMessage(ctx context.Context, runID int64, stepKey, 
 
 	// 保证在出错回退时，若 Run 未进入终态，步骤与 Run 恢复保持 waiting_input，不丢失任何历史状态（Spec 003 B4/E3）。
 	revertToWaiting := func() {
-		bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if cur, gErr := dal.Get().GetRunByID(bgCtx, runID); gErr == nil && consts.RunStatus(cur.Status).IsTerminal() {
-			return
-		}
-		_, _ = dal.Get().CompareAndSwapStepStatus(bgCtx, gen.CompareAndSwapStepStatusParams{
-			RunID:    runID,
-			StepKey:  stepKey,
-			Status:   int16(consts.StepStatusWaitingInput),
-			Status_2: int16(consts.StepStatusRunning),
-		})
-		s.dispatch(runID)
+		s.revertChatStepToWaiting(runID, stepKey)
 	}
 
 	history, err := dal.Get().ListChatMessages(ctx, gen.ListChatMessagesParams{
@@ -338,12 +367,20 @@ func (s *runService) SendChatMessage(ctx context.Context, runID int64, stepKey, 
 			}
 			return ChatReplyDetail{}, errcode.ServiceUnavailable(msg, nil)
 		}
-		if strings.TrimSpace(comp.SessionID) != "" {
-			_ = dal.Get().UpdateStepRunCLISessionID(ctx, gen.UpdateStepRunCLISessionIDParams{
-				RunID:        runID,
-				StepKey:      stepKey,
-				CliSessionID: strings.TrimSpace(comp.SessionID),
-			})
+		if sid := strings.TrimSpace(comp.SessionID); sid != "" {
+			if sErr := retryDB(ctx, "chat.update_cli_session_id", func(rctx context.Context) error {
+				return dal.Get().UpdateStepRunCLISessionID(rctx, gen.UpdateStepRunCLISessionIDParams{
+					RunID:        runID,
+					StepKey:      stepKey,
+					CliSessionID: sid,
+				})
+			}); sErr != nil {
+				logger.Warn(ctx, "persist cli session id failed (will fallback to history concat on next turn)",
+					zap.Int64("run_id", runID),
+					zap.String("step_key", stepKey),
+					zap.Error(sErr),
+				)
+			}
 		}
 		replyRaw = comp.OutputText
 		if replyRaw == "" {
@@ -479,18 +516,7 @@ func (s *runService) ConfirmChatStep(ctx context.Context, runID int64, stepKey, 
 	defer callCancel()
 
 	revertToWaiting := func() {
-		bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if cur, gErr := dal.Get().GetRunByID(bgCtx, runID); gErr == nil && consts.RunStatus(cur.Status).IsTerminal() {
-			return
-		}
-		_, _ = dal.Get().CompareAndSwapStepStatus(bgCtx, gen.CompareAndSwapStepStatusParams{
-			RunID:    runID,
-			StepKey:  stepKey,
-			Status:   int16(consts.StepStatusWaitingInput),
-			Status_2: int16(consts.StepStatusRunning),
-		})
-		s.dispatch(runID)
+		s.revertChatStepToWaiting(runID, stepKey)
 	}
 
 	cw := stepDef.ChatWith

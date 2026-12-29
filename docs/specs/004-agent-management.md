@@ -24,7 +24,7 @@ Implemented
 
 ### 一、Worker 节点接入、发现与生命周期管理
 
-- **B1**: `POST /api/v1/workers/enroll-tokens`（需 Bearer JWT）生成一次性节点接入 Token（默认 15 分钟有效），支持可选 `note` 与预设 `labels`（`[]string`），返回 HTTP `201` 及 `{ "id", "token", "expires_at", "install_command" }`。
+- **B1**: `POST /api/v1/workers/enroll-tokens`（需 Bearer JWT）生成一次性节点接入 Token（默认 15 分钟有效），支持可选 `note` 与预设 `labels`（`[]string`），安装命令地址优先使用服务端配置的 `worker.public_url`（`FORGEFLOW_PUBLIC_URL`），不盲信客户端可控的 `Host` 头，返回 HTTP `201` 及 `{ "id", "token", "expires_at", "install_command" }`。
 - **B2**: `POST /api/v1/workers/enroll`（无需用户 JWT，使用一次性 `enroll_token` 鉴权）完成 Worker 注册：接收 `enroll_token`、`name`、`labels`（`[]string`）、`host_info`（object，如 `os`/`arch`/`hostname`）、`work_root`（string）及本机扫描发现的 `runtimes` 数组（每项含 `cli_type`、`binary_path`、`version`、`available`、`custom_command`）。校验一次性 Token 有效且未过期/未使用后，将其标为已消费，创建持久化 Worker 记录并签发唯一 `worker_token`（数据库仅存哈希），返回 HTTP `201` 及 `{ "worker_id", "worker_token", "worker" }`。
 - **B3**: `POST /api/v1/workers/:id/heartbeat`（需 `Authorization: Bearer <worker_token>` 节点凭证鉴权）刷新节点 `last_heartbeat_at` 并全量更新最新发现的 `runtimes` 列表与 `labels`/`host_info`/`work_root`，返回 HTTP `200` 及更新后的 Worker 概要。
 - **B4**: 节点管理查询与吊销（需用户 Bearer JWT）：

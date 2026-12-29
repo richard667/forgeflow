@@ -106,3 +106,32 @@ func RateLimit(rps float64, burst int) gin.HandlerFunc {
 		c.Next()
 	}
 }
+
+// MaxBodySize 全局限制 HTTP 请求体大小，防止超大 JSON 载荷打爆单副本内存（Worker 产物完成接口放宽至 workerCompleteBytes）。
+func MaxBodySize(defaultBytes, workerCompleteBytes int64) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if c.Request.Body == nil {
+			c.Next()
+			return
+		}
+		limit := defaultBytes
+		p := c.Request.URL.Path
+		if c.Request.Method == http.MethodPost &&
+			strings.HasPrefix(p, "/api/v1/workers/") &&
+			strings.HasSuffix(p, "/complete") {
+			limit = workerCompleteBytes
+		}
+		if limit <= 0 {
+			c.Next()
+			return
+		}
+		if c.Request.ContentLength > limit {
+			reqID := logger.RequestIDFromContext(c.Request.Context())
+			c.AbortWithStatusJSON(http.StatusRequestEntityTooLarge,
+				common.Fail(reqID, errcode.CodePayloadTooLarge, "request body exceeds maximum allowed size"))
+			return
+		}
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, limit)
+		c.Next()
+	}
+}

@@ -13,6 +13,7 @@ const (
 	CodeForbidden          = 100403
 	CodeNotFound           = 100404
 	CodeConflict           = 100409
+	CodePayloadTooLarge    = 100413
 	CodeTooManyRequests    = 100429
 	CodeInternal           = 100500
 	CodeServiceUnavailable = 100503
@@ -66,6 +67,11 @@ func NotFound(msg string) *Error {
 // Conflict 返回资源冲突错误。
 func Conflict(msg string) *Error {
 	return New(CodeConflict, http.StatusConflict, msg)
+}
+
+// PayloadTooLarge 返回请求体或产物大小超出上限错误（HTTP 413）。
+func PayloadTooLarge(msg string) *Error {
+	return New(CodePayloadTooLarge, http.StatusRequestEntityTooLarge, msg)
 }
 
 // ServiceUnavailable 返回服务未就绪或上游不可用错误。

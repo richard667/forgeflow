@@ -212,9 +212,25 @@ export const api = {
     const resp = await fetch(`/api/v1/runs/${runId}/artifacts/${clean}`, {
       headers: token ? { Authorization: `Bearer ${token}` } : {},
     })
+    if (resp.status === 401) {
+      clearAuth()
+      if (window.location.pathname !== '/login') {
+        window.location.href = '/login'
+      }
+      throw new ApiError(401, 100401, '登录已过期，请重新登录')
+    }
     const text = await resp.text()
     if (!resp.ok) {
-      throw new ApiError(resp.status, resp.status, text || resp.statusText)
+      let msg = text || resp.statusText
+      let code = resp.status
+      try {
+        const parsed = JSON.parse(text) as { code?: number; message?: string }
+        if (parsed?.message) msg = parsed.message
+        if (typeof parsed?.code === 'number') code = parsed.code
+      } catch {
+        // non-JSON error body
+      }
+      throw new ApiError(resp.status, code, msg)
     }
     return { contentType: resp.headers.get('Content-Type') || 'text/plain', text }
   },

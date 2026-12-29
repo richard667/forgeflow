@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -246,11 +247,33 @@ type AssistantService interface {
 	WriteSpec(ctx context.Context, in WriteSpecInput) (WriteSpecResult, error)
 }
 
-type assistantService struct{}
+type assistantService struct {
+	sessionMu    sync.Mutex
+	inFlightSess map[int64]struct{}
+}
 
 // NewAssistantService 构造 AI 小助手领域服务。
 func NewAssistantService() AssistantService {
-	return &assistantService{}
+	return &assistantService{
+		inFlightSess: make(map[int64]struct{}),
+	}
+}
+
+func (s *assistantService) acquireSessionLock(sessionID int64) (func(), bool) {
+	s.sessionMu.Lock()
+	defer s.sessionMu.Unlock()
+	if s.inFlightSess == nil {
+		s.inFlightSess = make(map[int64]struct{})
+	}
+	if _, busy := s.inFlightSess[sessionID]; busy {
+		return nil, false
+	}
+	s.inFlightSess[sessionID] = struct{}{}
+	return func() {
+		s.sessionMu.Lock()
+		delete(s.inFlightSess, sessionID)
+		s.sessionMu.Unlock()
+	}, true
 }
 
 // Create 创建 AI 小助手并对 api_key 执行 AES-256-GCM 加密存库（Spec 006 B1）。
@@ -267,7 +290,7 @@ func (s *assistantService) Create(ctx context.Context, in CreateInput) (Assistan
 	if rawSkillKeys == nil {
 		rawSkillKeys = []string{skillsvc.BuiltinGrillMeKey}
 	}
-	v, err := validateFields(in.Name, in.Provider, in.Model, in.APIKeyEnv, in.MaxTokens, rawSkillKeys, in.WorkspacePath, in.SpecDir)
+	v, err := validateFields(in.Name, in.Provider, in.Model, in.BaseURL, in.APIKeyEnv, in.MaxTokens, rawSkillKeys, in.WorkspacePath, in.SpecDir)
 	if err != nil {
 		return Assistant{}, errcode.InvalidParam(err.Error())
 	}
@@ -493,7 +516,7 @@ func (s *assistantService) Update(ctx context.Context, in UpdateInput) (Assistan
 		return Assistant{}, fmt.Errorf("get existing assistant %d: %w", in.ID, err)
 	}
 
-	v, err := validateFields(in.Name, in.Provider, in.Model, in.APIKeyEnv, in.MaxTokens, in.SkillKeys, in.WorkspacePath, in.SpecDir)
+	v, err := validateFields(in.Name, in.Provider, in.Model, in.BaseURL, in.APIKeyEnv, in.MaxTokens, in.SkillKeys, in.WorkspacePath, in.SpecDir)
 	if err != nil {
 		return Assistant{}, errcode.InvalidParam(err.Error())
 	}
@@ -769,15 +792,25 @@ func (s *assistantService) SendMessage(ctx context.Context, in SendMessageInput,
 		return SendMessageResult{}, fmt.Errorf("get session %d: %w", in.SessionID, err)
 	}
 
+	// 会话级互斥：同一会话正在推理时拒绝并发发送，防止历史消息顺序交错。
+	releaseSession, acquired := s.acquireSessionLock(in.SessionID)
+	if !acquired {
+		return SendMessageResult{}, errcode.Conflict("session is already processing a message")
+	}
+	defer releaseSession()
+
 	rtCfg, err := s.buildRuntimeConfig(ctx, row)
 	if err != nil {
 		return SendMessageResult{}, err
 	}
-	// R24 / Spec 006 E4: 未配置加密 api_key 且 api_key_env 未解析出有效密钥时返回 503，不发送匿名请求。
+	// R24 / Spec 006 E4: 未配置加密 api_key 且 api_key_env 未解析出有效合法密钥时返回 503，不发送匿名请求。
 	if strings.TrimSpace(rtCfg.APIKeyPlain) == "" {
 		envName := strings.TrimSpace(row.ApiKeyEnv)
-		if envName == "" || strings.TrimSpace(os.Getenv(envName)) == "" {
+		if envName == "" {
 			return SendMessageResult{}, errcode.ServiceUnavailable("assistant API key is not configured", nil)
+		}
+		if _, kErr := llm.ResolveAPIKey(envName); kErr != nil {
+			return SendMessageResult{}, errcode.ServiceUnavailable("assistant API key is not configured or forbidden", kErr)
 		}
 	}
 
@@ -1196,7 +1229,7 @@ type validatedAssistantFields struct {
 	skillKeys     []string
 }
 
-func validateFields(name, provider, model, apiKeyEnv string, maxTokens *int32, skillKeys []string, workspacePath, specDir string) (validatedAssistantFields, error) {
+func validateFields(name, provider, model, baseURL, apiKeyEnv string, maxTokens *int32, skillKeys []string, workspacePath, specDir string) (validatedAssistantFields, error) {
 	n := strings.TrimSpace(name)
 	if n == "" || utf8.RuneCountInString(n) > 128 {
 		return validatedAssistantFields{}, errors.New("name is required and must be <= 128 chars")
@@ -1211,9 +1244,23 @@ func validateFields(name, provider, model, apiKeyEnv string, maxTokens *int32, s
 	if m == "" {
 		return validatedAssistantFields{}, errors.New("model is required")
 	}
+	allowPrivate := true
+	var allowedEnvs []string
+	if cfg := config.Get(); cfg != nil {
+		allowPrivate = cfg.LLM.IsPrivateEndpointsAllowed(cfg.Env)
+		allowedEnvs = cfg.LLM.AllowedAPIKeyEnvs
+	}
+	if err := utils.ValidateLLMBaseURL(baseURL, allowPrivate); err != nil {
+		return validatedAssistantFields{}, err
+	}
 	env := strings.TrimSpace(apiKeyEnv)
-	if env != "" && !envNamePattern.MatchString(env) {
-		return validatedAssistantFields{}, fmt.Errorf("invalid api_key_env: %q", env)
+	if env != "" {
+		if !envNamePattern.MatchString(env) {
+			return validatedAssistantFields{}, fmt.Errorf("invalid api_key_env: %q", env)
+		}
+		if err := utils.ValidateAllowedAPIKeyEnv(env, allowedEnvs); err != nil {
+			return validatedAssistantFields{}, err
+		}
 	}
 	if maxTokens != nil && *maxTokens <= 0 {
 		return validatedAssistantFields{}, errors.New("max_tokens must be positive")
@@ -1262,25 +1309,35 @@ func masterKeyFromConfig() (string, error) {
 		return cfg.Crypto.MasterKey, nil
 	}
 	if cfg.Env != "prod" && strings.TrimSpace(cfg.Auth.JWTSecret) != "" {
-		return cfg.Auth.JWTSecret, nil
+		return config.DeriveDevMasterKey(cfg.Auth.JWTSecret), nil
 	}
 	return "", errors.New("crypto.master_key (or FORGEFLOW_MASTER_KEY) is required")
 }
 
+// classifyLLMError 对外仅返回脱敏分类摘要，避免把上游原始响应体/账户信息/内部 trace 透传给前端（详细脱敏错误留作 cause 写服务端日志）。
 func classifyLLMError(err error, secret string) error {
-	msg := err.Error()
-	if secret != "" {
-		msg = strings.ReplaceAll(msg, secret, "[REDACTED]")
+	sanitizedErr := err
+	if secret != "" && err != nil {
+		sanitizedErr = errors.New(strings.ReplaceAll(err.Error(), secret, "[REDACTED]"))
 	}
 	var upErr *llm.UpstreamError
-	if errors.As(err, &upErr) && upErr.Timeout {
-		return errcode.GatewayTimeout("assistant upstream timeout: "+msg, nil)
+	if errors.As(err, &upErr) {
+		if upErr.Timeout {
+			return errcode.GatewayTimeout("assistant upstream request timed out", sanitizedErr)
+		}
+		if upErr.StatusCode == 429 {
+			return errcode.ServiceUnavailable("assistant upstream rate limited (HTTP 429)", sanitizedErr)
+		}
+		if upErr.StatusCode > 0 {
+			return errcode.ServiceUnavailable(fmt.Sprintf("assistant upstream returned HTTP %d", upErr.StatusCode), sanitizedErr)
+		}
+		return errcode.ServiceUnavailable("assistant upstream request failed", sanitizedErr)
 	}
 	var missingErr *llm.MissingAPIKeyError
 	if errors.As(err, &missingErr) {
-		return errcode.ServiceUnavailable("assistant credentials unavailable: "+msg, nil)
+		return errcode.ServiceUnavailable("assistant credentials unavailable", sanitizedErr)
 	}
-	return errcode.ServiceUnavailable("assistant upstream error: "+msg, nil)
+	return errcode.ServiceUnavailable("assistant upstream error", sanitizedErr)
 }
 
 func resolveSkillKeys(ctx context.Context, keys []string) ([]gen.Skill, error) {

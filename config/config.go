@@ -1,8 +1,12 @@
 package config
 
 import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -17,6 +21,27 @@ type Config struct {
 	Auth     AuthConfig     `yaml:"auth"`
 	Worker   WorkerConfig   `yaml:"worker"`
 	Crypto   CryptoConfig   `yaml:"crypto"`
+	LLM      LLMConfig      `yaml:"llm"`
+	Storage  StorageConfig  `yaml:"storage"`
+}
+
+// LLMConfig 定义模型接入与安全防 SSRF/环境变量白名单策略。
+type LLMConfig struct {
+	AllowedAPIKeyEnvs     []string `yaml:"allowed_api_key_envs"`
+	AllowPrivateEndpoints *bool    `yaml:"allow_private_endpoints"`
+}
+
+// IsPrivateEndpointsAllowed 返回是否允许 LLM/代理访问回环或私网地址（prod 默认禁止防 SSRF，非 prod 默认允许便于本地模型与测试）。
+func (l LLMConfig) IsPrivateEndpointsAllowed(env string) bool {
+	if l.AllowPrivateEndpoints != nil {
+		return *l.AllowPrivateEndpoints
+	}
+	return env != "prod"
+}
+
+// StorageConfig 定义服务端持久化文件目录配置（如非 in_place Worker Run 产物归档）。
+type StorageConfig struct {
+	ArtifactsDir string `yaml:"artifacts_dir"`
 }
 
 // WorkerConfig 定义内置本地 Worker 与远程 Worker 心跳/接入参数。
@@ -37,7 +62,15 @@ type CustomCLIConfig struct {
 
 // CryptoConfig 定义平台敏感数据（如 AI 小助手 API Key）加密主密钥配置。
 type CryptoConfig struct {
-	MasterKey string `yaml:"master_key"`
+	MasterKey        string `yaml:"master_key"`
+	MasterKeyDerived bool   `yaml:"-"` // 标记非 prod 下是否通过域分离 KDF 自动派生（供启动期告警）
+}
+
+// DeriveDevMasterKey 在非生产环境通过域分离 HMAC-SHA256 从 JWT Secret 派生独立主密钥，避免直接复用原始签名密钥。
+func DeriveDevMasterKey(jwtSecret string) string {
+	mac := hmac.New(sha256.New, []byte(jwtSecret))
+	_, _ = mac.Write([]byte("forgeflow-dev-only-master-key-derivation-v1"))
+	return hex.EncodeToString(mac.Sum(nil))
 }
 
 // IsBuiltinLocalEnabled 返回是否启用内置本地 Worker（默认开启，除非显式设为 false）。
@@ -194,6 +227,23 @@ func applyEnvOverrides(c *Config) {
 		enabled := v == "true" || v == "1"
 		c.Worker.BuiltinLocal = &enabled
 	}
+	if v := os.Getenv("FORGEFLOW_ALLOWED_API_KEY_ENVS"); v != "" {
+		parts := strings.Split(v, ",")
+		list := make([]string, 0, len(parts))
+		for _, p := range parts {
+			if trimmed := strings.TrimSpace(p); trimmed != "" {
+				list = append(list, trimmed)
+			}
+		}
+		c.LLM.AllowedAPIKeyEnvs = list
+	}
+	if v := os.Getenv("FORGEFLOW_ALLOW_PRIVATE_LLM"); v != "" {
+		allowed := v == "true" || v == "1"
+		c.LLM.AllowPrivateEndpoints = &allowed
+	}
+	if v := os.Getenv("FORGEFLOW_ARTIFACTS_DIR"); v != "" {
+		c.Storage.ArtifactsDir = strings.TrimSpace(v)
+	}
 }
 
 func applyDefaults(c *Config) {
@@ -220,11 +270,15 @@ func applyDefaults(c *Config) {
 			"admin": "admin123",
 		}
 	}
-	if c.Crypto.MasterKey == "" && c.Env != "prod" {
-		// 非生产环境默认从 JWT Secret 派生稳定加密主密钥，避免开箱报错；生产环境强制要求独立配置 FORGEFLOW_MASTER_KEY（F11）。
-		c.Crypto.MasterKey = c.Auth.JWTSecret
+	if c.Crypto.MasterKey == "" && c.Env != "prod" && c.Auth.JWTSecret != "" {
+		// 非生产环境通过域分离 KDF 派生独立主密钥（不再直接复用原始 JWT Secret），并在启动期输出告警；生产环境强制要求独立配置 FORGEFLOW_MASTER_KEY。
+		c.Crypto.MasterKey = DeriveDevMasterKey(c.Auth.JWTSecret)
+		c.Crypto.MasterKeyDerived = true
 	}
 	if c.Worker.WorkRoot == "" {
 		c.Worker.WorkRoot = "/tmp/forgeflow-workspaces"
+	}
+	if c.Storage.ArtifactsDir == "" {
+		c.Storage.ArtifactsDir = "./data/artifacts"
 	}
 }

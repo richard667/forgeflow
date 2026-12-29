@@ -290,14 +290,50 @@ func (r *Runner) executeAndReport(parentCtx context.Context, task *TaskPayload) 
 		}
 	}()
 
-	comp := r.ExecuteTask(execCtx, task)
+	// 挂载实时增量日志回调（长任务执行期间每 1.5s 实时向 Server 上报新增 stdout/stderr，执行结束时补传尾部）。
+	streamedOut, streamedErr := 0, 0
+	var streamMu sync.Mutex
+	var execCtxWithLog context.Context
+	if r.ServerURL != "" && task.ID > 0 {
+		execCtxWithLog = context.WithValue(execCtx, logFlushCtxKey{}, func(outChunk, errChunk string) {
+			if outChunk == "" && errChunk == "" {
+				return
+			}
+			logCtx, logCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer logCancel()
+			if err := r.uploadLogs(logCtx, task.ID, outChunk, errChunk); err != nil {
+				log.Printf("worker %d stream upload logs for task %d failed: %v", r.WorkerID, task.ID, err)
+				return
+			}
+			streamMu.Lock()
+			streamedOut += len(outChunk)
+			streamedErr += len(errChunk)
+			streamMu.Unlock()
+		})
+	} else {
+		execCtxWithLog = execCtx
+	}
+
+	comp := r.ExecuteTask(execCtxWithLog, task)
 	cancel()
 	cancelPollWG.Wait()
-	// F07: 即使 Worker 收到 SIGTERM 取消了 parentCtx，也使用独立的短超时上下文完成日志与终态上报。
+	// F07: 即使 Worker 收到 SIGTERM 取消了 parentCtx，也使用独立的短超时上下文完成剩余日志与终态上报。
 	reportCtx, reportCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer reportCancel()
-	if comp.Stdout != "" || comp.Stderr != "" {
-		_ = r.uploadLogs(reportCtx, task.ID, comp.Stdout, comp.Stderr)
+	streamMu.Lock()
+	remOut := ""
+	if len(comp.Stdout) > streamedOut {
+		remOut = comp.Stdout[streamedOut:]
+	}
+	remErr := ""
+	if len(comp.Stderr) > streamedErr {
+		remErr = comp.Stderr[streamedErr:]
+	}
+	streamMu.Unlock()
+	if remOut != "" || remErr != "" {
+		if err := r.uploadLogs(reportCtx, task.ID, remOut, remErr); err != nil {
+			log.Printf("worker %d upload final logs for task %d failed: %v", r.WorkerID, task.ID, err)
+		}
 	}
 	if err := r.reportCompletion(reportCtx, task.ID, comp); err != nil {
 		log.Printf("worker %d report completion for task %d failed: %v", r.WorkerID, task.ID, err)
@@ -453,15 +489,72 @@ func (r *Runner) runCommandTask(ctx context.Context, workDir string, task *TaskP
 	}
 }
 
-// runCmdWithProcessGroup 启动子进程并置入独立进程组，在 ctx 取消/超时瞬间立即终止整个进程组（防止持有管道的子孙进程拖延返回，R19）。
+type logFlushCtxKey struct{}
+
+type syncStreamBuf struct {
+	mu      sync.Mutex
+	buf     bytes.Buffer
+	flushed int
+}
+
+func (b *syncStreamBuf) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncStreamBuf) DrainUnflushed() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	raw := b.buf.Bytes()
+	if len(raw) <= b.flushed {
+		return ""
+	}
+	delta := string(raw[b.flushed:])
+	b.flushed = len(raw)
+	return delta
+}
+
+func (b *syncStreamBuf) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// runCmdWithProcessGroup 启动子进程并置入独立进程组，在 ctx 取消/超时瞬间立即终止整个进程组（防止持有管道的子孙进程拖延返回，R19），
+// 并在任务执行期间按 1.5s 周期将新增 stdout/stderr 实时推送至回调（长任务实时日志）。
 func runCmdWithProcessGroup(ctx context.Context, cmd *exec.Cmd) (stdout, stderr string, exitCode int32, timedOut, cancelled bool, err error) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	var outBuf, errBuf bytes.Buffer
+	var outBuf, errBuf syncStreamBuf
 	cmd.Stdout = &outBuf
 	cmd.Stderr = &errBuf
 
 	if startErr := cmd.Start(); startErr != nil {
 		return "", startErr.Error(), 1, false, false, startErr
+	}
+
+	var flushStop chan struct{}
+	var flushWG sync.WaitGroup
+	if flusher, ok := ctx.Value(logFlushCtxKey{}).(func(string, string)); ok && flusher != nil {
+		flushStop = make(chan struct{})
+		flushWG.Add(1)
+		go func() {
+			defer flushWG.Done()
+			ticker := time.NewTicker(1500 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-flushStop:
+					return
+				case <-ticker.C:
+					outChunk := outBuf.DrainUnflushed()
+					errChunk := errBuf.DrainUnflushed()
+					if outChunk != "" || errChunk != "" {
+						flusher(outChunk, errChunk)
+					}
+				}
+			}
+		}()
 	}
 
 	waitCh := make(chan error, 1)
@@ -488,6 +581,11 @@ func runCmdWithProcessGroup(ctx context.Context, cmd *exec.Cmd) (stdout, stderr 
 		} else {
 			cancelled = true
 		}
+	}
+
+	if flushStop != nil {
+		close(flushStop)
+		flushWG.Wait()
 	}
 
 	code := int32(0)
@@ -1205,6 +1303,12 @@ func (r *Runner) uploadLogs(ctx context.Context, taskID int64, stdout, stderr st
 		return err
 	}
 	defer func() { _ = resp.Body.Close() }()
+	// 读取并排空响应体以支持 HTTP Keep-Alive 连接复用，并显式校验 2xx 状态码。
+	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	_, _ = io.Copy(io.Discard, resp.Body)
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("upload logs HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBody)))
+	}
 	return nil
 }
 

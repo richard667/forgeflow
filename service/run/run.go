@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"mime"
 	"net/http"
 	"os"
@@ -519,7 +520,64 @@ func (s *runService) CreateRun(ctx context.Context, in CreateRunInput) (RunDetai
 	return toRunDetail(createdRun, createdSteps), nil
 }
 
-// ListRuns 按 (created_at DESC, id DESC) 一次性返回全部匹配运行历史记录（Spec 002 B13）。
+const (
+	// maxRunListLimit 限制单次 ListRuns 返回的最大记录数，防止历史堆积导致单副本内存耗尽。
+	maxRunListLimit = 1000
+	// maxArtifactReadBytes 限制单次 ReadArtifact 读取的最大文件体积（16 MiB），超限返回 413。
+	maxArtifactReadBytes = 16 << 20
+)
+
+// retryDB 对关键后台状态回写执行有限次短退避重试，跳过 pgx.ErrNoRows 与业务错误，耗尽后记录结构化 Error 日志。
+func retryDB(ctx context.Context, opName string, fn func(context.Context) error) error {
+	backoffs := []time.Duration{0, 100 * time.Millisecond, 250 * time.Millisecond}
+	var lastErr error
+	for attempt, wait := range backoffs {
+		if wait > 0 {
+			timer := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				if lastErr == nil {
+					lastErr = ctx.Err()
+				}
+				logger.Error(ctx, "background db operation aborted by context",
+					zap.String("op", opName),
+					zap.Int("attempt", attempt+1),
+					zap.Error(lastErr),
+				)
+				return lastErr
+			case <-timer.C:
+			}
+		}
+		err := fn(ctx)
+		if err == nil {
+			return nil
+		}
+		if errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+		var bizErr *errcode.Error
+		if errors.As(err, &bizErr) {
+			return err
+		}
+		lastErr = err
+		if attempt < len(backoffs)-1 {
+			logger.Warn(ctx, "background db operation failed, retrying",
+				zap.String("op", opName),
+				zap.Int("attempt", attempt+1),
+				zap.Error(err),
+			)
+		}
+	}
+	logger.Error(ctx, "background db operation failed after retries",
+		zap.String("op", opName),
+		zap.Int("attempts", len(backoffs)),
+		zap.Error(lastErr),
+	)
+	return lastErr
+}
+
+// ListRuns 按 (created_at DESC, id DESC) 返回匹配运行历史记录（限制单次上限 1000 条，Total 为真实过滤总数，Spec 002 B13）。
 func (s *runService) ListRuns(ctx context.Context, filter RunListFilter) (RunListResult, error) {
 	pool := dal.Pool()
 	if pool == nil {
@@ -527,6 +585,7 @@ func (s *runService) ListRuns(ctx context.Context, filter RunListFilter) (RunLis
 	}
 
 	psql := sq.StatementBuilder.PlaceholderFormat(sq.Dollar)
+	countQB := psql.Select("COUNT(*)").From("workflow_runs r")
 	qb := psql.Select(
 		"r.id",
 		"r.workflow_id",
@@ -544,15 +603,28 @@ func (s *runService) ListRuns(ctx context.Context, filter RunListFilter) (RunLis
 		Join("workflows w ON w.id = r.workflow_id")
 
 	if filter.WorkflowID != nil {
+		countQB = countQB.Where(sq.Eq{"r.workflow_id": *filter.WorkflowID})
 		qb = qb.Where(sq.Eq{"r.workflow_id": *filter.WorkflowID})
 	}
 	if filter.Status != nil {
+		countQB = countQB.Where(sq.Eq{"r.status": int16(*filter.Status)})
 		qb = qb.Where(sq.Eq{"r.status": int16(*filter.Status)})
 	}
-	qb = qb.OrderBy("r.created_at DESC", "r.id DESC")
-	if filter.Limit > 0 {
-		qb = qb.Limit(uint64(filter.Limit))
+
+	countSQL, countArgs, err := countQB.ToSql()
+	if err != nil {
+		return RunListResult{}, fmt.Errorf("build count runs sql: %w", err)
 	}
+	var total int
+	if err := pool.QueryRow(ctx, countSQL, countArgs...).Scan(&total); err != nil {
+		return RunListResult{}, fmt.Errorf("count runs: %w", err)
+	}
+
+	limit := filter.Limit
+	if limit <= 0 || limit > maxRunListLimit {
+		limit = maxRunListLimit
+	}
+	qb = qb.OrderBy("r.created_at DESC", "r.id DESC").Limit(uint64(limit))
 
 	querySQL, args, err := qb.ToSql()
 	if err != nil {
@@ -598,7 +670,7 @@ func (s *runService) ListRuns(ctx context.Context, filter RunListFilter) (RunLis
 
 	return RunListResult{
 		Items: items,
-		Total: len(items),
+		Total: total,
 	}, nil
 }
 
@@ -749,10 +821,21 @@ func (s *runService) ReadArtifact(ctx context.Context, runID int64, relPath stri
 		if info.IsDir() {
 			continue
 		}
+		if info.Size() > maxArtifactReadBytes {
+			return ArtifactContent{}, errcode.PayloadTooLarge(fmt.Sprintf("artifact %q exceeds maximum read size (%d MiB)", cleaned, maxArtifactReadBytes>>20))
+		}
 
-		data, err := os.ReadFile(realTarget)
+		f, err := os.Open(realTarget)
+		if err != nil {
+			return ArtifactContent{}, fmt.Errorf("open artifact: %w", err)
+		}
+		data, err := io.ReadAll(io.LimitReader(f, maxArtifactReadBytes+1))
+		_ = f.Close()
 		if err != nil {
 			return ArtifactContent{}, fmt.Errorf("read artifact: %w", err)
+		}
+		if int64(len(data)) > maxArtifactReadBytes {
+			return ArtifactContent{}, errcode.PayloadTooLarge(fmt.Sprintf("artifact %q exceeds maximum read size (%d MiB)", cleaned, maxArtifactReadBytes>>20))
 		}
 
 		ct := detectArtifactContentType(cleaned, data)
@@ -1013,13 +1096,16 @@ func (s *runService) dispatch(runID int64) {
 	if err != nil {
 		msg := "invalid definition snapshot: " + err.Error()
 		now := time.Now().UTC()
-		_, _ = dal.Get().UpdateRunState(dbCtx, gen.UpdateRunStateParams{
-			ID:           runID,
-			Status:       int16(consts.RunStatusFailed),
-			Outputs:      runRow.Outputs,
-			ErrorMessage: &msg,
-			StartedAt:    runRow.StartedAt,
-			FinishedAt:   &now,
+		_ = retryDB(dbCtx, "dispatch.mark_invalid_snapshot_failed", func(rctx context.Context) error {
+			_, uErr := dal.Get().UpdateRunState(rctx, gen.UpdateRunStateParams{
+				ID:           runID,
+				Status:       int16(consts.RunStatusFailed),
+				Outputs:      runRow.Outputs,
+				ErrorMessage: &msg,
+				StartedAt:    runRow.StartedAt,
+				FinishedAt:   &now,
+			})
+			return uErr
 		})
 		s.cleanupController(runID)
 		return
@@ -1370,31 +1456,39 @@ func (s *runService) finishStep(runID int64, def *ir.Definition, stepDef *ir.Ste
 		finalAttempt = 1
 	}
 
-	// 记录本次尝试日志与输出（含历史修订审计）。
+	// 记录本次尝试日志与输出（含历史修订审计），失败时执行有限次重试并记录错误日志。
 	var attFinishedAt *time.Time
 	if res.Status.IsTerminal() || res.PushBack != nil {
 		attFinishedAt = &now
 	}
-	_, _ = dal.Get().UpsertStepAttempt(dbCtx, gen.UpsertStepAttemptParams{
-		RunID:        runID,
-		StepKey:      stepDef.Key,
-		Revision:     stepRow.Revision,
-		Attempt:      finalAttempt,
-		Status:       int16(res.Status),
-		Stdout:       res.Stdout,
-		Stderr:       res.Stderr,
-		ExitCode:     res.ExitCode,
-		Artifacts:    artBytes,
-		Outputs:      outBytes,
-		ErrorMessage: errMsg,
-		StartedAt:    derefTime(stepRow.StartedAt, now),
-		FinishedAt:   attFinishedAt,
+	_ = retryDB(dbCtx, "finishStep.upsert_attempt", func(rctx context.Context) error {
+		_, uErr := dal.Get().UpsertStepAttempt(rctx, gen.UpsertStepAttemptParams{
+			RunID:        runID,
+			StepKey:      stepDef.Key,
+			Revision:     stepRow.Revision,
+			Attempt:      finalAttempt,
+			Status:       int16(res.Status),
+			Stdout:       res.Stdout,
+			Stderr:       res.Stderr,
+			ExitCode:     res.ExitCode,
+			Artifacts:    artBytes,
+			Outputs:      outBytes,
+			ErrorMessage: errMsg,
+			StartedAt:    derefTime(stepRow.StartedAt, now),
+			FinishedAt:   attFinishedAt,
+		})
+		return uErr
 	})
 
 	// 若触发了 Spec 003 B8 评审打回续聊，交由 push_back 处理器处理。
 	if res.PushBack != nil {
-		if handled := s.handlePushBack(dbCtx, curRun, def, stepDef, stepRow, res); handled {
+		if handled := s.handlePushBack(dbCtx, curRun, def, stepDef, stepRow, &res); handled {
 			return
+		}
+		// 若打回事务重试后仍失败，刷新 errMsg 确保明确记录打回失败原因。
+		if res.ErrorMessage != "" {
+			msg := res.ErrorMessage
+			errMsg = &msg
 		}
 	}
 

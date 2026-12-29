@@ -19,3 +19,6 @@ auth:
   jwt_secret: "" # 必须通过 FORGEFLOW_JWT_SECRET 注入，或仅在本地非 prod 临时覆盖
   jwt_issuer: "forgeflow"
   jwt_ttl_hours: 24
+
+storage:
+  artifacts_dir: "./data/artifacts" # 可通过 FORGEFLOW_ARTIFACTS_DIR 覆盖为独立持久卷目录
