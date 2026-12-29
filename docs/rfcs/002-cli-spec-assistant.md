@@ -1,6 +1,6 @@
 # RFC 002: 基于 Worker CLI 的仓库级单实例 Spec 需求小助手
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-29
 - **Related Specs:** [Spec 005](../specs/005-skill-management.md), [Spec 006](../specs/006-ai-assistant.md), [Spec 007](../specs/007-project-management.md)
 - **Affected areas:** `dal`, `service/assistant`, `service/worker`, `handler/assistant`, `pkg/workerclient`, `pkg/llm`, `web/`, `docs/specs`, `conformance`
@@ -32,13 +32,13 @@
 
 ## Guarantees（硬不变量）
 
-- **G1.** `cli` 模式的 `spec_only` 工程护栏与物理审计：
-  - 启动 CLI 前注入受限工具参数，并对 `extra_args` 封禁 `--dangerously-skip-permissions`/`--yolo`/`--add-dir` 等危险绕过参数；
-  - 回合前完整备份 `<spec_dir>` 既有文件及 `.git/` 关键元数据（`hooks/`、`config`、`HEAD`、`index`）与仓库文件基线（含 `.gitignore` 忽略文件），且精确排除 Worker 自身临时注入的 `.claude/**`、`.agents/**`、`AGENTS.md`；
-  - 回合结束仅允许在 `<spec_dir>/**` 内**新建或覆盖 `.md` 文件**（禁止删除/重命名既有 `.md`、禁止修改 `<spec_dir>` 外任何文件、禁止篡改 `.git/` 元数据）；发现任意越界或 `.git/` 篡改时立刻还原全部越界变更并终止回合返回 `409`（或 SSE `event: error`）。
+- **G1.** `cli` 模式的 `spec_only` 工程护栏与物理审计（作用于目标 Project 仓库工作区与 `.git/` 元数据，不覆盖宿主机 `$HOME` 等仓库外路径）：
+  - 启动 CLI 前注入受限工具参数，并对 `extra_args` 强制应用封闭危险开关黑名单（`--dangerously-skip-permissions`、`--dangerously-bypass-approvals-and-sandbox`、`--permission-mode`、`--approval-mode`、`--yolo`、`-y`、`--add-dir`、`--allowed-dirs`、`--sandbox`、`--full-auto`）；
+  - 回合前完整内容备份 `<spec_dir>/**` 既有文件，采集 `.git/` 元数据基线（覆盖 `HEAD`、`index`、`config`、`packed-refs`、`hooks/**`、`refs/**`、`info/**`）与工作区已跟踪/未跟踪文件基线（不对 `.gitignore` 忽略的大型构建缓存如 `node_modules/` 做全盘内容拷贝），且精确排除 Worker 自身临时注入的 `.claude/**`、`.agents/**`、`AGENTS.md`；
+  - 回合结束仅允许在 `<spec_dir>/**` 内**新建或覆盖 `.md` 文件**（禁止删除/重命名既有 `.md`、禁止修改 `<spec_dir>` 外任何文件、禁止篡改 `.git/` 元数据）；发现任意越界或 `.git/` 篡改时立刻还原全部越界变更（已跟踪文件 `git checkout --`、新增未跟踪文件删除、`<spec_dir>` 按备份还原）并终止回合返回 `409`（或 SSE `event: error`）。
 - **G2.** 同仓库并发保护与双向互斥：
-  - 通过数据库活动锁（按 `(worker_id, normalized_repo_path)`）实现 **`assistant_turn` 与 `in_place` Run 双向互斥**（任意一方触发时若另一方在途均返回 `409`）；
-  - 同一 Project 上并发到达的多个 `cli` `assistant_turn` 在数据库/调度层按 `(worker_id, normalized_repo_path)` 串行排队（排队时间计入单回合总超时，客户端断连立即出队取消），确保 `spec_only` 审计与 `written_specs` 归属 100% 精确，且**完全不阻塞同一仓库并行的 `git_worktree` Workflow Run**。
+  - 通过数据库活动检查实现 **`assistant_turn` 与非终态 `in_place` Run（含 `pending`/`running`/`waiting_approval`）双向互斥**（任意一方触发时若另一方活跃均返回 `409`）；
+  - 同一 Project 上并发到达的多个 `cli` `assistant_turn` 在 **Server 数据库层**（`status = 'queued'`）按 `(worker_id, normalized_repo_path)` 串行排队，排队期间**不占用 Worker 的 `max_concurrent_assistant_turn`（默认 2）并发配额**，排队耗时计入单回合 300s 总超时，客户端断连立即出队取消，确保 `spec_only` 审计与 `written_specs` 归属 100% 精确，且**完全不阻塞同一仓库并行的 `git_worktree` Workflow Run**。
 - **G3.** 同一会话任意时刻至多处理一条在途消息（并发返回 `409`）；推理失败、超时、越界违例或 SSE 断连取消时，**绝不持久化半截失败消息，且 Worker 必须回滚本次未完成回合在 `<spec_dir>` 产生的所有未提交写入**。
 - **G4.** 会话按 `owner_user_id` 强隔离：所有会话查询、修改、删除与对话均按 `(id, owner_user_id = current_user)` 检索，查不到（无论不存在还是属于他人）**统一返回 `404`（`100404`）**，防止枚举他人会话 ID；删除用户时取消其活跃回合后级联删除其会话（`ON DELETE CASCADE`）。
 - **G5.** `llm_api` 模式托管 `api_key` 仍使用 AES-256-GCM 密文存储，严禁在 DTO、日志、SSE 或错误消息中回显明文；`base_url` 与 `api_key_env` 遵守防 SSRF 与敏感环境变量黑名单。
@@ -49,7 +49,7 @@
 
 - **Spec Assistant（需求小助手）**：全局单实例配置表 `assistant_config`（固定 `id = 1`）。
 - **`spec_only` 护栏**：CLI 受限工具参数 + `extra_args` 黑名单 + 完整文件/元数据基线备份 + 越界自动还原机制（工程防呆与防 AI 漂移，非对抗恶意宿主机用户的 OS 沙箱）。
-- **Assistant Turn（`assistant_turn`）**：落库在 `worker_control_tasks`（`channel = "control"`）中的一次小助手 CLI 推理回合，不占用 `step` 通道的 `max_concurrency` 槽位（使用独立的控制并发配额）。
+- **Assistant Turn（`assistant_turn`）**：落库在 `worker_control_tasks`（通过 `POST /poll { "channel": "control" }` 领取）中的一次小助手 CLI 推理回合，使用独立配额 `max_concurrent_assistant_turn = 2`，不占用步骤 `max_concurrency` 槽位也不占短控制任务 `max_concurrent_control = 8` 配额。
 
 ### Core Model & Flow
 
@@ -80,7 +80,7 @@ sequenceDiagram
 
 1. **数据库变更概要**：
    - 单行表 `assistant_config`（固定 `id = 1`）：`mode` (`'cli'` | `'llm_api'`)、`name`、`cli_type`、`extra_args`、`provider`、`base_url`、`model`、`api_key_encrypted`、`api_key_masked`、`api_key_env`、`system_prompt`、`temperature`、`max_tokens`、`updated_at`；绑定技能表 `assistant_config_skills`。
-   - `assistant_sessions` 表：`id`、`owner_user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE`、`project_id BIGINT REFERENCES projects(id) ON DELETE SET NULL`、`spec_dir TEXT NOT NULL DEFAULT ''`（可选子目录覆盖，**必须位于 `Project.spec_dir` 之内或相等**，禁止放宽为 `.` 或仓库根目录）、`title`、`cli_session_id`、`created_at`、`updated_at`。
+   - `assistant_sessions` 表：`id`、`owner_user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE`、`project_id BIGINT REFERENCES projects(id) ON DELETE SET NULL`、`spec_dir TEXT NOT NULL DEFAULT ''`（仅当绑定 `project_id` 时允许非空，且必须位于 `Project.spec_dir` 之内或相等；切换 `project_id` 时重检 `spec_dir` 并清空 `cli_session_id`；Project 删除时同步清空 `project_id`/`cli_session_id`/`spec_dir`）、`title`、`cli_session_id`、`created_at`、`updated_at`。
    - `assistant_messages` 表：`id`、`session_id BIGINT NOT NULL REFERENCES assistant_sessions(id) ON DELETE CASCADE`、`role`、`content`、`thinking`、`tool_calls` (JSONB)、`written_specs` (JSONB `[]string`)、`created_at`。
 
 2. **CLI 协议适配与不支持时的明确降级**：
@@ -90,7 +90,7 @@ sequenceDiagram
 
 3. **SSE 传输与断连取消契约**：
    - 前端必须使用 `fetch` 携带 `Authorization: Bearer <token>` 请求 SSE（**严禁把 JWT 放入 URL query**）。
-   - Server 在将 `assistant_turn` 入库前先注册内存 `eventBroker`（256 条有界缓冲 + 单调 `seq` + 15s SSE `: ping` 心跳防代理断连；慢消费者满队列时丢弃非关键中间 delta 并保底完整 `done`）。
+   - Server 在将 `assistant_turn` 入库前先注册内存 `eventBroker`（中间事件 `thinking`/`tool_call`/`tool_result`/`delta` 使用 256 条有界缓冲 + 单调 `seq` + 15s SSE `: ping` 心跳；**为终态 `done`/`error` 预留独立必达槽位/通道**，慢消费者满队列时仅丢弃中间 delta 且 `seq` 仍单调递增，确保 `done`/`error` 绝不丢失）。
    - 若客户端在 `complete` 落库前主动断开 SSE：Server 立即将 `worker_control_tasks` 标为 `cancelled`，Worker 下次 `/status` 轮询（或心跳）感知后终止整个 CLI 子进程组并回滚本轮全部文件写入；若 `complete` 事务已在断连前提交，则该轮完整消息与 `written_specs` 已成功落库保留，不丢弃。
 
 ### Slicing Plan（增量切片计划）

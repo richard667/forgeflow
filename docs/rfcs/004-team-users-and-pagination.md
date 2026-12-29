@@ -1,6 +1,6 @@
 # RFC 004: 小团队轻量多用户体系与统一页码分页规范
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-29
 - **Related Specs:** [Spec 001](../specs/001-workflow-api.md), [Spec 002](../specs/002-workflow-execution.md), [Spec 006](../specs/006-ai-assistant.md)
 - **Affected areas:** `consts/errcode`, `dal`, `middleware`, `service/user`, `service/workflow`, `service/run`, `service/assistant`, `handler/*`, `web/`, `docs/specs`, `conformance`
@@ -30,7 +30,7 @@
 
 ## Guarantees（硬不变量）
 
-- **G1.** 密码仅以 `bcrypt` 强哈希存库（强制校验长度 `8..72` UTF-8 字节防静默截断），严禁明文落盘或在任何响应/日志中回显；`prod` 环境若未配置长度 ≥ 8 的 `FORGEFLOW_ADMIN_PASSWORD`，服务启动期直接 `panic` 拒绝启动。
+- **G1.** 密码仅以 `bcrypt` 强哈希存库（强制校验长度 `8..72` UTF-8 字节防静默截断），严禁明文落盘或在任何响应/日志中回显；`prod` 环境若未配置长度 `8..72` UTF-8 字节的 `FORGEFLOW_ADMIN_PASSWORD`，服务启动期直接 `panic` 拒绝启动。
 - **G2.** 任意时刻系统中至少保留 1 名未禁用的 `admin` 账号：通过数据库事务锁禁止降级、禁用或删除最后一名活跃 `admin`（`409`）；管理员禁止删除自身（`409`）。
 - **G3.** 账号被禁用（`disabled = true`）、自助改密、被管理员重置密码或角色被变更时，均递增 `token_version`，使该用户所有既有未过期 JWT 在后续受保护请求中立即返回 `401`；鉴权中间件一律以数据库实时 `role` 判定权限，绝不信任过期 JWT 内的旧角色声明。
 - **G4.** 鉴权（`401`）、权限（`403`）、防枚举（`404`）语义清晰分离：未登录/无效或失效 JWT/已禁用返回 `401`（`100401`）；已登录但缺少 `admin` 权限返回 `403`（`100403`）；跨用户访问他人小助手会话统一返回 `404`（`100404`）防止 ID 枚举。

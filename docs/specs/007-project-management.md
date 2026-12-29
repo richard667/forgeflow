@@ -22,7 +22,7 @@ Not implemented
 - **I1**: 任意 Project 的 `repo_path` 在创建/更新时必须经目标 Worker `fs_resolve_repo` 校验目录真实存在且其 `normalized_repo_path` 严格位于该 Worker 当前 `allowed_roots` 之内；同一 `(worker_id, normalized_repo_path)` 不可重复登记。
 - **I2**: 所有 `specs` 列表、读取、写入与 `git-info` 操作一律经目标 Project 所属 Worker 的 `control` 通道执行，绝不将远端 Worker 的操作静默降级至 Server 本地磁盘。
 - **I3**: 所有 Spec 文件读写在 Worker 侧必须经过逐段符号链接检查与打开前防 TOCTOU（`O_NOFOLLOW`）验证，严禁路径穿越或符号链接逃逸 `<repo_path>/<spec_dir>`。
-- **I4**: 历史 Run 在 `runs` 表保存 Project 快照且 `runs.project_id` 为 `ON DELETE SET NULL`，因此仅存在**活跃（非终态）Run** 的 Project 不可删除（`409`）；无活跃 Run 时允许删除且历史 Run 仍完整可读。
+- **I4**: 历史 Run 在 `runs` 表保存 Project 快照且 `runs.project_id` 为 `ON DELETE SET NULL`，因此存在**活跃（非终态）Run、活跃 `assistant_turn` 或该项目活跃控制任务**的 Project 不可删除（`409`）；无活跃任务时允许删除且同步清理关联会话的 `project_id`/`cli_session_id`/`spec_dir`，历史 Run 仍完整可读。
 
 ## Behavior
 
@@ -34,11 +34,11 @@ Not implemented
   - 可选 `description`、`default_branch`（可选合法 Git ref，不得以 `-` 开头）、`spec_dir`（相对路径，禁止 `..` 与绝对路径，默认 `"docs/specs"`）、`workspace_mode`（`"git_worktree"` | `"isolated_copy"` | `"in_place"`，默认 `"git_worktree"`）。
   - 返回 HTTP `201` 及完整 Project DTO（含 `id`、`key`、`name`、`description`、`worker_id`、`worker_name`、`worker_status`、`repo_path`、`normalized_repo_path`、`default_branch`、`spec_dir`、`workspace_mode`、`in_bounds`、`created_at`、`updated_at`）。
 - **B2**: `GET /api/v1/projects`（需 Bearer JWT）支持可选 `worker_id` 与 `keyword` 过滤，按 `(created_at DESC, id DESC)` 一次性返回全量匹配列表 `items`（空为 `[]`，每项含反映当前是否仍在 Worker `allowed_roots` 内的 `in_bounds` 标记）与 `total`；`GET /api/v1/projects/:id` 返回单个 Project 完整 DTO。
-- **B3**: `PUT /api/v1/projects/:id`（需 Bearer JWT）更新 Project 配置（若变更 `worker_id` 或 `repo_path` 则重新经 Worker `fs_resolve_repo` 校验 `allowed_roots` 与 `(worker_id, normalized_repo_path)` 唯一性），返回 HTTP `200` 及更新后的 DTO；`DELETE /api/v1/projects/:id` 校验无活跃（非终态）Run 后删除 Project（外键自动将 `workflows.default_project_id`、`assistant_sessions.project_id` 与已终态 `runs.project_id` 置空，历史 Run 仍保留快照可读），返回 HTTP `200`。
+- **B3**: `PUT /api/v1/projects/:id`（需 Bearer JWT）更新 Project 配置（若变更 `worker_id` 或 `repo_path` 则重新经 Worker `fs_resolve_repo` 校验 `allowed_roots` 与 `(worker_id, normalized_repo_path)` 唯一性），返回 HTTP `200` 及更新后的 DTO；`DELETE /api/v1/projects/:id` 校验无活跃（非终态）Run、无活跃 `assistant_turn` 及该项目无在途控制任务后删除 Project（事务内将关联 `assistant_sessions` 的 `project_id` 置空并同步清空其 `cli_session_id` 与 `spec_dir`，外键自动将 `workflows.default_project_id` 与终态 `runs.project_id` 置空，历史 Run 仍保留快照可读），返回 HTTP `200`。
 
-### 二、经由 Worker `control` 通道代理的本地/远程 Spec 与 Git 访问
+### 二、经由 Worker `control` 通道代理的本地/远程 Spec 与 Git 访问（均基于 `normalized_repo_path` 并每次复检 `allowed_roots`）
 
-- **B4**: `GET /api/v1/projects/:id/specs`（需 Bearer JWT，支持可选 `?spec_dir=<rel>` 覆盖，须位于 `Project.spec_dir` 内或相等）：校验 Project 当前处于 `allowed_roots` 边界内后，经目标 Worker 控制通道（超时 `15s`）递归列出 `<repo_path>/<spec_dir>` 下全部常规 `.md` 文件（跳过逃逸边界或悬空符号链接，按相对路径字典序升序），返回 HTTP `200` 及 `{ "spec_dir": "...", "items": [{ "path": "...", "size_bytes": 1234, "updated_at": "2026-12-29T08:00:00Z" }] }`（`updated_at` 统一为 RFC3339 UTC）；目录尚不存在时返回空数组 `[]`。
+- **B4**: `GET /api/v1/projects/:id/specs`（需 Bearer JWT，支持可选 `?spec_dir=<rel>` 覆盖，须位于 `Project.spec_dir` 内或相等）：校验 Project 当前处于 `allowed_roots` 边界内后，经目标 Worker 控制通道（超时 `15s`，Worker 针对 `normalized_repo_path` 复检 `realpath` 仍在 `allowed_roots` 内）递归列出 `<normalized_repo_path>/<spec_dir>` 下全部常规 `.md` 文件（跳过逃逸边界或悬空符号链接，按相对路径字典序升序），返回 HTTP `200` 及 `{ "spec_dir": "...", "items": [{ "path": "...", "size_bytes": 1234, "updated_at": "2026-12-29T08:00:00Z" }] }`（`updated_at` 统一为 RFC3339 UTC）；目录尚不存在时返回空数组 `[]`。
 - **B5**: `GET /api/v1/projects/:id/specs/*path`（需 Bearer JWT，支持可选 `?spec_dir=<rel>`）：经目标 Worker 安全读取指定 Spec 文件内容（超时 `15s`，逐段防符号链接逃逸，单文件上限 `16 MiB` 超限返回 `413`），返回 HTTP `200`、`Content-Type: text/markdown; charset=utf-8` 及安全响应头（`X-Content-Type-Options: nosniff`、`Content-Security-Policy: default-src 'none'; sandbox`）。
 - **B6**: `POST /api/v1/projects/:id/specs`（需 Bearer JWT）接收 `{ "path": "008-feature.md", "content": "# Spec...", "spec_dir": "<可选>" }`：
   - 校验 `path` 为相对路径、仅允许 `.md` 扩展名（大小写不敏感）、禁止 `..`/绝对路径、内容不超过 `2 MiB`（超限返回 `413`）、可选 `spec_dir` 不得越出 `Project.spec_dir`；
@@ -52,7 +52,7 @@ Not implemented
 
 ### 运行时、状态与并发错误（Runtime）
 - **E2**: 未携带有效 Bearer JWT 返回 HTTP `401`（`100401`）；Project 或目标 Spec 文件不存在返回 HTTP `404`（`100404`）；读取 Spec 超 `16 MiB` 或写入 Spec 超 `2 MiB` 返回 HTTP `413`（`100413`）。
-- **E3**: 创建重复 `key`、同一 `(worker_id, normalized_repo_path)` 重复创建 Project（含经符号链接指向同一真实目录）、或尝试删除仍有活跃（非终态）Run 的 Project 时，返回 HTTP `409` 及业务错误码 `100409`。
+- **E3**: 创建重复 `key`、同一 `(worker_id, normalized_repo_path)` 重复创建 Project（含经符号链接指向同一真实目录）、或尝试删除仍有活跃（非终态）Run、活跃 `assistant_turn` 或在途项目控制任务的 Project 时，返回 HTTP `409` 及业务错误码 `100409`。
 - **E4**: 创建/更新 Project 需经 Worker 解析路径、或调用 `specs` / `git-info` 代理接口时，目标 Project 所属 Worker 处于 `offline` 状态立即返回 HTTP `503`（`100503`）；Worker 未在控制通道超时窗口（默认 `15s`）内返回结果时返回 HTTP `504`（`100504`）。
 
 ### 明确不支持 / Must Not

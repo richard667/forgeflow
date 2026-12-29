@@ -1,6 +1,6 @@
 # RFC 001: Project 仓库抽象、Worker 目录安全边界与 Agent 跨节点解耦
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-29
 - **Related Specs:** [Spec 001](../specs/001-workflow-api.md), [Spec 004](../specs/004-agent-management.md), [Spec 007](../specs/007-project-management.md)
 - **Affected areas:** `dal`, `service/project`, `service/worker`, `service/agent`, `service/workflow`, `service/run`, `handler/*`, `pkg/workerclient`, `web/`, `docs/specs`, `conformance`
@@ -34,11 +34,11 @@
 
 ## Guarantees（硬不变量）
 
-- **G1.** `allowed_roots` 仅接受合法规范 POSIX 绝对路径（严禁 `/`、`~`、`.`、`..`、空字符串或非目录），且与 Worker 内部 `work_root`（Worktree 临时存放目录）职责分离；Worker 执行任何仓库读写前必须校验目标 `realpath` 严格位于 `allowed_roots` 之内（Worktree 路径位于 `work_root` 之内），越界一律拒绝（`400`）。
+- **G1.** `allowed_roots` 与 `work_root` 均只接受存在的规范非根 POSIX 绝对目录路径（严禁 `/`、`~`、`.`、`..`、空字符串或非目录），且 **`work_root` 不得与任何 `allowed_roots` 相同或互相包含**；`allowed_roots` 省略注册时默认为 `[]`；Worker 每次执行仓库操作前均须针对 `normalized_repo_path` 复检 `realpath` 严格位于 `allowed_roots` 内（Worktree 位于 `work_root` 内），越界一律拒绝（`400`）。
 - **G2.** `Project` 的目录解析、Spec 列表/读取/写入与 Git 操作一律经目标 `Project` 所属 Worker 的 `control` 通道完成，严禁将远程 Worker 操作静默落盘至 Server 本机。
 - **G3.** `Run` 触发时强校验：`project_id` 对应 Project 存在且所属 Worker 未被 `revoked`；Workflow 引用的每个 `Agent` 若设置了 `pinned_worker_id` 须与该 Worker 一致，且该 Worker 已发现可用对应的 `cli_type`。
-- **G4.** 历史 Run 通过快照持久化项目元信息（`runs.project_id` 可空 `ON DELETE SET NULL`），因此只有存在**活跃（非终态）Run** 的 Project 不可删除（`409`）；内置 Worker 及仍被 `Project`、`pinned` Agent 或活跃 Run 引用的 Worker 不可删除（`409`）。
-- **G5.** 不得接受或回显明文 `api_key`/`apikey`；API 仅回显 `Project` 自身 `repo_path` 与 `Worker` 声明的 `allowed_roots`，不得暴露其他宿主机无关路径。
+- **G4.** 历史 Run 通过快照持久化项目元信息（`runs.project_id` 可空 `ON DELETE SET NULL`），因此只有存在**活跃（非终态）Run 或活跃 `assistant_turn`/项目控制任务**的 Project 不可删除（`409`）；删除 Project 时同时清空关联 `assistant_sessions` 的 `project_id`/`cli_session_id`/`spec_dir`；内置 Worker 及仍被 `Project`、`pinned` Agent 或活跃 Run 引用的 Worker 不可删除（`409`）。
+- **G5.** 不得接受或回显明文 `api_key`/`apikey`；API 仅回显 `Project` 自身 `repo_path`/`normalized_repo_path` 与 `Worker` 声明的 `allowed_roots`/`work_root`，不得暴露其他宿主机无关路径。
 
 ## Design
 
@@ -46,8 +46,8 @@
 
 - **Allowed Roots（`allowed_roots`）**：Worker 在注册与心跳时上报的宿主机允许登记为 `Project` 的代码目录根列表（内置本地 Worker 通过 `config.yaml` 的 `worker.allowed_roots` 或环境变量 `FORGEFLOW_ALLOWED_ROOTS` 配置）。
 - **Work Root（`work_root`）**：Worker 内部私有工作目录（必填规范绝对路径），专用于存放 `git_worktree` 与 `isolated_copy` 临时工作区，与 `allowed_roots` 隔离。
-- **Worker Control Task（`worker_control_tasks`）**：独立于 `worker_tasks` 的高优先级任务表，承载无 `run_id`/`step_run_id` 或控制面短任务：`fs_resolve_repo`、`fs_list_specs`、`fs_read_spec`、`fs_write_spec`、`git_info`、`git_diff`、`git_push`、`git_merge`、`git_discard`、`assistant_turn`。
-- **Task Lease**：Worker 领取任务时由 Server 签发的 `lease_id` 与过期时间 `lease_expires_at`（默认 90s，Worker 每 30s 经心跳或 `/status` 续租），用于崩溃孤儿自动回收与幂等完成校验。
+- **Worker Control Task（`worker_control_tasks`）**：独立于 `worker_tasks` 的高优先级控制任务表（不含冗余 `channel` 列，`channel` 仅作为 `/poll` 请求入参），承载：`fs_resolve_repo`、`fs_list_specs`、`fs_read_spec`、`fs_write_spec`、`git_info`、`git_resolve_base`、`git_diff`、`git_push`、`git_merge`、`git_discard`、`worktree_reset`、`assistant_turn`（完整字段表见 [Spec 002](../specs/002-workflow-execution.md) B14）。
+- **Task Lease**：Worker 领取任务时由 Server 签发的 `lease_id` 与过期时间 `lease_expires_at`（默认 90s）；Worker 为每个在途任务起独立后台续租协程每 30s 调用 `/status` 续租（即使主 CLI/Git 子进程阻塞），用于崩溃孤儿自动回收与幂等完成校验。
 
 ### Core Model & Flow
 
@@ -76,17 +76,18 @@ flowchart TB
 
 2. **Worker 双通道 Wire 协议、分级超时与租约回收**：
    - **长轮询接口**：`POST /api/v1/workers/:id/poll` 接收 `{ "channel": "step" | "control", "timeout_sec": 10 }`：
-     - `channel = "step"`：Server 查询数据库活跃租约数（`status = 'running' AND lease_expires_at > now()`），严格校验 `< worker.max_concurrency` 后再派发，绝不信任 Worker 自报 `active_tasks`。
-     - `channel = "control"`：独立于 `step` 槽位（每 Worker 默认最多并发 8 个短控制任务 + 独立 `assistant_turn` 配额），确保长达 15 分钟的编码任务绝不阻塞 Spec 浏览、写入、小助手对话或 Git 交付操作。
+     - `channel = "step"`：Server 查询数据库活跃步骤租约数（`status = 'running' AND lease_expires_at > now()`），严格校验 `< worker.max_concurrency` 后再派发，绝不信任 Worker 自报 `active_tasks`。
+     - `channel = "control"`：使用两套独立配额（**`max_concurrent_control = 8`** 专用于 `fs_*`/`git_*`/`worktree_reset` 短控制任务，**`max_concurrent_assistant_turn = 2`** 专用于长耗时 `assistant_turn`），且均独立于步骤 `max_concurrency` 槽位，确保长耗时编码任务与 300s 小助手对话彼此互不饿死，也绝不阻塞 Spec 浏览或 Git 操作。
    - **控制任务独立回报接口**：
-     - `GET /api/v1/workers/:id/control-tasks/:task_id/status`（续租 + 感知取消）
-     - `POST /api/v1/workers/:id/control-tasks/:task_id/events`（用于 `assistant_turn` 实时事件推送）
-     - `POST /api/v1/workers/:id/control-tasks/:task_id/complete`（须携带匹配 `lease_id`）
-   - **分级超时**：`fs_resolve_repo` / `fs_list_specs` / `fs_read_spec` / `fs_write_spec` / `git_info` 默认 `15s`；`git_diff` / `git_push` / `git_merge` / `git_discard` 默认 `120s`（可配置）；`assistant_turn` 默认 `300s`（可配置）。
+     - `GET /api/v1/workers/:id/control-tasks/:task_id/status`（后台每 30s 续租 + 感知取消）
+     - `POST /api/v1/workers/:id/control-tasks/:task_id/events`（用于 `assistant_turn` 实时事件推送，带单调 `seq`）
+     - `POST /api/v1/workers/:id/control-tasks/:task_id/complete`（须携带匹配 `lease_id`，同终态载荷幂等 `200`，冲突或过期 `lease_id` 返回 `409`）
+   - **分级超时**：`fs_resolve_repo` / `fs_list_specs` / `fs_read_spec` / `fs_write_spec` / `git_info` / `git_resolve_base` 默认 `15s`；`git_diff` / `git_push` / `git_merge` / `git_discard` / `worktree_reset` 默认 `120s`（可配置）；`assistant_turn` 默认 `300s`（可配置）。
    - **崩溃租约回收**：Server 后台每 15s 扫描一次 `lease_expires_at < now()` 的 `worker_tasks` 与 `worker_control_tasks`，自动标记为 `failed`（`worker lease expired`）并推进对应 Run/控制等待者失败，释放并发槽位。
 
-3. **心跳收缩 `allowed_roots` 处理策略**：
-   - 心跳省略 `allowed_roots` 时保留旧值；显式传入新列表并移除某根目录后，既有 `Project` 记录不被静默删除，但后续对该越界 Project 的 `specs`/`git-info`/触发 Run 请求统一返回 `400`（`project repo_path is outside worker allowed_roots`），前端亦标示为不可用直至修复。
+3. **心跳收缩 `allowed_roots` 与变更 `work_root` 处理策略**：
+   - 心跳省略 `allowed_roots` 时保留旧值；显式传入新列表须全部合法（部分非法整体返回 `400` 不部分更新），若移除某根目录，既有越界 `Project` 标为 `in_bounds = false`，后续请求返回 `400` 且在途任务在下次路径复检时失败。
+   - 心跳尝试修改 `work_root` 时，若该 Worker 存在活跃未过期租约，拒绝变更并返回 `409`。
 
 ### Slicing Plan（增量切片计划）
 
@@ -112,7 +113,7 @@ flowchart TB
 ## Security
 
 - Worker 对所有路径采用 `filepath.Clean` + 逐段 `Lstat`/`EvalSymlinks` 与打开文件前 `O_NOFOLLOW` 校验，禁止绕过 `allowed_roots` 或 `work_root`。
-- 对 `Agent` 与 `Assistant` 的 `extra_args` 施加危险参数黑名单（禁止 `--dangerously-skip-permissions`、`--yolo`、`--approval-mode=yolo`、`--add-dir` 等绕过安全参数）。
+- 对 `Agent` 与 `Assistant` 的 `extra_args` 施加封闭危险参数黑名单（按规范化 `--flag=value` 与短参解析，统一封禁 `--dangerously-skip-permissions`、`--dangerously-bypass-approvals-and-sandbox`、`--permission-mode`、`--approval-mode`、`--yolo`、`-y`、`--add-dir`、`--allowed-dirs`、`--sandbox`、`--full-auto`）。
 - `GET /projects/:id/specs/*path` 上限 `16 MiB` + `nosniff`/`CSP sandbox`；`POST /projects/:id/specs` 上限 `2 MiB`、仅 `.md`、临时文件 + `rename` 原子落盘。
 
 ## Alternatives Considered

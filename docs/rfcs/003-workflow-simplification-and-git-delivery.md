@@ -1,6 +1,6 @@
 # RFC 003: Workflow 三节点收敛、线性可写编排、事件流与 Git Worktree 交付闭环
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-29
 - **Related Specs:** [Spec 002](../specs/002-workflow-execution.md), [Spec 003](../specs/003-ai-dev-workflow.md)
 - **Affected areas:** `consts`, `dal`, `service/ir`, `service/run`, `handler/run`, `pkg/workerclient`, `pkg/proxy`（删除）, `web/`, `docs/specs`, `conformance`
@@ -34,11 +34,11 @@
 
 ## Guarantees（硬不变量）
 
-- **G1.** **跨 Run 真并行、单 Run 可写线性**：同一 Project 可在 `git_worktree` 模式下并发启动多条不同 Spec 的 Run；单条 Run 内部仅允许 `readonly` 节点并行，任意两个可写节点（有效 `permission_mode != "readonly"` 的 `agent` 或 `command`）必须在 DAG 中存在明确祖先/后代顺序（否则静态发布/触发拒绝 `400`），从而保证 `forgeflow/run-<id>` 提交历史严格线性且零同 Worktree 踩踏。
+- **G1.** **跨 Run 真并行、单 Run 严格隔离**：同一 Project 可在 `git_worktree` 模式下并发启动多条不同 Spec 的 Run；单条 Run 内部**任何可写步骤（有效 `permission_mode != "readonly"` 的 `agent` 或任意 `command`）不得与任何其他步骤（含 `readonly`）并发**，仅允许纯 `readonly` 节点之间并行；每个 `readonly` 节点在独立的临时只读 detached Worktree（非 Git 模式用只读轻量副本）中运行，overlay、基线审计与归档 `output_file` 100% 物理隔离，保证 `forgeflow/run-<id>` 提交历史严格线性且零同 Worktree 踩踏。
 - **G2.** **Git Branch-First 不丢代码与幂等恢复**：`git_worktree` 要求目标目录为合法 Git 仓库且 `base_branch` 存在（严禁静默降级 `isolated_copy`）；未提交或更新的 `spec_path` 仅同步该单文件并打初始 Commit；`waiting_approval` 恢复或重启时幂等 attach 已有 `forgeflow/run-<id>` 分支并校验 `head_commit`；活跃/待审批 Run 不参与闲置 Worktree 回收，分支仅在显式 `discard` 时删除。
 - **G3.** **精准提交与防越界回滚**：严格按 `inject overlay -> capture baseline -> run CLI -> cleanup overlay -> audit -> git add -- <audited paths> && git commit` 顺序执行，**严禁 `git add -A`**；Worker 注入的 `.claude/**`、`.agents/**`、`AGENTS.md` 从审计与提交中显式排除；越界改动与 `.git/` 篡改在判失败前全量还原，绝不提交至 Run 分支。
-- **G4.** **`approval retry` 精确线性回滚**：重试 `target_step_key` 时记录并回滚 `forgeflow/run-<id>` 至 `target_step.base_commit`，清空被重置步骤及下游的 `outputs`/`commit_sha`/`error_message`/`approved_by`（保留按 `(revision, attempt)` 隔离的历史日志与事件），且严格满足 `(revision - 1) < max_retries`。
-- **G5.** **安全不脏主工作区的 Merge**：`git/merge` 绝不隐式 `git checkout` 或直接修改用户主工作区，一律在临时集成 Worktree 中执行合并；冲突必 `git merge --abort` 返回 `409 (merge_conflict)`；若 `target_branch` 正被主工作区检出且存在脏文件或同名 untracked 文件，默认返回明确 `409`（`worktree_dirty` / `untracked_blocking_files` + `blocking_files`），绝不静默覆盖用户文件。
+- **G4.** **`approval retry` 精确线性回滚（两阶段无长锁事务）**：计算受影响集合 `{target} ∪ descendants(target)` 中**最早一个可写步骤的 `base_commit`** 作为回滚点（即使 `target` 本身是 `readonly` 但下游有可写提交也必须回滚）；先在事务外经幂等控制任务 `worktree_reset` 将 `forgeflow/run-<id>` 回退并验证 `HEAD == rollback_commit`（失败则 Run 保持 `waiting_approval` 可直接重试），成功后再在短 DB 行锁事务内递增 `revision`、重置 `attempt = 0`、更新 `head_commit` 与 `delivery_status`（比对 `run.base_commit`）、清空受影响步骤 `outputs`/`commit_sha`/`base_commit`/`error_message`/`approved_by`，且严格满足 `(revision - 1) < max_retries`；Worker 在 `git commit` 前执行租约/取消 fence 检查，收到 `409` 立即强杀进程组并丢弃未提交改动。
+- **G5.** **基于 detached 临时集成 Worktree 的安全 Merge**：`git/merge` 绝不直接检出 `target_branch`（避开 `already checked out` 报错）也绝不隐式修改用户主工作区，一律创建 `git worktree add --detach <tmp> <old_target_commit>` 执行合并产出 `<new_sha>`；再通过 `git worktree list --porcelain` 分类推进：未检出则 `git update-ref` CAS、主工作区检出则校验干净/untracked 阻挡后 `merge --ff-only`、被其他 Worktree 检出则返回 `409 (target_checked_out_elsewhere)`；冲突必 `git merge --abort` 返回 `409 (merge_conflict)`；成功后持久化 `merged_target_branch`/`merge_commit_sha`/`merged_at`/`merged_by`。
 - **G6.** **终态不可逆与产物真原子切换**：`Run` 进入终态后拒绝一切迟到回调/日志/事件（`409`）；Worker 产物落盘至按次独立目录 `run-<id>/<task_id>-<attempt>/`，DB 事务提交后再切换生效指针，杜绝提交失败覆盖旧产物；Worker 日志缓冲区有界（8 MiB 截断保护）且单批 `/logs` 分片 ≤ 512 KiB。
 
 ## Design
@@ -81,26 +81,24 @@ flowchart LR
    - `base_branch` 解析顺序：`Run.base_branch` → `Project.default_branch` → 两者均空且 `workspace_mode = "git_worktree"` 时返回 `400`；触发 Run 时解析并锁定 `base_commit`。
    - `${run.branch}` 变量语义：`git_worktree` 模式下为 `forgeflow/run-<id>`，`isolated_copy`/`in_place` 模式下为空字符串 `""`。
    - `spec_path` 同步：校验位于 `Project.spec_dir` 下且为常规 `.md` 文件（非符号链接）；若相对 `base_commit` 未提交或已修改，同步该单文件进 Worktree 并提交 `forgeflow(run-<id>): include spec <spec_path>`（有任意领先于 `base_commit` 的 Commit——含此初始 Spec Commit——即置 `delivery_status = "pending"`）。
-   - `approval retry` 回滚：在 Run 行锁事务内读取目标步骤 `base_commit` 与最新 `revision`（防重试非幂等），校验 `(revision - 1) < max_retries`，通过控制任务或恢复阶段将 `forgeflow/run-<id>` reset 至 `target_step.base_commit` 并更新 `head_commit`、`delivery_status`，清空重置步骤及下游的 `outputs`/`commit_sha`/`error_message`/`approved_by`。
-   - **临时集成 Worktree Merge 流程（P0-3）**：
-     1. 仓库短锁下基于 `target_branch`（校验 `!= branch_name` 且为合法 ref）在 `work_root` 下创建临时集成 Worktree；
-     2. 在临时 Worktree 执行 `git merge --no-ff`（或 `git merge --ff-only`）：
+   - `approval retry` 两阶段回滚：在短校验后计算受影响集合 `{target} ∪ descendants(target)` 中最早一个可写步骤的 `base_commit` 作为 `rollback_commit`；若存在可写提交，先向 Worker 派发幂等 `worktree_reset` 控制任务（目标 `rollback_commit`，验证返回 `HEAD == rollback_commit`；失败/离线/超时时 Run 保持 `waiting_approval`），成功后再在短 DB 行锁事务内重检 `waiting_approval` 与 `(revision - 1) < max_retries`，更新 `head_commit = rollback_commit` 与 `delivery_status`（`rollback_commit == run.base_commit` 时置 `none`，否则 `pending`），递增受影响步骤 `revision`、重置 `attempt = 0`，清空 `outputs`/`commit_sha`/`base_commit`/`error_message`/`approved_by`/`approval_comment`。
+   - **基于 detached 临时集成 Worktree 的安全 Merge 流程（P0-2）**：
+     1. 仓库短锁下执行 `old_target_commit = git rev-parse --verify refs/heads/<target_branch>^{commit}`（校验 `target_branch != branch_name` 且分支存在）；
+     2. 在 `work_root` 下创建 **detached** 临时集成 Worktree：`git worktree add --detach <tmp> <old_target_commit>`，在其上执行 `git merge --no-ff`（默认 `strategy = "merge"`）或 `git merge --ff-only`（`strategy = "ff_only"`）：
         - 冲突 → 临时 Worktree 内 `git merge --abort` 并清理 → `409` `{ "reason": "merge_conflict", "conflicted_files": [...] }`；
         - `ff_only` 分叉 → 清理 → `409` `{ "reason": "not_fast_forward" }`；
-     3. 合并产出 `<new_sha>` 后更新目标分支：
-        - 若 `target_branch` 未被主工作区检出：`git update-ref refs/heads/<target_branch> <new_sha> <old_sha>` 原子更新；
-        - 若 `target_branch` 正被主工作区检出：先检脏状态与同名 untracked 文件：
-          - 有未提交改动 → `409` `{ "reason": "worktree_dirty", "blocking_files": [...] }`；
-          - 有同名 untracked 文件（如未提交 Spec）→ 默认 `409` `{ "reason": "untracked_blocking_files", "blocking_files": [...] }`；当请求显式传 `replace_identical_untracked: true` 且 Worker 校验阻挡文件内容与目标树字节完全一致时，先移至备份并快进更新（内容不同仍 `409`）；
-          - 干净 → 主工作区执行 `git merge --ff-only <new_sha>`。
-     4. 清理临时集成 Worktree。
+     3. 合并产出 `<new_sha>` 后通过 `git worktree list --porcelain` 判定 `refs/heads/<target_branch>` 检出位置：
+        - 未被任何 Worktree 检出：`git update-ref refs/heads/<target_branch> <new_sha> <old_target_commit>` 原子更新（CAS 失败返回 `409 { "reason": "target_moved" }`）；
+        - 正被主工作区检出：先检主工作区脏状态与同名 untracked 文件——有修改改动返回 `409 { "reason": "worktree_dirty", "blocking_files": [...] }`；有同名 untracked 文件默认返回 `409 { "reason": "untracked_blocking_files", "blocking_files": [...] }`（仅当显式 `replace_identical_untracked: true` 且字节内容与目标树完全一致时先移至 `<work_root>/merge-backups/run-<id>/`，`merge --ff-only` 失败自动还原原文件，成功清理备份）；干净则主工作区执行 `git merge --ff-only <new_sha>`；
+        - 正被其他非主 Worktree 检出：返回 `409 { "reason": "target_checked_out_elsewhere" }`，绝不静默 `update-ref` 致该 Worktree 脱节。
+     4. 清理临时集成 Worktree，并在 `runs` 表持久化 `merged_target_branch`、`merge_commit_sha`、`merged_at`、`merged_by`（同 `target_branch` 重复 merge 幂等 `200`，不同 `target_branch` 返回 `409`）。
 
    | 接口 | 允许的 Run 状态 | 允许的 `delivery_status` | 成功后状态 | 典型冲突 / 幂等 |
    |---|---|---|---|---|
-   | `GET /runs/:id/diff` | 任意（已建分支） | `none`/`pending`/`pushed`/`merged` | 不变 | `discarded` → `409` |
+   | `GET /runs/:id/diff` | 任意（已建分支，非 `git_worktree` → `400`） | `none`/`pending`/`pushed`/`merged` | 不变 | `discarded` → `409`；失败 Run 以真实分支 HEAD 对账 |
    | `POST /runs/:id/git/push` | 终态（`succeeded`/`failed`/`cancelled`） | `pending`/`pushed`/`merged` | `pushed`（若已 `merged` 保持 `merged`） | `none` → `400`；`discarded` → `409`；重复 push 幂等 `200` |
-   | `POST /runs/:id/git/merge` | 仅 `succeeded` | `pending`/`pushed`/`merged` | `merged` | `none` → `400`；`discarded` → `409`；同目标重复 merge 幂等 `200`；冲突/脏树 → 结构化 `409` |
-   | `POST /runs/:id/git/discard` | 终态（`succeeded`/`failed`/`cancelled`） | 任意 | `discarded` | 重复 discard 幂等 `200`；活跃 Run → `409` |
+   | `POST /runs/:id/git/merge` | 仅 `succeeded` | `pending`/`pushed`/`merged` | `merged` | `none` → `400`；`discarded` → `409`；同目标幂等 `200`/异目标 `409`；冲突/脏树/被他处检出 → 结构化 `409` |
+   | `POST /runs/:id/git/discard` | 终态（非 `git_worktree` → `400`） | `none`/`pending`/`pushed`/`merged`/`discarded` | `discarded` | 重复 discard 幂等 `200`；活跃 Run → `409` |
 
 3. **产物真原子发布与日志有界分片（顺带吸收代码 Review 修复）**：
    - `CompleteWorkerTask` 将每次尝试产物写入隔离目录 `<artifacts_dir>/run-<id>/task-<tid>-att-<n>/`，在 DB 事务提交成功后才将对应目录指针置为当前可见，彻底杜绝提交失败覆盖旧文件。

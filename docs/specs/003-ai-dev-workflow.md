@@ -41,19 +41,20 @@ Partially implemented (待按 RFC 001/003 落地)
   - `fallback_cli_types`（可选，`[]string`，元素限于 `claude` | `codex` | `opencode` | `gemini`）：主 CLI 失败时在同一 Worker 上按序降级尝试的其他 CLI 类型。
 - **B2**: 在发布为 `active` 与触发 `Run` 时必须执行以下静态校验：
   - 所有 `with.agent_ref` 存在；`permission_mode` 未放宽于 Agent 默认值；有效 `permission_mode = "write_paths"` 时 `write_paths` 非空且至少含一条正向合法 Glob 规则；`output_file` 满足 B1 约束；`fail_on_reject = true` 必配 `output_format = "json"`；严禁使用已移除的 `chat`/`harness` 节点或顶层 `models`/`api_key`；
-  - 结合 [002-workflow-execution.md](002-workflow-execution.md) B2 校验单 Run 内所有可写步骤拓扑线性串行（任意两个可写 `agent` 或 `command` 节点不得并行），且并行 `readonly` 节点的 `output_file` 不重名；
+  - 结合 [002-workflow-execution.md](002-workflow-execution.md) B2 校验单 Run 内任何可写步骤不得与任何其他步骤（含 `readonly`）并发，且并行 `readonly` 节点的 `output_file` 不重名；
   - 触发 `Run` 时额外校验：目标 `Project` 所属 Worker 满足每个引用 Agent 的 `cli_type` 及可选 `pinned_worker_id`；校验通过后将 Agent 完整档案（含 `Skills`、`AGENTS.md`、`system_prompt`、`permission_mode`、`extra_args`）物化锁定进本次 Run 快照。
 
 ### 二、只读评审/并行方案、线性可写编码与多 CLI 降级
 
 - **B3**: **只读分析、并行方案与 JSON 评审门禁**（有效 `permission_mode = "readonly"`）：
-  - Worker 先校验所有 `input_files` 存在（支持从上游归档产物同步到只读读取区），调用目标 CLI 执行分析或评审；
+  - **独立只读隔离目录**：每个 `readonly` 节点（支持彼此并行）均在 Worker 为该步骤单独创建的临时只读 detached Worktree（`<work_root>/run-<id>-ro-<step_key>-r<rev>-a<att>`；非 Git 模式为独立轻量只读副本）中运行，确保并行 `readonly` 节点的 `Skills`、`AGENTS.md`、基线采集与审计 100% 物理隔离、绝不互相覆盖或提前清理；步骤结束后立即清理该临时目录；
+  - Worker 先校验所有 `input_files` 存在（上游归档 `output_file` 通过任务 `InlineInputFiles` 同步到该独立目录只读读取），调用目标 CLI 执行分析或评审；
   - 若声明 `output_format = "json"`，校验输出为合法 JSON 并按 [002-workflow-execution.md](002-workflow-execution.md) B3 提取 `outputs`（`from = "json"`）；若声明 `fail_on_reject = true`，要求 `$.approved` 为严格 JSON 布尔值：`true` 才置 `succeeded` 放行下游，`false` 直接置 `failed` 阻断下游（不重试），非布尔值或非合法 JSON 按 `step.retry` 重试耗尽后置 `failed`；
-  - 若声明 `output_file`，Worker 将结果直接作为步骤归档产物上传发布，绝不修改 Git 仓库工作区；若 CLI 在执行期间修改了仓库内任何文件或 `.git/` 元数据，Worker 必须全量还原并置该步骤为 `failed`。
+  - 若声明 `output_file`，Worker 将结果直接作为步骤独立版本归档产物上传发布（映射为 `outputs` 的 `from = "file"` 相对路径，供 `GET /api/v1/runs/:id/artifacts/*path`、`approval` 的 `review_files` 与下游 `input_files` 读取，绝不修改 Git 仓库主 Run 分支）；若 CLI 在执行期间修改了只读目录内任何文件或 `.git/` 元数据，Worker 判定该步骤 `failed` 并清理临时目录。
 - **B4**: **线性可写编码与测试编写**（有效 `permission_mode = "write_paths"` | `"full_auto"`）：
-  - Worker 按固定顺序执行：注入临时 overlay → 记录本步骤 `base_commit`、`.git/` 关键元数据与工作区文件基线（含既有文件备份与忽略文件扫描）→ 执行 CLI → 清理还原 overlay → 扫描全量变更并做符号链接安全校验与 `.git/` 完整性校验；
+  - Worker 按固定顺序执行：注入临时 overlay → 记录本步骤 `base_commit`、`.git/` 元数据基线（覆盖 `HEAD`、`index`、`config`、`packed-refs`、`hooks/**`、`refs/**`、`info/**`）与工作区文件基线 → 执行 CLI → 清理还原 overlay → 扫描全量变更并做符号链接安全校验与 `.git/` 完整性校验；
   - `write_paths` 模式下校验全部新增/修改/删除文件均命中规则且未被 `!` 排除规则拒绝；发现任意越界或 `.git/` 篡改时立刻还原全部越界变更并置为 `failed`；
-  - 校验通过后，在 `git_worktree` 模式下仅执行 **`git add -- <audited changed paths>`** 提交步骤 Commit（严禁 `git add -A`），并暴露内置 `builtin` 输出字段 `changed_files`、`exit_code` 与 `commit_sha`。
+  - 校验通过并确认未被取消/租约有效（commit fence）后，在 `git_worktree` 模式下仅执行 **`git add -- <audited changed paths>`** 提交步骤 Commit（严禁 `git add -A`），并暴露内置 `builtin` 输出字段 `changed_files`、`exit_code` 与 `commit_sha`。
 - **B5**: **多 CLI 降级与超时/取消控制**：当主 `cli_type` 启动不可用或非零退出且尚有剩余 `timeout_sec` 预算时，Worker 按序尝试 `fallback_cli_types` 中该节点已发现可用的 CLI；**若主 CLI 已触发 `timeout_sec` 超时则立即终止进程组并判定失败（不跨 fallback 叠加超时）**；收到 Run 取消信号时立即终止整个子进程组并清理还原工作区。
 
 ### 三、按次隔离注入、结构化事件流与重试反馈
@@ -66,7 +67,7 @@ Partially implemented (待按 RFC 001/003 落地)
 ## Errors
 
 ### 校验与入参错误（Validation）
-- **E1**: 违反 B1–B2（使用已移除的 `chat`/`harness` 节点或顶层 `models`、明文 `api_key`、引用不存在 `agent_ref`、步骤放宽 Agent 默认 `permission_mode`、`write_paths` 模式为空列表/无正向规则/非法 Glob 语法、`write_paths` 的 `output_file` 未命中白名单、`fail_on_reject = true` 未配 `output_format = "json"`、单 Run 内存在并行可写步骤或并行 `readonly` 重名 `output_file`、或触发 Run 时目标 Worker 不满足引用 Agent 的 `cli_type`/`pinned_worker_id`）时，返回 HTTP `400` 及业务错误码 `100400`。
+- **E1**: 违反 B1–B2（使用已移除的 `chat`/`harness` 节点或顶层 `models`、明文 `api_key`、引用不存在 `agent_ref`、步骤放宽 Agent 默认 `permission_mode`、`write_paths` 模式为空列表/无正向规则/非法 Glob 语法、`write_paths` 的 `output_file` 未命中白名单、`fail_on_reject = true` 未配 `output_format = "json"`、可写步骤与任意其他步骤并发或并行 `readonly` 重名 `output_file`、或触发 Run 时目标 Worker 不满足引用 Agent 的 `cli_type`/`pinned_worker_id`）时，返回 HTTP `400` 及业务错误码 `100400`。
 
 ### 运行时、状态与并发错误（Runtime）
 - **E2**: `output_format = "json"` 但 CLI 输出非合法 JSON、缺少所需 JSONPath，或 `fail_on_reject = true` 时 `$.approved` 非严格布尔值（按 `retry` 重试耗尽）或为明确 `false`（不重试立即失败）时，置为 `failed` 并阻断下游。
