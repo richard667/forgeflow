@@ -1,158 +1,104 @@
-# Spec: AI 研发工作流节点、模型连接与多 Agent / Harness 编排契约
+# Spec: 统一 CLI Agent 工作流节点执行与隔离注入契约
 
 ## Status
-Implemented
+Partially implemented (待按 RFC 001/003 落地)
 
 ## Scope
-本 spec 在 [002-workflow-execution.md](002-workflow-execution.md) 定义的基础定义格式、状态机（含 `waiting_input`）、并行调度与基础 `command` 节点之上，扩展 AI 研发工作流专属的可观察行为契约，覆盖：
+本 spec 在 [002-workflow-execution.md](002-workflow-execution.md) 定义的三节点基础格式与执行内核之上，定义工作流中 **统一 `type = "agent"` 节点** 的完整可观察行为契约，覆盖：
 
-1. **模型连接声明（LLM 与 Hugging Face）**：`definition.models` 配置结构、环境变量凭据引用与脱敏边界。
-2. **节点 1 — `chat`（多轮需求对话与双向定稿）**：需求澄清对话 API、AI 主动提议定稿 + 用户确认定稿、产出 Spec 文档。
-3. **节点 2 — `agent`（独立 Spec Review 自动打回 + 双 Agent 并行出方案）**：结构化评审、不通过自动 `push_back` 回 `chat` 节点保留历史续聊，评审通过后并行生成开发方案与测试方案。
-4. **节点 3 — `harness`（外部 Coding Agent 并行写代码与测试）**：驱动外部 Coding Agent CLI 读取 Spec 与方案编写业务代码和测试用例/测试代码，支持 `fallback`、`write_paths` 边界校验与密钥隔离保证。
+1. 通过 `with.agent_ref` 引用 [004-agent-management.md](004-agent-management.md) 中跨节点可复用的逻辑 CLI Agent 角色档案。
+2. 三种权限模式（`readonly` / `write_paths` / `full_auto`）与支持 Glob 及 `!` 排除规则的 `write_paths` 静态防冲突与运行期物理审计。
+3. 结构化 JSON 评审门禁（`fail_on_reject`）、`${run.spec_path}` 输入注入、多 CLI 降级（`fallback_cli_types`）、人工审批打回意见注入，以及按次隔离注入 `Skills`/`AGENTS.md` 与环境变量净化。
 
 **不定义**：
-- Workflow 模板基础 CRUD 与草稿保存契约（见 [001-workflow-api.md](001-workflow-api.md)）。
-- 通用 `Run`/`StepRun` 状态机、DAG 并行调度、`outputs` 通用提取规则、`command` 节点、Run/日志查询与 `cancel` 基础契约（见 [002-workflow-execution.md](002-workflow-execution.md)）。
-- 内部代码分层、代理/存储实现机制与部署拓扑。
-- 前端对话页面样式与具体模型提示词调优效果。
+- 独立需求小助手与仓库级 Spec 编写对话（见 [006-ai-assistant.md](006-ai-assistant.md)）。
+- 通用 `Run`/`StepRun` 状态机、`command`/`approval` 节点、结构化事件存储与 Git Worktree 分支交付闭环（见 [002-workflow-execution.md](002-workflow-execution.md)）。
+- Worker 发现与 CLI Agent 档案 CRUD（见 [004-agent-management.md](004-agent-management.md)）。
 
 ## Goal
-基于 forgeflow 统一状态机，把“需求多轮对话写 Spec → 独立 Spec 评审（可打回接着聊）→ 并行编写开发/测试方案 → 双外部 Harness 并行编写业务代码与测试代码 → 汇聚部署测试”固化为确定性、可审计、可恢复的端到端 AI 研发契约。
+用单一清晰、全由宿主机已登录 Coding Agent CLI 驱动的 `agent` 节点，统一承载 Spec 评审门禁、并行开发/测试方案设计、业务代码与测试代码编写，彻底消除早期 `models`/Hugging Face/Proxy/`harness`/`chat` 带来的概念重叠与维护重负。
 
 ## Invariants
-- **I1**: 真实 `api_key` / 平台密钥绝不落盘到 `definition_snapshot`、工作区文件、CLI 进程环境变量、启动参数、日志或错误响应中。
-- **I2**: `push_back` 仅原子重置目标 `chat` 节点及其依赖下游的修订与状态，绝不取消或破坏无依赖关系的独立并行分支，并立即取消被重置下游的旧修订在途协程以防死锁。
-- **I3**: 评审门禁（`on_reject` / `fail_on_reject`）要求 `approved` 为严格 JSON 布尔值，非法或非布尔值绝不放行下游。
-- **I4**: Worker 临时注入的 `Skills`/`AGENTS.md` 清理时按精确增量记录与备份还原，绝不误删仓库原有文件。
+- **I1**: 平台不托管工作流节点的模型密钥；`definition` 与 `definition_snapshot` 中严禁出现明文 `api_key` 或 `models` 配置，Worker 执行 CLI 时强制剥离 `FORGEFLOW_*` 等平台敏感环境变量。
+- **I2**: `readonly` 节点不得对仓库留下任何新增/修改/删除文件；`write_paths` 节点不得修改白名单 Glob 之外的任何文件（含经符号链接绕过）；一旦发生越界改动，Worker 必须在标记节点失败前还原越界文件，绝不将其提交至 Run 分支。
+- **I3**: 评审门禁（`fail_on_reject = true`）要求 `$.approved` 为严格 JSON 布尔值，缺失或非布尔值绝不放行下游。
+- **I4**: Worker 临时注入工作区的 `Skills` 与 `AGENTS.md` 在步骤结束（无论成功、失败、超时或取消）时按精确增量记录清理与还原，绝不误删或污染仓库原有文件与宿主机全局目录。
 
 ## Behavior
 
-### 一、LLM 与 Hugging Face 模型连接契约
+### 一、统一 `agent` 节点配置与静态预检
 
-- **B1**: `workflows.definition` 可选包含顶层 `models` 对象（键为模型别名，供 `chat` / `agent` / `harness` 节点的 `with.model_ref` 引用），每个模型条目支持三类 `provider`：
-  - `openai_compatible`（兼容 OpenAI / DeepSeek / vLLM / Ollama 等 OpenAI Chat Completions 协议）
-  - `anthropic`
-  - `huggingface`（支持 Hugging Face Inference Providers / Inference Endpoints / TGI OpenAI-compatible 端点）
-  - 字段包含：`provider`（必填）、`model`（必填，如 `Qwen/Qwen2.5-Coder-32B-Instruct`、`claude-sonnet-4-20250514`）、`base_url`（可选，仅允许 `http`/`https` 协议且禁止云元数据与默认禁止生产环境私网/回环 SSRF 目标）、`api_key_env`（可选，仅允许声明非平台敏感的环境变量名，严禁读取 `FORGEFLOW_*`、`DATABASE_URL`、`TEST_DATABASE_URL`、云/系统敏感变量，禁止明文写入密钥）及推理参数（`temperature`、`max_tokens`）。
-- **B2**: 在 [002-workflow-execution.md](002-workflow-execution.md) B2 规定的静态预检时机（发布为 `active` 或触发 Run），引擎必须额外校验：所有 `with.model_ref` 在 `models` 中已定义、`provider` 合法、`base_url` 满足协议与防 SSRF 规则、`api_key_env` 不在禁止的平台敏感环境变量集合中（若配置了允许白名单则必须在白名单内）、`definition` 中不含明文 `api_key` 字段、`on_reject.target_step_key` 指向已存在的上游 `chat` 节点，且 `chat` / `agent` / `harness` 各自的 `with` 满足必填项约束。
+- **B1**: `type = "agent"` 节点的 `with` 对象支持以下字段（同一 `agent_ref` 允许在单条工作流中任意重复使用）：
+  - `agent_ref`（必填，string）：指向 [004-agent-management.md](004-agent-management.md) 中已存在的逻辑 CLI Agent `key`。
+  - `prompt`（必填，非空 string）：本步骤任务指令，支持 `${run.spec_path}`、`${run.branch}`、`${params.<k>}` 与上游 `${steps.<step_key>.outputs.<k>}` 变量插值。
+  - `input_files`（可选，`[]string`）：相对工作区的输入文件清单（支持变量引用，如 `["${run.spec_path}", "${steps.write_dev_plan.outputs.plan_path}"]`）。
+  - `permission_mode`（可选，`"readonly"` | `"write_paths"` | `"full_auto"`）：缺省继承所引用 Agent 的默认 `permission_mode`。
+  - `write_paths`（可选，`[]string`）：仅在有效 `permission_mode = "write_paths"` 时生效，支持标准路径 Glob（如 `service/**/*.go`、`conformance/**`）与否定排除规则（如 `!**/*_test.go`），禁止绝对路径或 `..`。
+  - `output_format`（可选，`"text"` | `"json"`，默认 `"text"`）与 `output_file`（可选，相对路径，自动写入或校验生成文件）。
+  - `fail_on_reject`（可选，bool）：设为 `true` 时作为自动化评审门禁节点。
+  - `fallback_cli_types`（可选，`[]string`，元素限于 `claude` | `codex` | `opencode` | `gemini`）：主 CLI 失败时在同一 Worker 上按序降级尝试的其他 CLI 类型。
+- **B2**: 在发布为 `active` 与触发 `Run` 时必须执行以下静态校验：
+  - 所有 `with.agent_ref` 在平台中存在；`permission_mode`、`fallback_cli_types` 与 `write_paths` Glob 语法均合法；当 `fail_on_reject = true` 时必须显式声明 `output_format = "json"`；
+  - **并行可写防冲突**：若两个无祖先/后代关系的 `agent` 节点均可能写文件（有效 `permission_mode != "readonly"`），则两者均必须处于 `write_paths` 模式、声明非空 `write_paths` 且静态可判定写集合互斥（目录前缀不相交，或通过显式互补 Glob/否定规则排除重叠，如 `["**/*.go", "!**/*_test.go"]` 与 `["**/*_test.go"]`）；无法判定互斥则拒绝（`400`）；
+  - 触发 `Run` 时额外校验：目标 `Project` 所属 Worker 满足每个引用 Agent 的 `cli_type`（存在于该 Worker 已发现可用 `runtimes` 中）及可选 `pinned_worker_id`（若已设置则须与目标 Worker ID 一致）；校验通过后将 Agent 的完整档案（含绑定的 `Skills`、`AGENTS.md`、`system_prompt`、`permission_mode`、`extra_args`）物化锁定进本次 Run 快照。
 
-### 二、节点 1：`chat`（多轮需求对话、双向定稿与 Spec 生成）
+### 二、只读评审、可写编码与多 CLI 降级
 
-- **B3**: `type = "chat"` 节点启动时，初始修订号为 `revision = 1`，使用 `with.model_ref`、`with.system_prompt` 与可选 `with.initial_prompt` 生成首轮 AI 引导回复（可通过 B6 查询，服务重启后不丢失），随后将该 `StepRun` 置为 `waiting_input` 并按 [002-workflow-execution.md](002-workflow-execution.md) B5 的并发等待规则更新 `Run` 状态。
-- **B4**: `POST /api/v1/runs/:id/steps/:step_key/messages`（需 Bearer JWT）向处于 `waiting_input` 的 `chat` 节点提交用户消息 `{ "content": "..." }`：
-  - 该同步接口豁免较短的全局 HTTP `WriteTimeout`/`RequestTimeout`（按推理超时控制），并关联所属 Run 的取消信号。
-  - 节点临时进入 `running`，将完整历史对话（包含历史评审打回注入的反馈）连同本条消息发送至目标模型，记录该轮用户消息与 AI 回复后回到 `waiting_input`（服务重启后仍可通过 B6 完整读取）。
-  - 返回 HTTP `200`，响应 `data` 包含 `turn`（轮次）、`revision`（当前修订号）、`assistant_message`、`ready_to_complete`（bool，AI 是否判定需求已清晰并提议定稿）以及当 `ready_to_complete = true` 时的 `draft_spec`（Markdown 草案）。
-  - 若本次同步模型调用失败或超时（见 E3），不得写入失败消息，节点与 `Run` 必须回退保持 `waiting_input`，允许用户直接重试发送。
-- **B5**: **双向定稿**：无论 AI 是否已提议定稿，用户在任意 `waiting_input` 轮次均可调用 `POST /api/v1/runs/:id/steps/:step_key/confirm`（需 Bearer JWT，豁免短全局 HTTP 超时，可选携带人工微调后的 `spec_content`）：
-  - 最终 Spec 内容按以下优先级确定：① 请求体提供非空 `spec_content` 时直接采用；② 否则仅当**当前修订最新一轮 assistant 回复**已生成 `draft_spec`（`ready_to_complete = true`）时直接采用（若用户后续又追问且最新轮次未给出新草案，严禁误用早期轮次的过期旧草案）；③ 否则基于全部历史对话调用 `with.model_ref` 汇总生成最终 Spec（若该次模型调用失败则按 E3 返回错误，节点与 `Run` 保持 `waiting_input`）。
-  - 服务将最终 Spec 写入 `with.output_file`（如 `artifacts/spec.md`），按 [002-workflow-execution.md](002-workflow-execution.md) B3 校验并发布 `outputs`，将节点置为 `succeeded`，恢复 `Run` 为 `running` 并触发下游节点；返回 HTTP `200`，响应 `data` 包含 `step_key`、`revision`、`status`（`"succeeded"`）及已发布的 `outputs`。
-- **B6**: `GET /api/v1/runs/:id/steps/:step_key/messages`（需 Bearer JWT）按时间正序返回该步骤全部历史对话消息（每条含 `revision`、`turn`、`role`、`content`、`created_at`）。
+- **B3**: **只读分析与 JSON 评审门禁**（`permission_mode = "readonly"` / `output_format = "json"` / `fail_on_reject = true`）：
+  - Worker 先校验所有 `input_files` 均存在于工作区内（缺失则明确失败），调用目标 CLI 执行评审或分析；
+  - 若 `output_format = "json"`，校验最终输出为合法 JSON 并按 [002-workflow-execution.md](002-workflow-execution.md) B3 提取 `outputs`（`from = "json"`）；
+  - 若 `fail_on_reject = true`，校验 `$.approved` 为严格 JSON 布尔值：为 `true` 才置为 `succeeded` 放行下游；为 `false`、缺失或为字符串 `"false"` 等非布尔值时置为 `failed` 并阻断下游；
+  - 若 `permission_mode = "readonly"` 期间工作区产生任何文件增删改，Worker 必须立即还原改动并将该步骤置为 `failed`。
+- **B4**: **方案产出与代码/测试编写**（`permission_mode = "write_paths"` | `"full_auto"`）：
+  - 支持读取 `input_files`（含 `${run.spec_path}`）直接生成方案文档（写入并校验 `output_file`）或编写业务代码与测试代码；
+  - 若有效模式为 `write_paths`，步骤结束前 Worker 扫描工作区全部新增/修改/删除文件（逐段校验防符号链接逃逸）并按顺序匹配 `write_paths` Glob 与 `!` 排除规则；任意越界变更均须立即还原并置为 `failed`；
+  - 通过校验后，在 `git_worktree` 模式下自动执行步骤 Commit 并暴露内置 `builtin` 输出字段 `changed_files`、`exit_code` 与 `commit_sha`。
+- **B5**: **多 CLI 降级与超时/取消控制**：当主 `cli_type` 启动不可用或非零退出时，Worker 依次检查 `fallback_cli_types` 中在本机已发现可用的 CLI 类型并降级重试；达到 `timeout_sec` 或收到 Run 取消信号时立即终止整个子进程组，回收孤儿进程并清理临时注入文件。
 
-### 三、节点 2：`agent`（Spec Review 自动打回续聊 + 双 Agent 并行方案设计）
+### 三、按次隔离注入、结构化事件流与重试反馈
 
-- **B7**: `type = "agent"` 节点无人工阻塞地读取 `with.input_files`、渲染 `with.system_prompt` / `with.prompt` 并调用 `with.model_ref`：
-  - 当 `with.output_format = "json"` 时，校验返回为合法 JSON 并按 `outputs`（`from = "json"`）提取字段（如 `$.approved`、`$.comments`）。
-  - 当声明 `with.output_file` 时，将文档落盘至对应路径（如 `artifacts/dev_plan.md`、`artifacts/test_plan.md`）并按 `outputs`（`from = "file"`）发布。
-  - 多个并行 `agent` 节点彼此上下文完全隔离，不共享会话历史。
-- **B8**: **Spec Review 自动打回续聊（`push_back`）与独立门禁**：当 `agent` 节点声明了 `with.on_reject`（`{ "target_step_key": "...", "max_revisions": int }`，默认 `max_revisions = 3`）或 `with.fail_on_reject = true` 时，其 JSON 输出中的 `approved` 字段必须为严格布尔类型（缺失或为字符串 `"false"` 等非布尔值时按 E5 判定评审节点 `failed` 并阻断下游）：
-  - 当配置 `with.on_reject` 且 `approved == false`（注：`revision` 从 `1` 开始计数，`max_revisions` 表示包含首版在内的最大总修订版数，例如 `max_revisions = 3` 最多允许被打回 2 次）：若当前 `revision < max_revisions`，在事务内原子将目标 `chat` 节点的修订号递增为 `revision + 1`、**保留该 `chat` 节点原有全部对话历史**、向对话中追加一条 `role = "review_feedback"` 的评审意见消息，并尝试由 AI 基于评审意见生成一条新的澄清追问（若该次自动追问调用失败，仍保留 `review_feedback` 消息不中断流程）；随后将目标 `chat` 节点置为 `waiting_input` 并按 [002-workflow-execution.md](002-workflow-execution.md) B5 更新 `Run` 状态，同时**仅将目标节点受影响的依赖下游节点重置为 `pending` 并立即取消其旧修订在途协程**（不得取消或重置无依赖关系的独立并行分支，历史修订轮次的评审记录与日志保留可查）。用户可直接通过 B4 接着与 AI 对话完善需求并经 B5 重新定稿。
-  - 若未配置 `with.on_reject` 但声明了 `with.fail_on_reject = true`（适用于从仓库文件开始的独立 Spec 评审门禁节点）且评审输出判定 `approved == false` 时，评审步骤置为 `failed` 并记录评审意见，阻断下游节点。
-
-### 四、节点 3：`harness`（外部 Coding Agent 读 Spec 写业务代码与测试代码）
-
-- **B9**: `type = "harness"` 节点驱动外部 Coding Agent CLI（`with.provider` 指定主执行器，如 `claude`、`codex`、`opencode`；可选 `with.fallback` 指定失败降级列表）：
-  - 若模板绑定了 `worker_id`（即使未声明 `agent_ref`），同样派发至目标 Worker 执行并透传 `fallback` 列表。
-  - 读取 `with.input_files`（如 `spec.md`、`dev_plan.md` 或 `test_plan.md`；声明的输入文件缺失时明确失败）与 `with.prompt`，在受控工作目录中运行外部 CLI，直接编写业务代码或编写测试用例与测试代码；超时或取消时立即终止整个子进程组。
-  - 若配置 `with.write_paths`（目录前缀白名单），节点结束前校验所有新增/修改/删除文件均位于白名单范围内；并行运行的多个 `harness` 节点必须各自声明互不重叠的 `write_paths`（若任一方未声明 `write_paths` 视为全工作区可写，同样判定重叠），否则按 E1 拒绝。
-  - 节点内置暴露 `builtin` 输出字段 `changed_files` 与 `exit_code`，配合 [002-workflow-execution.md](002-workflow-execution.md) B3 的 `from = "builtin"` 规则发布；成功退出且通过白名单校验后置为 `succeeded`，并按 [002-workflow-execution.md](002-workflow-execution.md) B6 解锁下游汇聚的 `command` 部署测试节点。
-- **B10**: **密钥隔离保证**：当 `harness` 节点通过 `with.model_ref` 接入 LLM 或 Hugging Face 模型时，`api_key_env` 对应的真实密钥值及平台敏感环境变量均自动剥离，不得出现在外部 CLI 进程的环境变量、启动参数、工作区文件、节点日志（`GET .../logs`）及错误响应中，且不同 CLI 与模型协议（如 `claude` 搭配 OpenAI 协议的 Hugging Face 模型，含工具定义/调用/结果桥接）均可在密钥隔离前提下透明完成调用。
-
-### 五、独立 CLI Agent 与 AI 小助手双模式编排及按次隔离注入
-
-- **B11**: 工作流 AI 节点（`chat`、`agent`、`harness`）支持通过 `with.agent_ref` 引用 [004-agent-management.md](004-agent-management.md) 中的独立 CLI Agent，且 `chat`/`agent` 节点支持通过 `with.assistant_ref` 引用 [006-ai-assistant.md](006-ai-assistant.md) 中的 AI 小助手（此时可省略 `with.model_ref` 与 `with.system_prompt`）；同一 Agent、小助手及同类步骤允许在单条工作流中任意重复使用。发布为 `active` 或触发 Run 时必须校验：所有 `agent_ref`/`assistant_ref` 均存在；当存在 `agent_ref` 时模板必须绑定 `worker_id` 且目标 Worker 满足每个引用 CLI Agent 的绑定条件（目标 Worker 与引用 CLI Agent 绑定的 `worker_id` 一致且具备对应的可用 `cli_type`），否则按 E1 返回 `400`。触发 Run 时将引用的 CLI Agent（含绑定的 `Skills`、`AGENTS.md`、`system_prompt`、`permission_mode`、`extra_args`）及 AI 小助手非敏感配置物化锁定进本次 Run 快照（严禁在快照中存明文 `api_key`）。
-- **B12**: **按次隔离注入与 `chat` 双模式执行**：Worker 执行 CLI Agent 步骤时，先将服务端下发的上游归档输入文件（如隔离模式下的定稿 Spec）同步至工作区，再将快照中的 `Skills`（写入 `.claude/skills/<key>/` 与 `.agents/skills/<key>/`）、`AGENTS.md` 与 `system_prompt` 临时物化到本次任务工作区，并精确记录新建目录与既有文件备份；任务结束后按记录自动清理与还原，绝不污染或误删代码仓库原有文件与宿主机全局目录。`chat` 节点引用 `with.assistant_ref` 时由 Server 直接调用 AI 小助手 LLM 端点（自动注入其 `system_prompt` 与绑定 `Skills`）；引用 `with.agent_ref` 时由绑定 Worker 执行对应 CLI（优先使用该步骤持久化的原生 `session_id` 续接会话，不支持或失败时自动回退为完整历史对话上下文拼接），对外保持 B4–B6 对话与双向定稿契约一致。
+- **B6**: **按次隔离注入与环境净化**：Worker 执行 `agent` 步骤前，先同步上游归档输入文件至工作区，再将 Run 快照中的 `Skills`（写入 `.claude/skills/<key>/` 与 `.agents/skills/<key>/`）与 `AGENTS.md`（存在时）临时物化至工作区并精确记录新建路径与既有文件备份；执行 CLI 子进程时强制剥离 `FORGEFLOW_*` 等平台敏感环境变量，完全复用宿主机 CLI 登录态；步骤结束（成功、失败、超时或取消）均严格按记录清理与还原。
+- **B7**: **结构化过程事件与人工审批重试反馈**：
+  - Worker 解析 CLI 结构化流式输出（如 `stream-json` / `--json`），通过 [002-workflow-execution.md](002-workflow-execution.md) B14 的 `/tasks/:task_id/events` 实时上报 `thinking`、`tool_call`、`tool_result`、`file_change` 事件；
+  - 当该步骤因 [002-workflow-execution.md](002-workflow-execution.md) B11 的 `approval` 节点 `decision = "retry"` 被打回重跑（`revision > 1`）时，引擎自动将人工评审意见（`comment`）拼入本轮执行 Prompt 上下文。
 
 ## Errors
 
 ### 校验与入参错误（Validation）
-- **E1**: 违反 B1–B2、B9、B11（引用未声明 `model_ref`、不支持的 `provider`、非法 `base_url` 协议或被禁 SSRF 目标、被禁的平台敏感 `api_key_env`、在 `definition` 中明文写入 `api_key`、`on_reject.target_step_key` 非上游 `chat` 节点、并行 `harness` 节点 `write_paths` 重叠、引用不存在的 `agent_ref`/`assistant_ref`、绑定 Worker 不满足 CLI Agent 条件或缺少节点必填 `with` 字段）时，发布为 `active` 或触发 Run 被拒绝，返回 HTTP `400` 及业务错误码 `100400`。
+- **E1**: 违反 B1–B2（使用已移除的 `chat`/`harness` 节点或顶层 `models`、载荷夹带明文 `api_key`、引用不存在的 `agent_ref`、非法 `permission_mode`/`fallback_cli_types`/Glob 规则、`fail_on_reject = true` 未配 `output_format = "json"`、并行可写 `agent` 节点未证明 `write_paths` 互斥、或触发 Run 时目标 Project 所属 Worker 不满足引用 Agent 的 `cli_type` 或 `pinned_worker_id`）时，返回 HTTP `400` 及业务错误码 `100400`。
 
 ### 运行时、状态与并发错误（Runtime）
-- **E2**: 运行期 `api_key_env` 指定的环境变量缺失或为空时，节点置为 `failed` 并记录脱敏错误原因（严禁打印密钥内容）。
-- **E3**: LLM / Hugging Face 接口返回 4xx/5xx、限流（429）或超时时，按 `retry` 对瞬时错误（429/5xx/网络超时）重试；耗尽后后台节点（`agent` / `harness` / `chat` 启动首轮）置为 `failed`；同步对话与定稿接口（`POST .../messages` 与需调用模型的 `POST .../confirm`）返回 HTTP `504`（`100504`）或 HTTP `503`（`100503`），且节点与 `Run` 必须保持 `waiting_input` 不丢弃既有对话状态。
-- **E4**: 对非 `chat` 节点、未处于 `waiting_input` 的步骤或已终态的 Run 调用 `messages` / `confirm` 时，返回 HTTP `409`（`100409`）且不修改状态；Run 或 Step 不存在返回 HTTP `404`（`100404`）；未携带有效 Bearer JWT 返回 HTTP `401`（`100401`）。
-- **E5**: `agent` 节点声明 `output_format = "json"` 但模型输出非合法 JSON、缺少 `outputs` 所需 JSONPath、或评审门禁节点（`on_reject`/`fail_on_reject`）的 `approved` 非严格布尔类型时，按 `retry` 重试，耗尽后置为 `failed` 并阻断下游。
-- **E6**: `review_spec` 触发 `push_back` 且已达到 `max_revisions` 上限时，不再回退，评审节点置为 `failed` 并记录 `max_revisions_exceeded`，阻断下游。
-- **E7**: `harness` 节点指定的外部 CLI 不可用且所有 `fallback` 均失败、声明的 `input_files` 缺失、修改或删除文件超出 `write_paths` 白名单、执行超时或非零退出时，立即终止子进程组、记录 `exit_code` 与 stderr 摘要并将节点置为 `failed`。
+- **E2**: `output_format = "json"` 但 CLI 输出非合法 JSON、缺少所需 JSONPath，或 `fail_on_reject = true` 时 `$.approved` 非严格布尔值或为 `false`，按 `retry` 重试（评审明确 `approved = false` 不盲目重试），耗尽/拒收后置为 `failed` 并阻断下游。
+- **E3**: 声明的 `input_files` 缺失、`readonly` 节点非法改动仓库文件、或 `write_paths` 节点发生白名单外文件增删改（含符号链接逃逸）时，Worker 必须还原越界改动、记录违例路径摘要并将节点置为 `failed`。
+- **E4**: 主 CLI 与所有可用 `fallback_cli_types` 均执行失败、非零退出或超时时，立即终止子进程组、清理临时注入文件、记录 `exit_code` 与 stderr 摘要并将节点置为 `failed`。
 
 ### 明确不支持 / Must Not
-- 严禁在 `definition` 或 Run `definition_snapshot` 中存储明文 `api_key`。
-- 严禁评审节点对非布尔 `approved`（如字符串 `"false"`）按通过放行。
-- 严禁 `chat` 空 `confirm` 复用后续追问之前的过期旧 `draft_spec`。
-- 严禁 `push_back` 误杀与目标 `chat` 无依赖关系的独立并行步骤。
+- 严禁在 `definition` 或 Run 快照中定义 `models`、明文 `api_key`、`assistant_ref`、`chat` 节点或 `harness` 节点。
+- 严禁评审门禁对非布尔 `approved`（如 `"false"`、`1`）按通过放行。
+- 严禁将越界文件改动保留在工作区或提交到 `forgeflow/run-<id>` 分支。
 
 ## Examples
-
-### 1. 完整三阶段 AI 研发工作流模板（对齐 Spec 001 `POST /api/v1/workflows`）
-
+完整 Spec 驱动 AI 研发交付流（`POST /api/v1/workflows`）：
 ```json
 {
-  "key": "ai-feature-delivery",
-  "name": "AI 驱动端到端研发交付流",
-  "description": "需求对话写 Spec -> Spec Review(可打回续聊) -> 并行开发/测试方案 -> 双 Harness 并行编码与写测试 -> 部署测试",
+  "key": "ai-spec-delivery",
+  "name": "Spec 驱动多 Agent 研发交付流",
+  "description": "Spec 评审 -> 并行方案设计 -> 人工方案审批(可打回重试) -> 编码 -> 写测试 -> 自动化验证",
+  "default_project_id": 1,
   "definition": {
     "schema_version": "v1",
-    "params": {
-      "service_name": "demo-service",
-      "deploy_env": "staging"
-    },
-    "models": {
-      "analyst_llm": {
-        "provider": "anthropic",
-        "model": "claude-sonnet-4-20250514",
-        "api_key_env": "ANTHROPIC_API_KEY",
-        "temperature": 0.3
-      },
-      "hf_coder": {
-        "provider": "huggingface",
-        "model": "Qwen/Qwen2.5-Coder-32B-Instruct",
-        "base_url": "https://router.huggingface.co/v1",
-        "api_key_env": "HF_TOKEN",
-        "temperature": 0.2,
-        "max_tokens": 8192
-      }
-    },
     "steps": [
       {
-        "key": "clarify_spec",
-        "name": "需求对话与 Spec 生成",
-        "type": "chat",
-        "with": {
-          "model_ref": "analyst_llm",
-          "system_prompt": "你是需求与架构分析师。通过多轮对话向用户澄清功能范围、接口契约、异常场景与验收标准；信息齐备时提出定稿建议并输出 Markdown Spec 草案。",
-          "initial_prompt": "请描述你想为 ${params.service_name} 实现的新需求。",
-          "output_file": "artifacts/spec.md"
-        },
-        "outputs": {
-          "spec_path": { "from": "file", "path": "artifacts/spec.md" }
-        }
-      },
-      {
         "key": "review_spec",
-        "name": "Spec 评审",
+        "name": "Spec 评审门禁",
         "type": "agent",
-        "depends_on": ["clarify_spec"],
         "with": {
-          "model_ref": "analyst_llm",
-          "system_prompt": "你是 Spec Reviewer，严格检查完整性、可测试性与边界条件，返回 JSON：{\"approved\": true/false, \"comments\": \"...\"}。",
-          "input_files": ["${steps.clarify_spec.outputs.spec_path}"],
+          "agent_ref": "spec-reviewer",
+          "permission_mode": "readonly",
+          "input_files": ["${run.spec_path}"],
           "output_format": "json",
-          "on_reject": {
-            "target_step_key": "clarify_spec",
-            "max_revisions": 3
-          }
+          "fail_on_reject": true,
+          "prompt": "结合当前仓库代码评审 ${run.spec_path}，返回 JSON {\"approved\": true/false, \"comments\": \"...\"}。"
         },
         "outputs": {
           "approved": { "from": "json", "path": "$.approved" },
@@ -165,10 +111,12 @@ Implemented
         "type": "agent",
         "depends_on": ["review_spec"],
         "with": {
-          "model_ref": "analyst_llm",
-          "system_prompt": "你是后端架构师，基于已通过评审的 Spec 编写详细模块与接口开发方案。",
-          "input_files": ["${steps.clarify_spec.outputs.spec_path}"],
-          "output_file": "artifacts/dev_plan.md"
+          "agent_ref": "backend-architect",
+          "permission_mode": "write_paths",
+          "write_paths": ["artifacts/dev_plan.md"],
+          "input_files": ["${run.spec_path}"],
+          "output_file": "artifacts/dev_plan.md",
+          "prompt": "依据 ${run.spec_path} 输出模块与接口开发方案。"
         },
         "outputs": {
           "plan_path": { "from": "file", "path": "artifacts/dev_plan.md" }
@@ -180,125 +128,100 @@ Implemented
         "type": "agent",
         "depends_on": ["review_spec"],
         "with": {
-          "model_ref": "analyst_llm",
-          "system_prompt": "你是 QA 架构师，基于已通过评审的 Spec 编写黑盒契约测试用例与验收方案。",
-          "input_files": ["${steps.clarify_spec.outputs.spec_path}"],
-          "output_file": "artifacts/test_plan.md"
+          "agent_ref": "qa-architect",
+          "permission_mode": "write_paths",
+          "write_paths": ["artifacts/test_plan.md"],
+          "input_files": ["${run.spec_path}"],
+          "output_file": "artifacts/test_plan.md",
+          "prompt": "依据 ${run.spec_path} 输出黑盒测试用例方案。"
         },
         "outputs": {
           "plan_path": { "from": "file", "path": "artifacts/test_plan.md" }
         }
       },
       {
-        "key": "implement_code",
-        "name": "Harness 编写业务代码",
-        "type": "harness",
-        "depends_on": ["write_dev_plan"],
-        "timeout_sec": 900,
-        "retry": { "limit": 1, "interval_sec": 5 },
+        "key": "approve_plans",
+        "name": "人工方案审批",
+        "type": "approval",
+        "depends_on": ["write_dev_plan", "write_test_plan"],
         "with": {
-          "provider": "claude",
-          "fallback": [
-            { "provider": "codex" },
-            { "provider": "opencode" }
+          "message": "请审阅开发方案与测试方案，通过后开始自动编码。",
+          "review_files": [
+            "${steps.write_dev_plan.outputs.plan_path}",
+            "${steps.write_test_plan.outputs.plan_path}"
           ],
-          "model_ref": "hf_coder",
+          "on_reject_retry": {
+            "target_step_key": "write_dev_plan",
+            "max_retries": 3
+          }
+        }
+      },
+      {
+        "key": "implement_code",
+        "name": "编写业务代码",
+        "type": "agent",
+        "depends_on": ["approve_plans"],
+        "timeout_sec": 900,
+        "with": {
+          "agent_ref": "go-coder",
+          "permission_mode": "write_paths",
+          "write_paths": ["**/*.go", "!**/*_test.go", "dal/migrations/**"],
+          "fallback_cli_types": ["codex"],
           "input_files": [
-            "${steps.clarify_spec.outputs.spec_path}",
+            "${run.spec_path}",
             "${steps.write_dev_plan.outputs.plan_path}"
           ],
-          "write_paths": ["cmd/", "handler/", "service/", "dal/"],
-          "prompt": "严格依据 Spec 与开发方案实现业务代码并确保本地编译通过。"
+          "prompt": "严格按 Spec 与开发方案实现业务代码并确保编译通过。"
         },
         "outputs": {
-          "changed_files": { "from": "builtin", "path": "changed_files" }
+          "changed_files": { "from": "builtin", "path": "changed_files" },
+          "commit_sha": { "from": "builtin", "path": "commit_sha" }
         }
       },
       {
         "key": "implement_tests",
-        "name": "Harness 编写测试用例与测试代码",
-        "type": "harness",
-        "depends_on": ["write_test_plan"],
+        "name": "编写自动化测试",
+        "type": "agent",
+        "depends_on": ["implement_code"],
         "timeout_sec": 900,
-        "retry": { "limit": 1, "interval_sec": 5 },
         "with": {
-          "provider": "claude",
-          "fallback": [
-            { "provider": "codex" },
-            { "provider": "opencode" }
-          ],
-          "model_ref": "hf_coder",
+          "agent_ref": "qa-coder",
+          "permission_mode": "write_paths",
+          "write_paths": ["**/*_test.go", "conformance/**"],
           "input_files": [
-            "${steps.clarify_spec.outputs.spec_path}",
+            "${run.spec_path}",
             "${steps.write_test_plan.outputs.plan_path}"
           ],
-          "write_paths": ["conformance/", "tests/"],
-          "prompt": "严格依据 Spec 与测试方案编写自动化测试用例与静态 testdata。"
+          "prompt": "依据 Spec 与测试方案编写单测与黑盒契约测试。"
         },
         "outputs": {
           "test_files": { "from": "builtin", "path": "changed_files" }
         }
       },
       {
-        "key": "deploy_and_test",
-        "name": "部署并执行自动化测试",
+        "key": "verify",
+        "name": "静态检查与测试验证",
         "type": "command",
-        "depends_on": ["implement_code", "implement_tests"],
+        "depends_on": ["implement_tests"],
         "timeout_sec": 600,
         "with": {
-          "env": {
-            "DEPLOY_ENV": "${params.deploy_env}"
-          },
-          "cmd": "./scripts/deploy.sh \"$DEPLOY_ENV\" && ./scripts/run_tests.sh --report artifacts/test_report.json"
-        },
-        "outputs": {
-          "report_path": { "from": "file", "path": "artifacts/test_report.json" }
+          "cmd": "make check && make test"
         }
       }
-    ],
-    "outputs": {
-      "spec": "${steps.clarify_spec.outputs.spec_path}",
-      "dev_plan": "${steps.write_dev_plan.outputs.plan_path}",
-      "test_plan": "${steps.write_test_plan.outputs.plan_path}",
-      "test_report": "${steps.deploy_and_test.outputs.report_path}"
-    }
+    ]
   }
 }
 ```
-
-### 2. 需求对话与打回续聊交互样例
-
-1. 用户回复（`POST /api/v1/runs/101/steps/clarify_spec/messages`）：
-```json
-{ "content": "需要支持按项目维度查询历史测试报告，采用 cursor 分页。" }
-```
-2. 响应（AI 判定信息齐备，主动提议定稿）：
-```json
-{
-  "code": 0,
-  "message": "ok",
-  "request_id": "req-msg-03",
-  "data": {
-    "turn": 3,
-    "revision": 1,
-    "assistant_message": "需求边界和分页契约已清晰，我已整理好 Spec 草案，请确认是否定稿进入评审。",
-    "ready_to_complete": true,
-    "draft_spec": "# Spec: 测试报告查询..."
-  }
-}
-```
-3. 用户确认定稿（`POST /api/v1/runs/101/steps/clarify_spec/confirm`）：
-```json
-{}
-```
-4. 若 `review_spec` 返回 `approved: false`，`clarify_spec` 自动回到 `waiting_input`（`revision: 2`），保留既有历史对话并追加评审意见，用户继续通过步骤 1 续聊后再次定稿。
 
 ## Conformance
 - [ai_dev_workflow_test.go](../../conformance/spec003_ai_dev_workflow/ai_dev_workflow_test.go)
 
 ## Related Docs
+- RFCs:
+  - [RFC 001: Project 仓库抽象、Worker 目录安全边界与 Agent 跨节点解耦](../rfcs/001-project-and-agent-decoupling.md)
+  - [RFC 003: Workflow 三节点收敛、结构化事件流与 Git Worktree 交付闭环](../rfcs/003-workflow-simplification-and-git-delivery.md)
 - Related Specs:
-  - [001-workflow-api.md](001-workflow-api.md)
   - [002-workflow-execution.md](002-workflow-execution.md)
   - [004-agent-management.md](004-agent-management.md)
-  - [006-ai-assistant.md](006-ai-assistant.md)
+  - [005-skill-management.md](005-skill-management.md)
+  - [007-project-management.md](007-project-management.md)

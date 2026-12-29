@@ -17,7 +17,7 @@
 - 涉及跨多个领域/服务/组件边界（如 Server ↔ Worker 协议、异步队列、事件流）。
 - 引入新的状态机、并发锁/租约、持久化核心表或文件存储布局。
 - 存在多种可行设计方案，需要明确取舍理由（`Alternatives Considered`）。
-- 破坏性变更、高风险安全边界或复杂的线上灰度迁移方案。
+- 破坏性变更、高风险安全边界或跨版本数据/协议变更。
 
 **可以跳过 RFC 直接写 Spec 的场景**：
 - 单一资源的常规 CRUD 接口。
@@ -44,4 +44,7 @@ docs/rfcs/
 
 | 编号 | 标题 | 状态 | 关联 Spec |
 |---|---|---|---|
-| — | *（尚无 RFC，复制 [TEMPLATE.md](TEMPLATE.md) 创建 `001-<slug>.md`）* | — | — |
+| [001](001-project-and-agent-decoupling.md) | Project 仓库抽象、Worker 目录安全边界与 Agent 跨节点解耦 | Proposed | [001](../specs/001-workflow-api.md), [004](../specs/004-agent-management.md), [007](../specs/007-project-management.md) |
+| [002](002-cli-spec-assistant.md) | 基于 Worker CLI 的仓库级单实例 Spec 需求小助手 | Proposed | [005](../specs/005-skill-management.md), [006](../specs/006-ai-assistant.md), [007](../specs/007-project-management.md) |
+| [003](003-workflow-simplification-and-git-delivery.md) | Workflow 三节点收敛、结构化事件流与 Git Worktree 交付闭环 | Proposed | [002](../specs/002-workflow-execution.md), [003](../specs/003-ai-dev-workflow.md) |
+| [004](004-team-users-and-pagination.md) | 小团队轻量多用户体系与统一页码分页规范 | Proposed | [001](../specs/001-workflow-api.md), [002](../specs/002-workflow-execution.md), [006](../specs/006-ai-assistant.md) |
