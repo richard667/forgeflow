@@ -23,15 +23,12 @@ import (
 
 const chatFormatInstruction = "\n\nWhen you have gathered enough requirement details to propose finalizing the specification, respond with a JSON object: {\"assistant_message\": \"...\", \"ready_to_complete\": true, \"draft_spec\": \"# Spec ...\"}; otherwise reply normally or with ready_to_complete=false."
 
-// isCLIAgentChat 判断 chat 节点是否应派发给独立 CLI Agent（兼容 R02：旧版 37354f0 Run 快照同时带有 agent_ref 和已物化的 model_ref，应走 LLM 分支）。
+// isCLIAgentChat 判断 chat 节点是否应派发给独立 CLI Agent（Spec 003 B11/B12）。
 func isCLIAgentChat(cw *ir.ChatWith) bool {
 	if cw == nil {
 		return false
 	}
-	if cw.MaterializedAgent != nil {
-		return true
-	}
-	return strings.TrimSpace(cw.AgentRef) != "" && strings.TrimSpace(cw.ModelRef) == "" && strings.TrimSpace(cw.AssistantRef) == ""
+	return cw.MaterializedAgent != nil || strings.TrimSpace(cw.AgentRef) != ""
 }
 
 // mergeCancelContexts 合并 HTTP 请求上下文与 Run 控制器上下文，任一取消即立即传播取消信号（R07）。
@@ -778,7 +775,7 @@ func loadChatStepForInteraction(ctx context.Context, runID int64, stepKey string
 		return gen.WorkflowRun{}, gen.WorkflowStepRun{}, nil, nil, errcode.Conflict("step is not a chat step waiting for input")
 	}
 
-	def, err := ir.ParseDefinitionSnapshot(runRow.DefinitionSnapshot)
+	def, err := ir.ValidateDefinition(runRow.DefinitionSnapshot)
 	if err != nil {
 		return gen.WorkflowRun{}, gen.WorkflowStepRun{}, nil, nil, fmt.Errorf("parse run definition snapshot: %w", err)
 	}

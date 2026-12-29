@@ -258,7 +258,7 @@ func (s *workflowService) Update(ctx context.Context, in UpdateInput) (Workflow,
 		return Workflow{}, err
 	}
 	if in.Status == consts.WorkflowStatusActive {
-		if _, _, err := ResolveBindingsStrictFromDAL(ctx, in.WorkerID, in.Definition); err != nil {
+		if _, _, err := ResolveBindingsFromDAL(ctx, in.WorkerID, in.Definition); err != nil {
 			return Workflow{}, err
 		}
 	}

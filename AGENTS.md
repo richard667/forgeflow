@@ -9,7 +9,7 @@
 - **部署模式**：**单副本部署**（PostgreSQL 为唯一持久化存储，含 `SIGTERM` 优雅关闭与 `/healthz`、`/readyz` 探针，进程内限流，暂不引入 Redis/asynq；若演进为多副本须严格遵守下方多副本红线）。
 - **核心不变量**：
   1. **契约先行**：`docs/specs/` 不能落后于外部可观察行为（详见 [docs/specs/IMPLEMENTATION.md](docs/specs/IMPLEMENTATION.md)）。
-  2. **线上兼容优先**：已上线的 API 与 DB schema 灰度兼容优先于“删除未定义行为”（废弃须先在 spec 标记废弃，经灰度过渡期后再删除）。
+  2. **不保未定义兼容**：现有行为与 Spec 冲突时 Spec 赢；Spec 未定义的旧行为一律不为了兼容而保留，直接删除旧代码与旧测试，严禁暗中写 fallback 或兼容适配器（确需保留的过渡行为必须明文写入归属 Spec）。
   3. **单向依赖**：严格遵循 `handler -> service -> dal`。
 
 ## Document Map（文档路由）
@@ -153,7 +153,7 @@ HTTP 请求 → middleware → handler → service → dal (sqlc / squirrel + pg
 
 - **初期规模假设**：百级研发团队、千级 workflow 模板、日均万级流程执行实例。
 - **性能风险触发项**：列表分页查询（`workflows` 走 keyset cursor，`runs` 支持可选 `limit`）、Worker 长轮询唤醒与心跳频率、DB 连接池配置、大 JSONB `definition` / `definition_snapshot` 读写、SSE 并发连接。
-- **兼容性要求**：涉及持久化数据、API、Worker 协议或 YAML 配置变更，PR 须说明旧版本能否读取新数据、能否降级、以及灰度过渡期方案。
+- **兼容性说明**：参考 Dagu，Spec 未定义的旧行为直接删除、不兜底；若变更涉及持久化数据、API、Worker 协议或 YAML 配置，PR 的 `Compatibility` 段须如实说明：旧版本能否读取新数据、能否安全降级、不同版本的 Server 与 Worker 能否互通。
 
 ## Commit、PR 与 CI 门禁
 

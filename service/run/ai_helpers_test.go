@@ -105,23 +105,27 @@ func TestSnapshotAndSyncChangedFiles(t *testing.T) {
 	}
 }
 
-func TestIsCLIAgentChat_R02LegacySnapshotCompatibility(t *testing.T) {
-	// Legacy 37354f0 snapshot: agent_ref + materialized model_ref, no materialized_agent -> MUST use LLM branch
-	legacy := &ir.ChatWith{
-		AgentRef: "legacy-analyst",
-		ModelRef: "__agent_legacy-analyst",
+func TestIsCLIAgentChat(t *testing.T) {
+	assistantStep := &ir.ChatWith{
+		AssistantRef: "req-helper",
 	}
-	if isCLIAgentChat(legacy) {
-		t.Fatalf("expected legacy 37354f0 chat snapshot to use LLM branch, not CLI worker")
+	if isCLIAgentChat(assistantStep) {
+		t.Fatalf("expected assistant_ref chat step to use Server LLM branch")
 	}
 
-	// Modern CLI Agent snapshot with materialized_agent -> MUST use CLI worker branch
-	modern := &ir.ChatWith{
+	modelStep := &ir.ChatWith{
+		ModelRef: "analyst_llm",
+	}
+	if isCLIAgentChat(modelStep) {
+		t.Fatalf("expected model_ref chat step to use Server LLM branch")
+	}
+
+	cliStep := &ir.ChatWith{
 		AgentRef:          "mac-claude",
 		MaterializedAgent: &ir.MaterializedAgentProfile{Key: "mac-claude", CLIType: "claude"},
 	}
-	if !isCLIAgentChat(modern) {
-		t.Fatalf("expected modern CLI agent snapshot to use CLI worker branch")
+	if !isCLIAgentChat(cliStep) {
+		t.Fatalf("expected CLI agent_ref chat step to use CLI worker branch")
 	}
 }
 

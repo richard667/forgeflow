@@ -197,24 +197,8 @@ type HarnessWith struct {
 	MaterializedAgent *MaterializedAgentProfile `json:"materialized_agent,omitempty"`
 }
 
-// ValidateDefinition 对新创建或发布的 workflows.definition 执行完整严格静态定义、DAG、模型、路径与引用预检。
+// ValidateDefinition 对 workflows.definition 执行完整严格静态定义、DAG、模型、路径与引用预检。
 func ValidateDefinition(raw json.RawMessage) (*Definition, error) {
-	return validateDefinitionInternal(raw, true)
-}
-
-// ParseDefinitionSnapshot 用于运行期解析已落库的 definition_snapshot（R47/F17）：兼容历史版本已创建的下划线/旧式 step/output key。
-func ParseDefinitionSnapshot(raw json.RawMessage) (*Definition, error) {
-	return validateDefinitionInternal(raw, false)
-}
-
-func isValidKey(k string, strict bool) bool {
-	if strict {
-		return stepKeyPattern.MatchString(k)
-	}
-	return k != "" && !strings.ContainsAny(k, "/\\ \t\r\n")
-}
-
-func validateDefinitionInternal(raw json.RawMessage, strictKeys bool) (*Definition, error) {
 	if len(raw) == 0 {
 		return nil, errors.New("definition: must be a non-empty JSON object")
 	}
@@ -244,7 +228,7 @@ func validateDefinitionInternal(raw json.RawMessage, strictKeys bool) (*Definiti
 	if len(def.Steps) == 0 {
 		return nil, errors.New("definition.steps: must be a non-empty array")
 	}
-	if strictKeys && len(def.Steps) > MaxWorkflowSteps {
+	if len(def.Steps) > MaxWorkflowSteps {
 		return nil, fmt.Errorf("definition.steps: exceeds maximum allowed steps (%d)", MaxWorkflowSteps)
 	}
 
@@ -255,8 +239,7 @@ func validateDefinitionInternal(raw json.RawMessage, strictKeys bool) (*Definiti
 		if strings.TrimSpace(s.Key) == "" {
 			return nil, fmt.Errorf("%s.key: is required", prefix)
 		}
-		// R30/R47: 发布期执行严格 key 语法，运行期解析历史快照兼容旧式非空无路径分隔键。
-		if !isValidKey(s.Key, strictKeys) {
+		if !stepKeyPattern.MatchString(s.Key) {
 			return nil, fmt.Errorf("%s.key: invalid step key %q (must match ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$)", prefix, s.Key)
 		}
 		if _, dup := def.StepMap[s.Key]; dup {
@@ -317,7 +300,7 @@ func validateDefinitionInternal(raw json.RawMessage, strictKeys bool) (*Definiti
 	}
 
 	// 校验步骤 with 内与顶层 outputs 中的 ${steps.<step_key>.outputs.<k>} 引用。
-	if err := validateStepReferences(&def, strictKeys); err != nil {
+	if err := validateStepReferences(&def); err != nil {
 		return nil, err
 	}
 
@@ -720,7 +703,7 @@ func pathsOverlap(a, b string) bool {
 	return strings.HasPrefix(na+"/", nb+"/") || strings.HasPrefix(nb+"/", na+"/")
 }
 
-func validateStepReferences(def *Definition, strictKeys bool) error {
+func validateStepReferences(def *Definition) error {
 	for i := range def.Steps {
 		s := &def.Steps[i]
 		var withVal any
@@ -731,9 +714,8 @@ func validateStepReferences(def *Definition, strictKeys bool) error {
 		}
 		var refs []string
 		collectStrings(withVal, &refs)
-		// R31/R47: 检查步骤 outputs 路径中的模板引用，发布期严格校验 output key。
 		for outKey, outSpec := range s.Outputs {
-			if !isValidKey(outKey, strictKeys) {
+			if !stepKeyPattern.MatchString(outKey) {
 				return fmt.Errorf("definition.steps[%d].outputs.%s: invalid output key", i, outKey)
 			}
 			if outSpec.Path != "" {
@@ -1062,33 +1044,13 @@ func PathMatchesWriteWhitelist(relFile string, writePaths []string) bool {
 	return false
 }
 
-// ResolveWorkflowBindings 校验工作流中的 with.agent_ref（独立 CLI Agent）与 with.assistant_ref（AI 小助手），
+// ResolveWorkflowBindings 严格校验工作流中的 with.agent_ref（独立 CLI Agent）与 with.assistant_ref（AI 小助手），
 // 检查目标 Worker 兼容性，并将非敏感配置物化锁定进 Run 定义快照（Spec 003 B11）。
 func ResolveWorkflowBindings(
 	raw json.RawMessage,
 	boundWorker *BoundWorkerMeta,
 	lookupAgent func(key string) (*MaterializedAgentProfile, error),
 	lookupAssistant func(key string) (*ResolvedAssistantMeta, error),
-) (json.RawMessage, *Definition, error) {
-	return resolveWorkflowBindings(raw, boundWorker, lookupAgent, lookupAssistant, true)
-}
-
-// ResolveWorkflowBindingsStrict 在新发布或更新模板时严格解析引用（R02：禁止不存在的 CLI agent_ref 静默回退到同名助手）。
-func ResolveWorkflowBindingsStrict(
-	raw json.RawMessage,
-	boundWorker *BoundWorkerMeta,
-	lookupAgent func(key string) (*MaterializedAgentProfile, error),
-	lookupAssistant func(key string) (*ResolvedAssistantMeta, error),
-) (json.RawMessage, *Definition, error) {
-	return resolveWorkflowBindings(raw, boundWorker, lookupAgent, lookupAssistant, false)
-}
-
-func resolveWorkflowBindings(
-	raw json.RawMessage,
-	boundWorker *BoundWorkerMeta,
-	lookupAgent func(key string) (*MaterializedAgentProfile, error),
-	lookupAssistant func(key string) (*ResolvedAssistantMeta, error),
-	allowLegacyFallback bool,
 ) (json.RawMessage, *Definition, error) {
 	def, err := ValidateDefinition(raw)
 	if err != nil {
@@ -1137,15 +1099,6 @@ func resolveWorkflowBindings(
 				var lErr error
 				prof, lErr = lookupAgent(agentRef)
 				if lErr != nil {
-					// R02 兼容升级：仅对历史已激活模板触发期保留 agent_ref -> assistant_ref 兼容回退，新发布模板严格校验。
-					if allowLegacyFallback && boundWorker == nil && (s.Type == consts.StepTypeChat || s.Type == consts.StepTypeAgent) && lookupAssistant != nil {
-						if meta, aErr := lookupAssistant(agentRef); aErr == nil && meta != nil {
-							assistantCache[agentRef] = meta
-							delete(withMap, "agent_ref")
-							withMap["assistant_ref"] = agentRef
-							continue
-						}
-					}
 					return nil, nil, fmt.Errorf("definition.steps[%d].with.agent_ref: %w", i, lErr)
 				}
 				agentCache[agentRef] = prof

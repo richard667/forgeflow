@@ -188,7 +188,7 @@ func TestRenderTemplateAndExtractJSONPath(t *testing.T) {
 	}
 }
 
-func TestResolveWorkflowBindings_R02LegacyAgentRefFallbackToAssistant(t *testing.T) {
+func TestResolveWorkflowBindings_RejectsUnknownAgentRefWithoutAssistantFallback(t *testing.T) {
 	raw := []byte(`{
 		"schema_version": "v1",
 		"steps": [
@@ -197,48 +197,15 @@ func TestResolveWorkflowBindings_R02LegacyAgentRefFallbackToAssistant(t *testing
 				"name": "Clarify",
 				"type": "chat",
 				"with": {
-					"agent_ref": "legacy-analyst",
+					"agent_ref": "missing-cli-agent",
 					"output_file": "artifacts/spec.md"
 				}
 			}
 		]
 	}`)
 
-	resolvedRaw, def, err := ResolveWorkflowBindings(
-		raw,
-		nil,
-		func(key string) (*MaterializedAgentProfile, error) {
-			return nil, os.ErrNotExist
-		},
-		func(key string) (*ResolvedAssistantMeta, error) {
-			if key == "legacy-analyst" {
-				return &ResolvedAssistantMeta{
-					Key:          "legacy-analyst",
-					Name:         "Legacy Analyst",
-					SystemPrompt: "Legacy system prompt",
-				}, nil
-			}
-			return nil, os.ErrNotExist
-		},
-	)
-	if err != nil {
-		t.Fatalf("expected legacy agent_ref fallback to assistant, got err: %v", err)
-	}
-	if len(def.Steps) != 1 || def.Steps[0].ChatWith == nil {
-		t.Fatalf("unexpected resolved def: %+v", def)
-	}
-	if def.Steps[0].ChatWith.AssistantRef != "legacy-analyst" || def.Steps[0].ChatWith.AgentRef != "" {
-		t.Fatalf("expected agent_ref rewritten to assistant_ref, got %+v raw=%s", def.Steps[0].ChatWith, string(resolvedRaw))
-	}
-	if def.Steps[0].ChatWith.SystemPrompt != "" {
-		t.Fatalf("expected with.system_prompt not duplicated when assistant frozen, got %q", def.Steps[0].ChatWith.SystemPrompt)
-	}
-	if def.Assistants["legacy-analyst"].SystemPrompt != "Legacy system prompt" {
-		t.Fatalf("expected legacy system prompt frozen in def.Assistants, got %+v", def.Assistants["legacy-analyst"])
-	}
-
-	// R02: 严格模式（新模板发布上线）禁止不存在的 CLI agent_ref 静默回退到同名助手。
-	if _, _, strictErr := ResolveWorkflowBindingsStrict(
+	// Spec 003 B11: 不存在的 CLI agent_ref 必须直接报错，严禁静默回退到同名 AI 小助手。
+	if _, _, err := ResolveWorkflowBindings(
 		raw,
 		nil,
 		func(key string) (*MaterializedAgentProfile, error) {
@@ -247,8 +214,8 @@ func TestResolveWorkflowBindings_R02LegacyAgentRefFallbackToAssistant(t *testing
 		func(key string) (*ResolvedAssistantMeta, error) {
 			return &ResolvedAssistantMeta{Key: key, Name: "Same Name Assistant"}, nil
 		},
-	); strictErr == nil {
-		t.Fatalf("[R02] expected ResolveWorkflowBindingsStrict to reject missing CLI agent_ref even when assistant shares key")
+	); err == nil {
+		t.Fatalf("expected ResolveWorkflowBindings to reject missing CLI agent_ref even when assistant shares key")
 	}
 }
 
@@ -327,38 +294,6 @@ func TestResolveWorkspacePath_F02RejectsSymlinkEscape(t *testing.T) {
 	}
 	if _, _, err := ResolveWorkspaceWritePath(ws, "inside_link.txt"); err == nil {
 		t.Fatalf("[F02] expected ResolveWorkspaceWritePath to reject writing through symlink")
-	}
-}
-
-func TestParseDefinitionSnapshot_R47AllowsLegacyKeysWhileStrictRejects(t *testing.T) {
-	legacyRaw := json.RawMessage(`{
-		"schema_version": "v1",
-		"models": {"m1": {"provider": "openai_compatible", "model": "gpt-4o-mini", "api_key_env": "KEY"}},
-		"steps": [
-			{
-				"key": "_ask",
-				"name": "Legacy Underscore Step",
-				"type": "chat",
-				"with": {"model_ref": "m1", "system_prompt": "hi", "output_file": "artifacts/spec.md"},
-				"outputs": {"_spec": {"from": "file", "path": "artifacts/spec.md"}}
-			}
-		]
-	}`)
-	if _, err := ValidateDefinition(legacyRaw); err == nil {
-		t.Fatalf("[R30] strict ValidateDefinition must reject leading underscore key '_ask'")
-	}
-	def, err := ParseDefinitionSnapshot(legacyRaw)
-	if err != nil {
-		t.Fatalf("[R47] ParseDefinitionSnapshot must accept historical '_ask' key, got err: %v", err)
-	}
-	if def.StepMap["_ask"] == nil {
-		t.Fatalf("[R47] expected _ask in parsed StepMap")
-	}
-
-	// Ensure normal keys containing 't', 'r', 'n' (like prep / turn / review_spec) also parse cleanly
-	normalRaw := json.RawMessage(`{"schema_version":"v1","steps":[{"key":"prep_turn","name":"Prep","type":"command","with":{"cmd":"echo ok"}}]}`)
-	if _, err := ParseDefinitionSnapshot(normalRaw); err != nil {
-		t.Fatalf("[R47] ParseDefinitionSnapshot must accept keys with t/r/n, got err: %v", err)
 	}
 }
 

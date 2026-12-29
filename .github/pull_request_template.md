@@ -28,8 +28,8 @@
 
 ## Compatibility
 （涉及持久化数据、API、CLI、YAML/配置时必填）
-- 旧版本能否读取新数据 / 能否安全降级
-- 线上灰度过渡期兼容方案（废弃字段须先在 Spec 标记废弃）
+- 旧版本能否读取新数据 / 是否需要迁移 / 能否安全降级
+- 跨版本组件（如 Server 与 Worker）能否互通（Spec 未定义的旧行为直接删除不兜底）
 
 ## Review guide
 （diff > 300 行，或改动状态机转移、跨组件流程、锁/租约/事件顺序时必填）
@@ -51,5 +51,6 @@
 - [ ] 遵循 [AGENTS.md](../AGENTS.md) 的分层与编码红线（`handler -> service -> dal`、错误只 wrap 边界打日志、无裸 `go func()`）
 - [ ] 涉及外部可观察行为（含 Bug Fix / Review 收紧的边界）已先更新 `docs/specs/`，未仅挂旧 `B*/E*` 编号绕过更新
 - [ ] 对应 `conformance/` 黑盒测试与静态 `testdata/` 已同步补充并通过
+- [ ] 被替换/移除的旧代码与旧测试已直接删除，未留 Spec 外的隐式兼容兜底
 - [ ] 生成物（`dal/gen/`、`docs/specs/README.md`）已通过 `make gen` 刷新，无手改
 - [ ] 本地已通过 `make fmt && make check && make test`

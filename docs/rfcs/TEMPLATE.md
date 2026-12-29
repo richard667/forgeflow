@@ -72,7 +72,7 @@ flowchart LR
 
 ## Compatibility & Rollout
 
-<!-- 对存量数据、已上线 API、DB migration、旧版客户端/Worker 的兼容性；灰度发布与回滚是否安全。 -->
+<!-- 如实说明影响与取舍：存量数据/旧版本能否读取新数据、是否需要一次性迁移、降级是否安全、跨版本组件（如 Server/Worker）能否互通；不保留 Spec 未定义的隐式兼容兜底。 -->
 
 ## Security
 

@@ -895,7 +895,7 @@ func (s *runService) ApproveStep(ctx context.Context, runID int64, stepKey strin
 	}
 	rawApprovalBytes, _ := json.Marshal(rawApprovalMap)
 	outMap := rawApprovalMap
-	if def, dErr := ir.ParseDefinitionSnapshot(runRow.DefinitionSnapshot); dErr == nil {
+	if def, dErr := ir.ValidateDefinition(runRow.DefinitionSnapshot); dErr == nil {
 		if stepDef, ok := def.StepMap[stepKey]; ok && len(stepDef.Outputs) > 0 {
 			extracted, _, exErr := extractStepOutputs(stepDef, runRow.WorkspaceDir, decodeJSONMap(runRow.Params), loadStepOutputsMap(ctx, runID), string(rawApprovalBytes), rawApprovalMap)
 			if exErr != nil {
@@ -1092,7 +1092,7 @@ func (s *runService) dispatch(runID int64) {
 		return
 	}
 
-	def, err := ir.ParseDefinitionSnapshot(runRow.DefinitionSnapshot)
+	def, err := ir.ValidateDefinition(runRow.DefinitionSnapshot)
 	if err != nil {
 		msg := "invalid definition snapshot: " + err.Error()
 		now := time.Now().UTC()
