@@ -31,11 +31,12 @@ func RegisterRoutes(r gin.IRouter) {
 	r.GET("/api/v1/workers/:id/tasks/:task_id/status", GetTaskStatus)
 	r.POST("/api/v1/workers/:id/tasks/:task_id/complete", CompleteTask)
 
-	// 管理端端点（需用户 Bearer JWT）
-	admin := r.Group("/api/v1/workers", middleware.Authn())
+	// 管理端端点（读接口任意成员可访问，运维写接口仅 admin 可访问 — Spec 004 B1/B4/E4）
+	authed := r.Group("/api/v1/workers", middleware.Authn())
+	authed.GET("", List)
+	authed.GET("/:id", GetByID)
+	admin := authed.Group("", middleware.RequireAdmin())
 	admin.POST("/enroll-tokens", CreateEnrollToken)
-	admin.GET("", List)
-	admin.GET("/:id", GetByID)
 	admin.POST("/:id/revoke", Revoke)
 	admin.DELETE("/:id", Delete)
 }

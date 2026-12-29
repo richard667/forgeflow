@@ -1,5 +1,5 @@
 import { Pencil, Play, Plus, RefreshCw, Search, Sparkles } from 'lucide-react'
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { api, ApiError } from '../api/client'
 import { Pagination } from '../components/Pagination'
@@ -10,6 +10,7 @@ import { AI_DEV_WORKFLOW_TEMPLATE } from '../utils/graph'
 export function WorkflowListPage() {
   const navigate = useNavigate()
   const [items, setItems] = useState<WorkflowDTO[]>([])
+  const [total, setTotal] = useState(0)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [statusFilter, setStatusFilter] = useState('')
@@ -28,32 +29,26 @@ export function WorkflowListPage() {
     setLoading(true)
     setError('')
     try {
-      const list = await api.listAllWorkflows()
-      setItems(list)
+      const res = await api.listWorkflows({
+        status: statusFilter || undefined,
+        keyword: keyword.trim() || undefined,
+        page: pageNumber,
+        page_size: pageSize,
+      })
+      setItems(res.items || [])
+      setTotal(res.total || 0)
     } catch (err) {
       setError(err instanceof ApiError ? err.message : '加载工作流失败')
     } finally {
       setLoading(false)
     }
-  }, [])
+  }, [statusFilter, keyword, pageNumber, pageSize])
 
   useEffect(() => {
     void load()
   }, [load])
 
-  const filtered = useMemo(() => {
-    const kw = keyword.trim().toLowerCase()
-    return items.filter((wf) => {
-      if (statusFilter && wf.status !== statusFilter) return false
-      if (kw && !wf.name.toLowerCase().includes(kw) && !wf.key.toLowerCase().includes(kw)) return false
-      return true
-    })
-  }, [items, statusFilter, keyword])
-
-  const paged = useMemo(() => {
-    const start = (pageNumber - 1) * pageSize
-    return filtered.slice(start, start + pageSize)
-  }, [filtered, pageNumber, pageSize])
+  const paged = items
 
   const openCreateModal = (aiPreset: boolean) => {
     setUseAITemplate(aiPreset)
@@ -230,11 +225,14 @@ export function WorkflowListPage() {
         </table>
 
         <Pagination
-          total={filtered.length}
+          total={total}
           pageNumber={pageNumber}
           pageSize={pageSize}
           onPageChange={setPageNumber}
-          onPageSizeChange={setPageSize}
+          onPageSizeChange={(nextSize) => {
+            setPageSize(nextSize)
+            setPageNumber(1)
+          }}
         />
       </div>
 

@@ -106,12 +106,15 @@ type DatabaseConfig struct {
 	MaxConns int32  `yaml:"max_conns"`
 }
 
-// AuthConfig 定义 JWT 鉴权与登录账号配置。
+// AuthConfig 定义 JWT 鉴权、初始管理员种子账号与登录限流配置（RFC 004 / Spec 001）。
 type AuthConfig struct {
-	JWTSecret   string            `yaml:"jwt_secret"`
-	JWTIssuer   string            `yaml:"jwt_issuer"`
-	JWTTTLHours int               `yaml:"jwt_ttl_hours"`
-	Users       map[string]string `yaml:"users"`
+	JWTSecret           string  `yaml:"jwt_secret"`
+	JWTIssuer           string  `yaml:"jwt_issuer"`
+	JWTTTLHours         int     `yaml:"jwt_ttl_hours"`
+	AdminUsername       string  `yaml:"admin_username"`
+	AdminPassword       string  `yaml:"admin_password"`
+	LoginRateLimitRPS   float64 `yaml:"login_rate_limit_rps"`
+	LoginRateLimitBurst int     `yaml:"login_rate_limit_burst"`
 }
 
 // ReadTimeout 返回 HTTP 读超时。
@@ -195,6 +198,11 @@ func load(path string) (*Config, error) {
 	if c.Env == "prod" && c.Crypto.MasterKey == "" {
 		return nil, fmt.Errorf("crypto.master_key (or FORGEFLOW_MASTER_KEY) is required in prod env")
 	}
+	if c.Env == "prod" {
+		if pwLen := len(c.Auth.AdminPassword); pwLen < 8 || pwLen > 72 {
+			return nil, fmt.Errorf("auth.admin_password (or FORGEFLOW_ADMIN_PASSWORD) must be 8-72 UTF-8 bytes in prod env")
+		}
+	}
 	return &c, nil
 }
 
@@ -211,11 +219,11 @@ func applyEnvOverrides(c *Config) {
 	if v := os.Getenv("FORGEFLOW_JWT_SECRET"); v != "" {
 		c.Auth.JWTSecret = v
 	}
-	if u, p := os.Getenv("FORGEFLOW_ADMIN_USER"), os.Getenv("FORGEFLOW_ADMIN_PASSWORD"); u != "" && p != "" {
-		if c.Auth.Users == nil {
-			c.Auth.Users = make(map[string]string)
-		}
-		c.Auth.Users[u] = p
+	if u := strings.TrimSpace(os.Getenv("FORGEFLOW_ADMIN_USER")); u != "" {
+		c.Auth.AdminUsername = strings.ToLower(u)
+	}
+	if p := os.Getenv("FORGEFLOW_ADMIN_PASSWORD"); p != "" {
+		c.Auth.AdminPassword = p
 	}
 	if v := os.Getenv("FORGEFLOW_MASTER_KEY"); v != "" {
 		c.Crypto.MasterKey = v
@@ -265,10 +273,19 @@ func applyDefaults(c *Config) {
 	if c.Auth.JWTTTLHours <= 0 {
 		c.Auth.JWTTTLHours = 24
 	}
-	if len(c.Auth.Users) == 0 && c.Env != "prod" {
-		c.Auth.Users = map[string]string{
-			"admin": "admin123",
-		}
+	if c.Auth.AdminUsername == "" {
+		c.Auth.AdminUsername = "admin"
+	} else {
+		c.Auth.AdminUsername = strings.ToLower(strings.TrimSpace(c.Auth.AdminUsername))
+	}
+	if c.Auth.AdminPassword == "" && c.Env != "prod" {
+		c.Auth.AdminPassword = "admin123"
+	}
+	if c.Auth.LoginRateLimitRPS <= 0 {
+		c.Auth.LoginRateLimitRPS = 5
+	}
+	if c.Auth.LoginRateLimitBurst <= 0 {
+		c.Auth.LoginRateLimitBurst = 10
 	}
 	if c.Crypto.MasterKey == "" && c.Env != "prod" && c.Auth.JWTSecret != "" {
 		// 非生产环境通过域分离 KDF 派生独立主密钥（不再直接复用原始 JWT Secret），并在启动期输出告警；生产环境强制要求独立配置 FORGEFLOW_MASTER_KEY。

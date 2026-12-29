@@ -2,57 +2,57 @@ package middleware
 
 import (
 	"context"
-	"crypto/subtle"
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/jackc/pgx/v5"
 	"github.com/richard667/forgeflow/config"
+	"github.com/richard667/forgeflow/consts"
 	"github.com/richard667/forgeflow/consts/common"
 	"github.com/richard667/forgeflow/consts/errcode"
+	"github.com/richard667/forgeflow/dal"
 	"github.com/richard667/forgeflow/logger"
 	"go.uber.org/zap"
 )
 
 type authCtxKey string
 
-const userIDKey authCtxKey = "auth_user_id"
+const authUserKey authCtxKey = "auth_user"
 
-// Claims 定义 JWT 标准载荷。
+// AuthUser 表示从数据库实时校验后注入请求上下文的已认证用户信息（权限判定一律以此处的实时 Role 为准）。
+type AuthUser struct {
+	ID          int64
+	Username    string
+	DisplayName string
+	Role        string
+}
+
+// Claims 定义 JWT 标准载荷（RFC 004 / Spec 001 B7/E2：强制 HS256、iss、exp、sub 与 ver）。
 type Claims struct {
-	UserID string `json:"uid"`
+	Username     string `json:"username"`
+	TokenVersion int64  `json:"ver"`
 	jwt.RegisteredClaims
 }
 
-// VerifyCredentials 校验登录用户名与密码是否匹配服务端配置（常量时间比对防时序攻击）。
-func VerifyCredentials(username, password string) bool {
-	u := strings.TrimSpace(username)
-	if u == "" || password == "" {
-		return false
-	}
-	expected, ok := config.Get().Auth.Users[u]
-	if !ok || expected == "" {
-		return false
-	}
-	return subtle.ConstantTimeCompare([]byte(password), []byte(expected)) == 1
-}
-
-// GenerateToken 签发 HS256 JWT，供登录接口与测试使用。
-func GenerateToken(userID string) (string, error) {
-	if strings.TrimSpace(userID) == "" {
-		return "", errors.New("authn: userID must not be empty")
+// GenerateToken 为已认证用户签发 HS256 Bearer JWT。
+func GenerateToken(u AuthUser, tokenVersion int64) (string, error) {
+	if u.ID <= 0 || strings.TrimSpace(u.Username) == "" || tokenVersion <= 0 {
+		return "", errors.New("authn: invalid user or token_version")
 	}
 	authCfg := config.Get().Auth
 	now := time.Now()
 	claims := Claims{
-		UserID: userID,
+		Username:     u.Username,
+		TokenVersion: tokenVersion,
 		RegisteredClaims: jwt.RegisteredClaims{
 			Issuer:    authCfg.JWTIssuer,
-			Subject:   userID,
+			Subject:   strconv.FormatInt(u.ID, 10),
 			IssuedAt:  jwt.NewNumericDate(now),
 			ExpiresAt: jwt.NewNumericDate(now.Add(time.Duration(authCfg.JWTTTLHours) * time.Hour)),
 		},
@@ -65,8 +65,8 @@ func GenerateToken(userID string) (string, error) {
 	return signed, nil
 }
 
-// ParseToken 解析并校验 Bearer JWT（R40：严格限定 HS256 算法并强制要求 exp 声明）。
-func ParseToken(tokenStr string) (*Claims, error) {
+// ParseToken 解析并校验 Bearer JWT（严格限定 HS256、iss、exp、正整数 sub 与正整数 ver）。
+func ParseToken(tokenStr string) (*Claims, int64, error) {
 	authCfg := config.Get().Auth
 	claims := &Claims{}
 	parsed, err := jwt.ParseWithClaims(
@@ -83,47 +83,119 @@ func ParseToken(tokenStr string) (*Claims, error) {
 		jwt.WithExpirationRequired(),
 	)
 	if err != nil {
-		return nil, fmt.Errorf("authn: parse jwt: %w", err)
+		return nil, 0, fmt.Errorf("authn: parse jwt: %w", err)
 	}
-	if !parsed.Valid || claims.UserID == "" {
-		return nil, errors.New("authn: invalid jwt claims")
+	if !parsed.Valid || claims.TokenVersion <= 0 {
+		return nil, 0, errors.New("authn: invalid jwt claims")
 	}
-	return claims, nil
+	uid, err := strconv.ParseInt(strings.TrimSpace(claims.Subject), 10, 64)
+	if err != nil || uid <= 0 {
+		return nil, 0, errors.New("authn: invalid jwt subject")
+	}
+	return claims, uid, nil
 }
 
-// UserIDFromContext 从上下文读取已认证的用户标识。
-func UserIDFromContext(ctx context.Context) string {
+// AuthUserFromContext 从上下文读取完整已认证用户信息。
+func AuthUserFromContext(ctx context.Context) (AuthUser, bool) {
 	if ctx == nil {
-		return ""
+		return AuthUser{}, false
 	}
-	if v, ok := ctx.Value(userIDKey).(string); ok {
-		return v
+	u, ok := ctx.Value(authUserKey).(AuthUser)
+	return u, ok && u.ID > 0
+}
+
+// UserIDFromContext 从上下文读取已认证的用户名（供现有触发人/创建人记录复用）。
+func UserIDFromContext(ctx context.Context) string {
+	if u, ok := AuthUserFromContext(ctx); ok {
+		return u.Username
 	}
 	return ""
 }
 
-// Authn 返回 Bearer JWT 认证中间件。认证相关实现全部收敛在本文件。
+// AuthUserIDFromContext 从上下文读取已认证用户的数值主键指针（用于外键归属记录）。
+func AuthUserIDFromContext(ctx context.Context) *int64 {
+	if u, ok := AuthUserFromContext(ctx); ok {
+		id := u.ID
+		return &id
+	}
+	return nil
+}
+
+// Authn 返回 Bearer JWT 认证中间件：验签后实时查库核验用户存在、未禁用且 token_version 一致，并注入数据库实时 Role。
 func Authn() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		reqID := logger.RequestIDFromContext(c.Request.Context())
+		ctx := c.Request.Context()
+		reqID := logger.RequestIDFromContext(ctx)
 		raw := strings.TrimSpace(c.GetHeader("Authorization"))
 		const prefix = "Bearer "
 		if !strings.HasPrefix(raw, prefix) {
-			logger.Warn(c.Request.Context(), "missing bearer token", zap.String("path", c.Request.URL.Path))
+			logger.Warn(ctx, "missing bearer token", zap.String("path", c.Request.URL.Path))
 			c.AbortWithStatusJSON(http.StatusUnauthorized, common.Fail(reqID, errcode.CodeUnauthorized, "unauthorized"))
 			return
 		}
 
 		tokenStr := strings.TrimSpace(strings.TrimPrefix(raw, prefix))
-		claims, err := ParseToken(tokenStr)
+		claims, uid, err := ParseToken(tokenStr)
 		if err != nil {
-			logger.Warn(c.Request.Context(), "invalid bearer token", zap.String("path", c.Request.URL.Path))
+			logger.Warn(ctx, "invalid bearer token", zap.String("path", c.Request.URL.Path))
 			c.AbortWithStatusJSON(http.StatusUnauthorized, common.Fail(reqID, errcode.CodeUnauthorized, "unauthorized"))
 			return
 		}
 
-		ctx := context.WithValue(c.Request.Context(), userIDKey, claims.UserID)
-		c.Request = c.Request.WithContext(ctx)
+		q := dal.Get()
+		if q == nil {
+			c.AbortWithStatusJSON(http.StatusServiceUnavailable, common.Fail(reqID, errcode.CodeServiceUnavailable, "database not ready"))
+			return
+		}
+		userRow, dbErr := q.GetUserByID(ctx, uid)
+		if dbErr != nil {
+			if errors.Is(dbErr, pgx.ErrNoRows) {
+				c.AbortWithStatusJSON(http.StatusUnauthorized, common.Fail(reqID, errcode.CodeUnauthorized, "unauthorized"))
+				return
+			}
+			logger.Error(ctx, "authn lookup user failed", zap.Error(dbErr))
+			c.AbortWithStatusJSON(http.StatusServiceUnavailable, common.Fail(reqID, errcode.CodeServiceUnavailable, "database unavailable"))
+			return
+		}
+		if userRow.Disabled || userRow.TokenVersion != claims.TokenVersion {
+			logger.Warn(ctx, "revoked or disabled bearer token",
+				zap.Int64("user_id", uid),
+				zap.Bool("disabled", userRow.Disabled),
+			)
+			c.AbortWithStatusJSON(http.StatusUnauthorized, common.Fail(reqID, errcode.CodeUnauthorized, "unauthorized"))
+			return
+		}
+
+		nextCtx := context.WithValue(ctx, authUserKey, AuthUser{
+			ID:          userRow.ID,
+			Username:    userRow.Username,
+			DisplayName: userRow.DisplayName,
+			Role:        userRow.Role,
+		})
+		c.Request = c.Request.WithContext(nextCtx)
+		c.Next()
+	}
+}
+
+// RequireAdmin 限制仅数据库实时角色为 admin 的用户可访问（普通 member 返回 403/100403）。
+func RequireAdmin() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		ctx := c.Request.Context()
+		reqID := logger.RequestIDFromContext(ctx)
+		u, ok := AuthUserFromContext(ctx)
+		if !ok {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, common.Fail(reqID, errcode.CodeUnauthorized, "unauthorized"))
+			return
+		}
+		if u.Role != consts.UserRoleAdmin {
+			logger.Warn(ctx, "admin permission required",
+				zap.String("username", u.Username),
+				zap.String("role", u.Role),
+				zap.String("path", c.Request.URL.Path),
+			)
+			c.AbortWithStatusJSON(http.StatusForbidden, common.Fail(reqID, errcode.CodeForbidden, "admin permission required"))
+			return
+		}
 		c.Next()
 	}
 }

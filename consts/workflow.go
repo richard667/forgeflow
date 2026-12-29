@@ -193,3 +193,21 @@ func ParseTriggerType(raw string) (TriggerType, error) {
 		return 0, fmt.Errorf("invalid trigger_type: %q", raw)
 	}
 }
+
+// UserRole 定义团队成员角色常量（RFC 004 / Spec 001）。
+const (
+	UserRoleAdmin  = "admin"
+	UserRoleMember = "member"
+)
+
+// ParseUserRole 解析并校验成员角色（空串默认 member）。
+func ParseUserRole(raw string) (string, error) {
+	switch raw {
+	case "", UserRoleMember:
+		return UserRoleMember, nil
+	case UserRoleAdmin:
+		return UserRoleAdmin, nil
+	default:
+		return "", fmt.Errorf("invalid user role: %q", raw)
+	}
+}

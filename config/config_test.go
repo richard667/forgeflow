@@ -24,12 +24,22 @@ auth:
 	t.Setenv("FORGEFLOW_MASTER_KEY", "")
 	t.Setenv("FORGEFLOW_JWT_SECRET", "")
 	t.Setenv("FORGEFLOW_DB_DSN", "")
+	t.Setenv("FORGEFLOW_ADMIN_PASSWORD", "")
 
 	if _, err := load(cfgPath); err == nil || !strings.Contains(err.Error(), "FORGEFLOW_MASTER_KEY") {
 		t.Fatalf("[F11] expected prod config without master_key to fail, got %v", err)
 	}
 
 	t.Setenv("FORGEFLOW_MASTER_KEY", "independent-prod-master-key")
+	// RFC 004 G1 / Spec 001 B7: prod 环境缺少或弱 FORGEFLOW_ADMIN_PASSWORD 必须拒绝启动
+	if _, err := load(cfgPath); err == nil || !strings.Contains(err.Error(), "FORGEFLOW_ADMIN_PASSWORD") {
+		t.Fatalf("[RFC004] expected prod config without strong admin_password to fail, got %v", err)
+	}
+	t.Setenv("FORGEFLOW_ADMIN_PASSWORD", "short")
+	if _, err := load(cfgPath); err == nil || !strings.Contains(err.Error(), "FORGEFLOW_ADMIN_PASSWORD") {
+		t.Fatalf("[RFC004] expected prod config with short admin_password to fail, got %v", err)
+	}
+	t.Setenv("FORGEFLOW_ADMIN_PASSWORD", "ProdStrongPass123!")
 	c, err := load(cfgPath)
 	if err != nil {
 		t.Fatalf("[F11] expected prod config with FORGEFLOW_MASTER_KEY to succeed, got %v", err)

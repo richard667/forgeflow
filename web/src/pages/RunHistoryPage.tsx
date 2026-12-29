@@ -1,5 +1,5 @@
 import { ExternalLink, RefreshCw, Search } from 'lucide-react'
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { api, ApiError } from '../api/client'
 import { Pagination } from '../components/Pagination'
@@ -9,6 +9,7 @@ import type { RunSummary } from '../types/workflow'
 export function RunHistoryPage() {
   const navigate = useNavigate()
   const [runs, setRuns] = useState<RunSummary[]>([])
+  const [total, setTotal] = useState(0)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
 
@@ -21,41 +22,26 @@ export function RunHistoryPage() {
     setLoading(true)
     setError('')
     try {
-      // 全量拉取运行历史，由前端按 pageSize 与 pageNumber 做本地分页
-      const res = await api.listAllRuns()
+      const res = await api.listRuns({
+        status: statusFilter || undefined,
+        keyword: keyword.trim() || undefined,
+        page: pageNumber,
+        page_size: pageSize,
+      })
       setRuns(res.items || [])
+      setTotal(res.total || 0)
     } catch (err) {
       setError(err instanceof ApiError ? err.message : '加载运行历史失败')
     } finally {
       setLoading(false)
     }
-  }, [])
+  }, [statusFilter, keyword, pageNumber, pageSize])
 
   useEffect(() => {
     void load()
   }, [load])
 
-  const filtered = useMemo(() => {
-    const kw = keyword.trim().toLowerCase()
-    return runs.filter((r) => {
-      if (statusFilter && r.status !== statusFilter) return false
-      if (
-        kw &&
-        !String(r.id).includes(kw) &&
-        !r.workflow_name.toLowerCase().includes(kw) &&
-        !r.workflow_key.toLowerCase().includes(kw) &&
-        !r.triggered_by.toLowerCase().includes(kw)
-      ) {
-        return false
-      }
-      return true
-    })
-  }, [runs, statusFilter, keyword])
-
-  const paged = useMemo(() => {
-    const start = (pageNumber - 1) * pageSize
-    return filtered.slice(start, start + pageSize)
-  }, [filtered, pageNumber, pageSize])
+  const paged = runs
 
   const formatDuration = (start?: string, end?: string) => {
     if (!start) return '-'
@@ -72,7 +58,7 @@ export function RunHistoryPage() {
         <div>
           <h1 className="text-xl font-bold text-slate-900">运行历史</h1>
           <p className="mt-0.5 text-sm text-slate-500">
-            全量拉取所有工作流执行记录，支持前端按每页条数（pageSize）与页码（pageNumber）即时翻页与筛选
+            服务端统一页码分页（page / page_size），支持按关键字、状态实时检索与翻页
           </p>
         </div>
 
@@ -193,11 +179,14 @@ export function RunHistoryPage() {
         </table>
 
         <Pagination
-          total={filtered.length}
+          total={total}
           pageNumber={pageNumber}
           pageSize={pageSize}
           onPageChange={setPageNumber}
-          onPageSizeChange={setPageSize}
+          onPageSizeChange={(nextSize) => {
+            setPageSize(nextSize)
+            setPageNumber(1)
+          }}
         />
       </div>
     </div>

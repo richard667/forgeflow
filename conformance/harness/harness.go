@@ -24,11 +24,13 @@ import (
 
 // ServerOptions 定义启动独立 forgeflow 黑盒测试进程的可选配置。
 type ServerOptions struct {
-	DBDSN             string
-	Env               []string
-	WorkDir           string
-	RequestTimeoutSec int
-	WriteTimeoutSec   int
+	DBDSN               string
+	Env                 []string
+	WorkDir             string
+	RequestTimeoutSec   int
+	WriteTimeoutSec     int
+	LoginRateLimitRPS   float64
+	LoginRateLimitBurst int
 }
 
 // ServerInstance 表示一次黑盒契约测试拉起的独立 forgeflow 进程。
@@ -149,6 +151,7 @@ func ResetDB(t *testing.T, dbDSN string) {
 		"worker_enroll_tokens",
 		"workers",
 		"skills",
+		"users",
 	}
 	for _, tbl := range tables {
 		var exists bool
@@ -203,6 +206,15 @@ func StartServerWithOptions(t *testing.T, opts ServerOptions) *ServerInstance {
 		writeTimeout = 30
 	}
 
+	loginRPS := opts.LoginRateLimitRPS
+	if loginRPS <= 0 {
+		loginRPS = 500
+	}
+	loginBurst := opts.LoginRateLimitBurst
+	if loginBurst <= 0 {
+		loginBurst = 500
+	}
+
 	addr := pickFreeAddr(t)
 	jwtSecret := "conformance-test-secret"
 	artifactsDir := filepath.Join(workDir, "artifacts")
@@ -223,9 +235,11 @@ auth:
   jwt_secret: %q
   jwt_issuer: "forgeflow"
   jwt_ttl_hours: 1
+  login_rate_limit_rps: %v
+  login_rate_limit_burst: %d
 storage:
   artifacts_dir: %q
-`, addr, writeTimeout, reqTimeout, dbDSN, jwtSecret, artifactsDir)
+`, addr, writeTimeout, reqTimeout, dbDSN, jwtSecret, loginRPS, loginBurst, artifactsDir)
 	if err := os.WriteFile(cfgPath, []byte(cfgContent), 0o600); err != nil {
 		t.Fatalf("write temp config: %v", err)
 	}
@@ -313,21 +327,58 @@ func (s *ServerInstance) Logs() string {
 	return s.logs.String()
 }
 
-// SignToken 为黑盒测试签发有效 Bearer JWT。
+// Login 通过真实登录接口换取有效 Bearer JWT（用于验证数据库用户与 token_version 鉴权）。
+func (s *ServerInstance) Login(t *testing.T, username, password string) string {
+	t.Helper()
+	payload, _ := json.Marshal(map[string]string{
+		"username": username,
+		"password": password,
+	})
+	st, _, raw := s.DoJSON(t, http.MethodPost, "/api/v1/auth/login", "", payload)
+	if st != http.StatusOK {
+		t.Fatalf("login as %q failed: status=%d body=%s", username, st, string(raw))
+	}
+	var env struct {
+		Data struct {
+			Token string `json:"token"`
+		} `json:"data"`
+	}
+	MustDecodeJSON(t, raw, &env)
+	if env.Data.Token == "" {
+		t.Fatalf("login as %q returned empty token: %s", username, string(raw))
+	}
+	return env.Data.Token
+}
+
+// SignToken 为黑盒测试获取真实数据库用户的有效 Bearer JWT（非 admin 用户名自动经管理员创建并登录）。
 func (s *ServerInstance) SignToken(t *testing.T, userID string) string {
 	t.Helper()
-	now := time.Now()
-	claims := jwt.MapClaims{
-		"uid": userID,
-		"iss": "forgeflow",
-		"sub": userID,
-		"iat": now.Unix(),
-		"exp": now.Add(time.Hour).Unix(),
+	adminToken := s.Login(t, "admin", "admin123")
+	u := strings.ToLower(strings.TrimSpace(userID))
+	if u == "" || u == "admin" {
+		return adminToken
 	}
+	const testPass = "TestPass123!"
+	createBody, _ := json.Marshal(map[string]string{
+		"username":     u,
+		"display_name": userID,
+		"password":     testPass,
+		"role":         "admin",
+	})
+	st, _, raw := s.DoJSON(t, http.MethodPost, "/api/v1/users", adminToken, createBody)
+	if st != http.StatusCreated && st != http.StatusConflict {
+		t.Fatalf("ensure test user %q failed: status=%d body=%s", u, st, string(raw))
+	}
+	return s.Login(t, u, testPass)
+}
+
+// SignRawToken 直接按指定 claims 签发测试 JWT（用于验证伪造/缺 ver/非法 iss 等鉴权拒绝分支）。
+func (s *ServerInstance) SignRawToken(t *testing.T, claims jwt.MapClaims) string {
+	t.Helper()
 	tok := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
 	signed, err := tok.SignedString([]byte(s.JWTSecret))
 	if err != nil {
-		t.Fatalf("sign conformance jwt: %v", err)
+		t.Fatalf("sign raw conformance jwt: %v", err)
 	}
 	return signed
 }

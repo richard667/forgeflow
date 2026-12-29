@@ -5,6 +5,7 @@ INSERT INTO workflow_runs (
     status,
     trigger_type,
     triggered_by,
+    triggered_by_user_id,
     params,
     definition_snapshot,
     workspace_dir,
@@ -12,17 +13,17 @@ INSERT INTO workflow_runs (
     worker_id,
     workspace_mode
 ) VALUES (
-    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11
+    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12
 )
-RETURNING id, workflow_id, workflow_version, status, trigger_type, triggered_by, params, started_at, finished_at, created_at, definition_snapshot, workspace_dir, outputs, error_message, worker_id, workspace_mode;
+RETURNING id, workflow_id, workflow_version, status, trigger_type, triggered_by, params, started_at, finished_at, created_at, definition_snapshot, workspace_dir, outputs, error_message, worker_id, workspace_mode, triggered_by_user_id;
 
 -- name: GetRunByID :one
-SELECT id, workflow_id, workflow_version, status, trigger_type, triggered_by, params, started_at, finished_at, created_at, definition_snapshot, workspace_dir, outputs, error_message, worker_id, workspace_mode
+SELECT id, workflow_id, workflow_version, status, trigger_type, triggered_by, params, started_at, finished_at, created_at, definition_snapshot, workspace_dir, outputs, error_message, worker_id, workspace_mode, triggered_by_user_id
 FROM workflow_runs
 WHERE id = $1;
 
 -- name: GetRunByIDForUpdate :one
-SELECT id, workflow_id, workflow_version, status, trigger_type, triggered_by, params, started_at, finished_at, created_at, definition_snapshot, workspace_dir, outputs, error_message, worker_id, workspace_mode
+SELECT id, workflow_id, workflow_version, status, trigger_type, triggered_by, params, started_at, finished_at, created_at, definition_snapshot, workspace_dir, outputs, error_message, worker_id, workspace_mode, triggered_by_user_id
 FROM workflow_runs
 WHERE id = $1
 FOR UPDATE;
@@ -50,7 +51,7 @@ SET
     finished_at = COALESCE($6, finished_at)
 WHERE id = $1
   AND status NOT IN (4, 5, 6)
-RETURNING id, workflow_id, workflow_version, status, trigger_type, triggered_by, params, started_at, finished_at, created_at, definition_snapshot, workspace_dir, outputs, error_message, worker_id, workspace_mode;
+RETURNING id, workflow_id, workflow_version, status, trigger_type, triggered_by, params, started_at, finished_at, created_at, definition_snapshot, workspace_dir, outputs, error_message, worker_id, workspace_mode, triggered_by_user_id;
 
 -- name: MarkOrphanStepRunsFailed :exec
 UPDATE workflow_step_runs
@@ -80,15 +81,15 @@ INSERT INTO workflow_step_runs (
 ) VALUES (
     $1, $2, $3, $4, $5, $6, $7
 )
-RETURNING id, run_id, step_key, status, output, error_message, started_at, finished_at, created_at, step_type, revision, attempt, exit_code, cli_session_id;
+RETURNING id, run_id, step_key, status, output, error_message, started_at, finished_at, created_at, step_type, revision, attempt, exit_code, cli_session_id, approved_by_user_id, approved_by, approval_comment;
 
 -- name: GetStepRun :one
-SELECT id, run_id, step_key, status, output, error_message, started_at, finished_at, created_at, step_type, revision, attempt, exit_code, cli_session_id
+SELECT id, run_id, step_key, status, output, error_message, started_at, finished_at, created_at, step_type, revision, attempt, exit_code, cli_session_id, approved_by_user_id, approved_by, approval_comment
 FROM workflow_step_runs
 WHERE run_id = $1 AND step_key = $2;
 
 -- name: ListStepRunsByRunID :many
-SELECT id, run_id, step_key, status, output, error_message, started_at, finished_at, created_at, step_type, revision, attempt, exit_code, cli_session_id
+SELECT id, run_id, step_key, status, output, error_message, started_at, finished_at, created_at, step_type, revision, attempt, exit_code, cli_session_id, approved_by_user_id, approved_by, approval_comment
 FROM workflow_step_runs
 WHERE run_id = $1
 ORDER BY id ASC;
@@ -97,6 +98,23 @@ ORDER BY id ASC;
 UPDATE workflow_step_runs
 SET cli_session_id = $3
 WHERE run_id = $1 AND step_key = $2;
+
+-- name: UpdateStepRunApproval :one
+UPDATE workflow_step_runs
+SET
+    status = $3,
+    revision = $4,
+    attempt = $5,
+    exit_code = $6,
+    output = $7,
+    error_message = $8,
+    started_at = $9,
+    finished_at = $10,
+    approved_by_user_id = $11,
+    approved_by = $12,
+    approval_comment = $13
+WHERE run_id = $1 AND step_key = $2
+RETURNING id, run_id, step_key, status, output, error_message, started_at, finished_at, created_at, step_type, revision, attempt, exit_code, cli_session_id, approved_by_user_id, approved_by, approval_comment;
 
 -- name: UpdateStepRunState :one
 UPDATE workflow_step_runs
@@ -110,7 +128,7 @@ SET
     started_at = $9,
     finished_at = $10
 WHERE run_id = $1 AND step_key = $2
-RETURNING id, run_id, step_key, status, output, error_message, started_at, finished_at, created_at, step_type, revision, attempt, exit_code, cli_session_id;
+RETURNING id, run_id, step_key, status, output, error_message, started_at, finished_at, created_at, step_type, revision, attempt, exit_code, cli_session_id, approved_by_user_id, approved_by, approval_comment;
 
 -- name: UpdateStepRunStateIfActive :one
 UPDATE workflow_step_runs
@@ -130,13 +148,13 @@ WHERE workflow_step_runs.run_id = $1
       WHERE r.id = workflow_step_runs.run_id
         AND r.status NOT IN (4, 5, 6)
   )
-RETURNING workflow_step_runs.id, workflow_step_runs.run_id, workflow_step_runs.step_key, workflow_step_runs.status, workflow_step_runs.output, workflow_step_runs.error_message, workflow_step_runs.started_at, workflow_step_runs.finished_at, workflow_step_runs.created_at, workflow_step_runs.step_type, workflow_step_runs.revision, workflow_step_runs.attempt, workflow_step_runs.exit_code, workflow_step_runs.cli_session_id;
+RETURNING workflow_step_runs.id, workflow_step_runs.run_id, workflow_step_runs.step_key, workflow_step_runs.status, workflow_step_runs.output, workflow_step_runs.error_message, workflow_step_runs.started_at, workflow_step_runs.finished_at, workflow_step_runs.created_at, workflow_step_runs.step_type, workflow_step_runs.revision, workflow_step_runs.attempt, workflow_step_runs.exit_code, workflow_step_runs.cli_session_id, workflow_step_runs.approved_by_user_id, workflow_step_runs.approved_by, workflow_step_runs.approval_comment;
 
 -- name: CompareAndSwapStepStatus :one
 UPDATE workflow_step_runs
 SET status = $3
 WHERE run_id = $1 AND step_key = $2 AND status = $4
-RETURNING id, run_id, step_key, status, output, error_message, started_at, finished_at, created_at, step_type, revision, attempt, exit_code, cli_session_id;
+RETURNING id, run_id, step_key, status, output, error_message, started_at, finished_at, created_at, step_type, revision, attempt, exit_code, cli_session_id, approved_by_user_id, approved_by, approval_comment;
 
 -- name: ResetStepRunForRevision :exec
 UPDATE workflow_step_runs

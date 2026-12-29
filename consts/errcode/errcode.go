@@ -59,6 +59,16 @@ func Unauthorized(msg string) *Error {
 	return New(CodeUnauthorized, http.StatusUnauthorized, msg)
 }
 
+// Forbidden 返回无权限访问错误（HTTP 403）。
+func Forbidden(msg string) *Error {
+	return New(CodeForbidden, http.StatusForbidden, msg)
+}
+
+// TooManyRequests 返回触发限流错误（HTTP 429）。
+func TooManyRequests(msg string) *Error {
+	return New(CodeTooManyRequests, http.StatusTooManyRequests, msg)
+}
+
 // NotFound 返回资源不存在错误。
 func NotFound(msg string) *Error {
 	return New(CodeNotFound, http.StatusNotFound, msg)

@@ -8,6 +8,7 @@ import { LoginPage } from './pages/LoginPage'
 import { RunDetailPage } from './pages/RunDetailPage'
 import { RunHistoryPage } from './pages/RunHistoryPage'
 import { SkillListPage } from './pages/SkillListPage'
+import { UsersPage } from './pages/UsersPage'
 import { WorkerListPage } from './pages/WorkerListPage'
 import { WorkflowEditorPage } from './pages/WorkflowEditorPage'
 import { WorkflowListPage } from './pages/WorkflowListPage'
@@ -64,6 +65,7 @@ export function App() {
           <Route path="assistants" element={<AssistantPage />} />
           <Route path="runs" element={<RunHistoryPage />} />
           <Route path="runs/:id" element={<RunDetailPage />} />
+          <Route path="users" element={<UsersPage />} />
         </Route>
         <Route path="*" element={<Navigate to="/workflows" replace />} />
       </Routes>

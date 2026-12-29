@@ -30,25 +30,29 @@ import (
 
 // CreateRunInput 定义触发 Workflow 执行实例的输入参数。
 type CreateRunInput struct {
-	WorkflowID      int64
-	TriggerType     consts.TriggerType
-	TriggeredBy     string
-	Params          map[string]any
-	ExpectedVersion *int32
+	WorkflowID        int64
+	TriggerType       consts.TriggerType
+	TriggeredBy       string
+	TriggeredByUserID *int64
+	Params            map[string]any
+	ExpectedVersion   *int32
 }
 
 // StepRunDetail 表示单个步骤实例的领域模型。
 type StepRunDetail struct {
-	StepKey      string         `json:"step_key"`
-	Type         string         `json:"type"`
-	Status       string         `json:"status"`
-	Revision     int32          `json:"revision"`
-	Attempt      int32          `json:"attempt"`
-	ExitCode     *int32         `json:"exit_code,omitempty"`
-	Outputs      map[string]any `json:"outputs"`
-	ErrorMessage *string        `json:"error_message,omitempty"`
-	StartedAt    *time.Time     `json:"started_at,omitempty"`
-	FinishedAt   *time.Time     `json:"finished_at,omitempty"`
+	StepKey          string         `json:"step_key"`
+	Type             string         `json:"type"`
+	Status           string         `json:"status"`
+	Revision         int32          `json:"revision"`
+	Attempt          int32          `json:"attempt"`
+	ExitCode         *int32         `json:"exit_code,omitempty"`
+	Outputs          map[string]any `json:"outputs"`
+	ErrorMessage     *string        `json:"error_message,omitempty"`
+	ApprovedByUserID *int64         `json:"approved_by_user_id,omitempty"`
+	ApprovedBy       string         `json:"approved_by,omitempty"`
+	ApprovalComment  string         `json:"approval_comment,omitempty"`
+	StartedAt        *time.Time     `json:"started_at,omitempty"`
+	FinishedAt       *time.Time     `json:"finished_at,omitempty"`
 }
 
 // RunDetail 表示执行实例完整详情的领域模型。
@@ -58,6 +62,7 @@ type RunDetail struct {
 	WorkflowVersion    int32           `json:"workflow_version"`
 	Status             string          `json:"status"`
 	TriggerType        string          `json:"trigger_type"`
+	TriggeredByUserID  *int64          `json:"triggered_by_user_id,omitempty"`
 	TriggeredBy        string          `json:"triggered_by"`
 	Params             map[string]any  `json:"params"`
 	Outputs            map[string]any  `json:"outputs"`
@@ -163,11 +168,14 @@ type PushBackAction struct {
 	Comments      string
 }
 
-// RunListFilter 定义运行历史查询的可选过滤条件（Spec 002 B13 默认全量返回，支持可选 Limit 平滑扩展）。
+// RunListFilter 定义运行历史查询的可选过滤与统一服务端页码分页条件（RFC 004 / Spec 002 B13）。
 type RunListFilter struct {
-	WorkflowID *int64
-	Status     *consts.RunStatus
-	Limit      int
+	WorkflowID  *int64
+	Status      *consts.RunStatus
+	TriggeredBy string
+	Keyword     string
+	Page        int
+	PageSize    int
 }
 
 // RunSummary 表示运行历史列表中的单条摘要记录。
@@ -186,10 +194,22 @@ type RunSummary struct {
 	CreatedAt       time.Time  `json:"created_at"`
 }
 
-// RunListResult 表示一次性返回的运行历史全量列表结果（供前端本地分页）。
+// RunListResult 表示运行历史统一服务端页码分页列表结果（Spec 002 B13）。
 type RunListResult struct {
-	Items []RunSummary `json:"items"`
-	Total int          `json:"total"`
+	Items    []RunSummary `json:"items"`
+	Total    int          `json:"total"`
+	Page     int          `json:"page"`
+	PageSize int          `json:"page_size"`
+}
+
+// ApproveStepInput 定义人工审批输入参数（含操作人归属）。
+type ApproveStepInput struct {
+	RunID            int64
+	StepKey          string
+	Approved         bool
+	Comment          string
+	ApprovedByUserID *int64
+	ApprovedBy       string
 }
 
 // RunService 定义工作流执行实例领域服务接口。
@@ -199,7 +219,7 @@ type RunService interface {
 	GetRun(ctx context.Context, runID int64) (RunDetail, error)
 	GetStepLogs(ctx context.Context, runID int64, stepKey string, revision, attempt *int32) (StepLogsDetail, error)
 	ReadArtifact(ctx context.Context, runID int64, relPath string) (ArtifactContent, error)
-	ApproveStep(ctx context.Context, runID int64, stepKey string, approved bool, comment string) (StepRunDetail, error)
+	ApproveStep(ctx context.Context, in ApproveStepInput) (StepRunDetail, error)
 	CancelRun(ctx context.Context, runID int64) (RunDetail, error)
 
 	// Spec 003 chat 节点交互方法。
@@ -450,6 +470,7 @@ func (s *runService) CreateRun(ctx context.Context, in CreateRunInput) (RunDetai
 			Status:             int16(consts.RunStatusPending),
 			TriggerType:        int16(in.TriggerType),
 			TriggeredBy:        in.TriggeredBy,
+			TriggeredByUserID:  in.TriggeredByUserID,
 			Params:             paramsRaw,
 			DefinitionSnapshot: resolvedSnapshot,
 			WorkspaceDir:       baseWorkspace,
@@ -521,8 +542,8 @@ func (s *runService) CreateRun(ctx context.Context, in CreateRunInput) (RunDetai
 }
 
 const (
-	// maxRunListLimit 限制单次 ListRuns 返回的最大记录数，防止历史堆积导致单副本内存耗尽。
-	maxRunListLimit = 1000
+	defaultRunPageSize = 20
+	maxRunPageSize     = 100
 	// maxArtifactReadBytes 限制单次 ReadArtifact 读取的最大文件体积（16 MiB），超限返回 413。
 	maxArtifactReadBytes = 16 << 20
 )
@@ -577,15 +598,31 @@ func retryDB(ctx context.Context, opName string, fn func(context.Context) error)
 	return lastErr
 }
 
-// ListRuns 按 (created_at DESC, id DESC) 返回匹配运行历史记录（限制单次上限 1000 条，Total 为真实过滤总数，Spec 002 B13）。
+// ListRuns 按 (created_at DESC, id DESC) 执行统一服务端页码分页（Spec 002 B13 / RFC 004）。
 func (s *runService) ListRuns(ctx context.Context, filter RunListFilter) (RunListResult, error) {
 	pool := dal.Pool()
 	if pool == nil {
 		return RunListResult{}, errcode.ServiceUnavailable("database pool not initialized", nil)
 	}
 
+	page := filter.Page
+	if page == 0 {
+		page = 1
+	}
+	if page < 0 {
+		return RunListResult{}, errcode.InvalidParam("page must be a positive integer")
+	}
+	pageSize := filter.PageSize
+	if pageSize == 0 {
+		pageSize = defaultRunPageSize
+	}
+	if pageSize < 1 || pageSize > maxRunPageSize {
+		return RunListResult{}, errcode.InvalidParam("page_size must be between 1 and 100")
+	}
+
 	psql := sq.StatementBuilder.PlaceholderFormat(sq.Dollar)
-	countQB := psql.Select("COUNT(*)").From("workflow_runs r")
+	countQB := psql.Select("COUNT(*)").From("workflow_runs r").
+		Join("workflows w ON w.id = r.workflow_id")
 	qb := psql.Select(
 		"r.id",
 		"r.workflow_id",
@@ -610,6 +647,22 @@ func (s *runService) ListRuns(ctx context.Context, filter RunListFilter) (RunLis
 		countQB = countQB.Where(sq.Eq{"r.status": int16(*filter.Status)})
 		qb = qb.Where(sq.Eq{"r.status": int16(*filter.Status)})
 	}
+	if tb := strings.ToLower(strings.TrimSpace(filter.TriggeredBy)); tb != "" {
+		cond := sq.Expr("LOWER(r.triggered_by) = ?", tb)
+		countQB = countQB.Where(cond)
+		qb = qb.Where(cond)
+	}
+	if kw := strings.TrimSpace(filter.Keyword); kw != "" {
+		pattern := "%" + kw + "%"
+		cond := sq.Or{
+			sq.ILike{"w.key": pattern},
+			sq.ILike{"w.name": pattern},
+			sq.ILike{"r.triggered_by": pattern},
+			sq.Expr("CAST(r.id AS TEXT) ILIKE ?", pattern),
+		}
+		countQB = countQB.Where(cond)
+		qb = qb.Where(cond)
+	}
 
 	countSQL, countArgs, err := countQB.ToSql()
 	if err != nil {
@@ -620,11 +673,8 @@ func (s *runService) ListRuns(ctx context.Context, filter RunListFilter) (RunLis
 		return RunListResult{}, fmt.Errorf("count runs: %w", err)
 	}
 
-	limit := filter.Limit
-	if limit <= 0 || limit > maxRunListLimit {
-		limit = maxRunListLimit
-	}
-	qb = qb.OrderBy("r.created_at DESC", "r.id DESC").Limit(uint64(limit))
+	offset := uint64((page - 1) * pageSize)
+	qb = qb.OrderBy("r.created_at DESC", "r.id DESC").Limit(uint64(pageSize)).Offset(offset)
 
 	querySQL, args, err := qb.ToSql()
 	if err != nil {
@@ -637,7 +687,7 @@ func (s *runService) ListRuns(ctx context.Context, filter RunListFilter) (RunLis
 	}
 	defer rows.Close()
 
-	items := make([]RunSummary, 0)
+	items := make([]RunSummary, 0, pageSize)
 	for rows.Next() {
 		var (
 			rec         RunSummary
@@ -669,8 +719,10 @@ func (s *runService) ListRuns(ctx context.Context, filter RunListFilter) (RunLis
 	}
 
 	return RunListResult{
-		Items: items,
-		Total: total,
+		Items:    items,
+		Total:    total,
+		Page:     page,
+		PageSize: pageSize,
 	}, nil
 }
 
@@ -844,8 +896,9 @@ func (s *runService) ReadArtifact(ctx context.Context, runID int64, relPath stri
 	return ArtifactContent{}, errcode.NotFound("artifact not found")
 }
 
-// ApproveStep 对处于 waiting_approval 的人工审批步骤执行同意或拒绝（Spec 002 B11 / R48）。
-func (s *runService) ApproveStep(ctx context.Context, runID int64, stepKey string, approved bool, comment string) (StepRunDetail, error) {
+// ApproveStep 对处于 waiting_approval 的人工审批步骤执行同意或拒绝，并记录审批操作人（Spec 002 B11 / RFC 004）。
+func (s *runService) ApproveStep(ctx context.Context, in ApproveStepInput) (StepRunDetail, error) {
+	runID, stepKey, approved, comment := in.RunID, in.StepKey, in.Approved, in.Comment
 	if runID <= 0 || strings.TrimSpace(stepKey) == "" {
 		return StepRunDetail{}, errcode.InvalidParam("invalid run id or step key")
 	}
@@ -933,17 +986,20 @@ func (s *runService) ApproveStep(ctx context.Context, runID int64, stepKey strin
 		}
 
 		var uErr error
-		updated, uErr = q.UpdateStepRunStateIfActive(ctx, gen.UpdateStepRunStateIfActiveParams{
-			RunID:        runID,
-			StepKey:      stepKey,
-			Status:       int16(nextStatus),
-			Revision:     stepRow.Revision,
-			Attempt:      stepRow.Attempt,
-			ExitCode:     nil,
-			Output:       outBytes,
-			ErrorMessage: errMsg,
-			StartedAt:    stepRow.StartedAt,
-			FinishedAt:   &now,
+		updated, uErr = q.UpdateStepRunApproval(ctx, gen.UpdateStepRunApprovalParams{
+			RunID:            runID,
+			StepKey:          stepKey,
+			Status:           int16(nextStatus),
+			Revision:         stepRow.Revision,
+			Attempt:          stepRow.Attempt,
+			ExitCode:         nil,
+			Output:           outBytes,
+			ErrorMessage:     errMsg,
+			StartedAt:        stepRow.StartedAt,
+			FinishedAt:       &now,
+			ApprovedByUserID: in.ApprovedByUserID,
+			ApprovedBy:       in.ApprovedBy,
+			ApprovalComment:  comment,
 		})
 		if uErr != nil {
 			if errors.Is(uErr, pgx.ErrNoRows) {
@@ -1550,6 +1606,7 @@ func toRunDetail(r gen.WorkflowRun, steps []gen.WorkflowStepRun) RunDetail {
 		WorkflowVersion:    r.WorkflowVersion,
 		Status:             consts.RunStatus(r.Status).String(),
 		TriggerType:        consts.TriggerType(r.TriggerType).String(),
+		TriggeredByUserID:  r.TriggeredByUserID,
 		TriggeredBy:        r.TriggeredBy,
 		Params:             decodeJSONMap(r.Params),
 		Outputs:            decodeJSONMap(r.Outputs),
@@ -1564,16 +1621,19 @@ func toRunDetail(r gen.WorkflowRun, steps []gen.WorkflowStepRun) RunDetail {
 
 func toStepRunDetail(st gen.WorkflowStepRun) StepRunDetail {
 	return StepRunDetail{
-		StepKey:      st.StepKey,
-		Type:         st.StepType,
-		Status:       consts.StepStatus(st.Status).String(),
-		Revision:     st.Revision,
-		Attempt:      st.Attempt,
-		ExitCode:     st.ExitCode,
-		Outputs:      decodeJSONMap(st.Output),
-		ErrorMessage: st.ErrorMessage,
-		StartedAt:    st.StartedAt,
-		FinishedAt:   st.FinishedAt,
+		StepKey:          st.StepKey,
+		Type:             st.StepType,
+		Status:           consts.StepStatus(st.Status).String(),
+		Revision:         st.Revision,
+		Attempt:          st.Attempt,
+		ExitCode:         st.ExitCode,
+		Outputs:          decodeJSONMap(st.Output),
+		ErrorMessage:     st.ErrorMessage,
+		ApprovedByUserID: st.ApprovedByUserID,
+		ApprovedBy:       st.ApprovedBy,
+		ApprovalComment:  st.ApprovalComment,
+		StartedAt:        st.StartedAt,
+		FinishedAt:       st.FinishedAt,
 	}
 }
 

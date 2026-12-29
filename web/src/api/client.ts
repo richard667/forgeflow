@@ -6,10 +6,12 @@ import type {
   AssistantSessionDTO,
   AssistantSpecListDTO,
   AssistantUpsertPayload,
+  AuthUserDTO,
   ChatConfirmDetail,
   ChatMessageDetail,
   ChatReplyDetail,
   EnrollTokenDTO,
+  PaginatedResult,
   RunDetail,
   RunSummary,
   SkillDTO,
@@ -17,6 +19,9 @@ import type {
   StepLogsDetail,
   StepRunDetail,
   ToolCallDTO,
+  UserCreatePayload,
+  UserDTO,
+  UserUpdatePayload,
   WorkerDTO,
   WorkflowDefinition,
   WorkflowDTO,
@@ -27,6 +32,7 @@ import type {
 
 const TOKEN_KEY = 'forgeflow_token'
 const USER_KEY = 'forgeflow_username'
+const USER_PROFILE_KEY = 'forgeflow_user_profile'
 
 interface ApiEnvelope<T> {
   code: number
@@ -49,18 +55,37 @@ export function getToken(): string {
   return localStorage.getItem(TOKEN_KEY) || ''
 }
 
+export function getStoredUser(): AuthUserDTO | null {
+  const raw = localStorage.getItem(USER_PROFILE_KEY)
+  if (!raw) return null
+  try {
+    return JSON.parse(raw) as AuthUserDTO
+  } catch {
+    return null
+  }
+}
+
 export function getStoredUsername(): string {
+  const u = getStoredUser()
+  if (u) return u.display_name || u.username
   return localStorage.getItem(USER_KEY) || ''
 }
 
-export function saveAuth(token: string, username: string) {
+export function saveAuth(token: string, user: AuthUserDTO) {
   localStorage.setItem(TOKEN_KEY, token)
-  localStorage.setItem(USER_KEY, username)
+  localStorage.setItem(USER_KEY, user.username)
+  localStorage.setItem(USER_PROFILE_KEY, JSON.stringify(user))
+}
+
+export function saveStoredUser(user: AuthUserDTO) {
+  localStorage.setItem(USER_KEY, user.username)
+  localStorage.setItem(USER_PROFILE_KEY, JSON.stringify(user))
 }
 
 export function clearAuth() {
   localStorage.removeItem(TOKEN_KEY)
   localStorage.removeItem(USER_KEY)
+  localStorage.removeItem(USER_PROFILE_KEY)
 }
 
 async function request<T>(path: string, init: RequestInit = {}, skipAuthRedirect = false): Promise<T> {
@@ -100,39 +125,82 @@ async function request<T>(path: string, init: RequestInit = {}, skipAuthRedirect
 
 export const api = {
   async login(username: string, password: string) {
-    const data = await request<{ token: string; username: string; expires_in: number }>(
+    const data = await request<{ token: string; user: AuthUserDTO; expires_in: number }>(
       '/api/v1/auth/login',
       { method: 'POST', body: JSON.stringify({ username, password }) },
       true,
     )
-    saveAuth(data.token, data.username)
+    saveAuth(data.token, data.user)
     return data
   },
 
-  async me() {
-    return request<{ username: string }>('/api/v1/auth/me', {}, true)
+  async me(): Promise<AuthUserDTO> {
+    const u = await request<AuthUserDTO>('/api/v1/auth/me', {}, true)
+    saveStoredUser(u)
+    return u
   },
 
-  // === Workflows ===
+  async changePassword(oldPassword: string, newPassword: string): Promise<{ token: string; expires_in: number }> {
+    const data = await request<{ token: string; expires_in: number }>('/api/v1/auth/password', {
+      method: 'PUT',
+      body: JSON.stringify({ old_password: oldPassword, new_password: newPassword }),
+    })
+    localStorage.setItem(TOKEN_KEY, data.token)
+    return data
+  },
+
+  // === Team Users（RFC 004 / Spec 001 B9） ===
+  async listUsers(): Promise<{ items: UserDTO[]; total: number }> {
+    return request<{ items: UserDTO[]; total: number }>('/api/v1/users')
+  },
+
+  async createUser(body: UserCreatePayload): Promise<UserDTO> {
+    return request<UserDTO>('/api/v1/users', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    })
+  },
+
+  async updateUser(id: number, body: UserUpdatePayload): Promise<UserDTO> {
+    return request<UserDTO>(`/api/v1/users/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    })
+  },
+
+  async deleteUser(id: number): Promise<{ deleted: boolean }> {
+    return request<{ deleted: boolean }>(`/api/v1/users/${id}`, {
+      method: 'DELETE',
+    })
+  },
+
+  // === Workflows（统一服务端页码分页） ===
+  async listWorkflows(filters?: {
+    status?: string
+    keyword?: string
+    page?: number
+    page_size?: number
+  }): Promise<PaginatedResult<WorkflowDTO>> {
+    const qs = new URLSearchParams()
+    if (filters?.status) qs.set('status', filters.status)
+    if (filters?.keyword) qs.set('keyword', filters.keyword)
+    if (filters?.page) qs.set('page', String(filters.page))
+    if (filters?.page_size) qs.set('page_size', String(filters.page_size))
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    return request<PaginatedResult<WorkflowDTO>>(`/api/v1/workflows${suffix}`)
+  },
+
   async listAllWorkflows(filters?: { status?: string; keyword?: string }): Promise<WorkflowDTO[]> {
     const all: WorkflowDTO[] = []
-    let cursor = ''
-    const maxPages = 200
-    for (let i = 0; i < maxPages; i++) {
-      const qs = new URLSearchParams({ limit: '100' })
-      if (filters?.status) qs.set('status', filters.status)
-      if (filters?.keyword) qs.set('keyword', filters.keyword)
-      if (cursor) qs.set('cursor', cursor)
-      const data = await request<{ items: WorkflowDTO[]; next_cursor?: string }>(`/api/v1/workflows?${qs.toString()}`)
+    let page = 1
+    const pageSize = 100
+    for (let i = 0; i < 100; i++) {
+      const data = await this.listWorkflows({ ...filters, page, page_size: pageSize })
       all.push(...(data.items || []))
-      if (!data.next_cursor) {
-        cursor = ''
+      if (all.length >= data.total || (data.items || []).length < pageSize) {
         break
       }
-      cursor = data.next_cursor
-    }
-    if (cursor) {
-      console.warn(`listAllWorkflows reached page cap (${maxPages}); additional workflows exist beyond cursor`)
+      page++
     }
     return all
   },
@@ -186,12 +254,27 @@ export const api = {
     })
   },
 
-  async listAllRuns(filters?: { workflow_id?: number; status?: string }): Promise<{ items: RunSummary[]; total: number }> {
+  async listRuns(filters?: {
+    workflow_id?: number
+    status?: string
+    triggered_by?: string
+    keyword?: string
+    page?: number
+    page_size?: number
+  }): Promise<PaginatedResult<RunSummary>> {
     const qs = new URLSearchParams()
     if (filters?.workflow_id) qs.set('workflow_id', String(filters.workflow_id))
     if (filters?.status) qs.set('status', filters.status)
+    if (filters?.triggered_by) qs.set('triggered_by', filters.triggered_by)
+    if (filters?.keyword) qs.set('keyword', filters.keyword)
+    if (filters?.page) qs.set('page', String(filters.page))
+    if (filters?.page_size) qs.set('page_size', String(filters.page_size))
     const suffix = qs.toString() ? `?${qs.toString()}` : ''
-    return request<{ items: RunSummary[]; total: number }>(`/api/v1/runs${suffix}`)
+    return request<PaginatedResult<RunSummary>>(`/api/v1/runs${suffix}`)
+  },
+
+  async listAllRuns(filters?: { workflow_id?: number; status?: string }): Promise<PaginatedResult<RunSummary>> {
+    return this.listRuns({ ...filters, page: 1, page_size: 100 })
   },
 
   async getRun(runId: number): Promise<RunDetail> {

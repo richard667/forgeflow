@@ -72,7 +72,7 @@ const compareAndSwapStepStatus = `-- name: CompareAndSwapStepStatus :one
 UPDATE workflow_step_runs
 SET status = $3
 WHERE run_id = $1 AND step_key = $2 AND status = $4
-RETURNING id, run_id, step_key, status, output, error_message, started_at, finished_at, created_at, step_type, revision, attempt, exit_code, cli_session_id
+RETURNING id, run_id, step_key, status, output, error_message, started_at, finished_at, created_at, step_type, revision, attempt, exit_code, cli_session_id, approved_by_user_id, approved_by, approval_comment
 `
 
 type CompareAndSwapStepStatusParams struct {
@@ -105,6 +105,9 @@ func (q *Queries) CompareAndSwapStepStatus(ctx context.Context, arg CompareAndSw
 		&i.Attempt,
 		&i.ExitCode,
 		&i.CliSessionID,
+		&i.ApprovedByUserID,
+		&i.ApprovedBy,
+		&i.ApprovalComment,
 	)
 	return i, err
 }
@@ -191,6 +194,7 @@ INSERT INTO workflow_runs (
     status,
     trigger_type,
     triggered_by,
+    triggered_by_user_id,
     params,
     definition_snapshot,
     workspace_dir,
@@ -198,9 +202,9 @@ INSERT INTO workflow_runs (
     worker_id,
     workspace_mode
 ) VALUES (
-    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11
+    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12
 )
-RETURNING id, workflow_id, workflow_version, status, trigger_type, triggered_by, params, started_at, finished_at, created_at, definition_snapshot, workspace_dir, outputs, error_message, worker_id, workspace_mode
+RETURNING id, workflow_id, workflow_version, status, trigger_type, triggered_by, params, started_at, finished_at, created_at, definition_snapshot, workspace_dir, outputs, error_message, worker_id, workspace_mode, triggered_by_user_id
 `
 
 type CreateRunParams struct {
@@ -209,6 +213,7 @@ type CreateRunParams struct {
 	Status             int16
 	TriggerType        int16
 	TriggeredBy        string
+	TriggeredByUserID  *int64
 	Params             []byte
 	DefinitionSnapshot []byte
 	WorkspaceDir       string
@@ -224,6 +229,7 @@ func (q *Queries) CreateRun(ctx context.Context, arg CreateRunParams) (WorkflowR
 		arg.Status,
 		arg.TriggerType,
 		arg.TriggeredBy,
+		arg.TriggeredByUserID,
 		arg.Params,
 		arg.DefinitionSnapshot,
 		arg.WorkspaceDir,
@@ -249,6 +255,7 @@ func (q *Queries) CreateRun(ctx context.Context, arg CreateRunParams) (WorkflowR
 		&i.ErrorMessage,
 		&i.WorkerID,
 		&i.WorkspaceMode,
+		&i.TriggeredByUserID,
 	)
 	return i, err
 }
@@ -265,7 +272,7 @@ INSERT INTO workflow_step_runs (
 ) VALUES (
     $1, $2, $3, $4, $5, $6, $7
 )
-RETURNING id, run_id, step_key, status, output, error_message, started_at, finished_at, created_at, step_type, revision, attempt, exit_code, cli_session_id
+RETURNING id, run_id, step_key, status, output, error_message, started_at, finished_at, created_at, step_type, revision, attempt, exit_code, cli_session_id, approved_by_user_id, approved_by, approval_comment
 `
 
 type CreateStepRunParams struct {
@@ -304,6 +311,9 @@ func (q *Queries) CreateStepRun(ctx context.Context, arg CreateStepRunParams) (W
 		&i.Attempt,
 		&i.ExitCode,
 		&i.CliSessionID,
+		&i.ApprovedByUserID,
+		&i.ApprovedBy,
+		&i.ApprovalComment,
 	)
 	return i, err
 }
@@ -453,7 +463,7 @@ func (q *Queries) GetMaxChatTurn(ctx context.Context, arg GetMaxChatTurnParams) 
 }
 
 const getRunByID = `-- name: GetRunByID :one
-SELECT id, workflow_id, workflow_version, status, trigger_type, triggered_by, params, started_at, finished_at, created_at, definition_snapshot, workspace_dir, outputs, error_message, worker_id, workspace_mode
+SELECT id, workflow_id, workflow_version, status, trigger_type, triggered_by, params, started_at, finished_at, created_at, definition_snapshot, workspace_dir, outputs, error_message, worker_id, workspace_mode, triggered_by_user_id
 FROM workflow_runs
 WHERE id = $1
 `
@@ -478,12 +488,13 @@ func (q *Queries) GetRunByID(ctx context.Context, id int64) (WorkflowRun, error)
 		&i.ErrorMessage,
 		&i.WorkerID,
 		&i.WorkspaceMode,
+		&i.TriggeredByUserID,
 	)
 	return i, err
 }
 
 const getRunByIDForUpdate = `-- name: GetRunByIDForUpdate :one
-SELECT id, workflow_id, workflow_version, status, trigger_type, triggered_by, params, started_at, finished_at, created_at, definition_snapshot, workspace_dir, outputs, error_message, worker_id, workspace_mode
+SELECT id, workflow_id, workflow_version, status, trigger_type, triggered_by, params, started_at, finished_at, created_at, definition_snapshot, workspace_dir, outputs, error_message, worker_id, workspace_mode, triggered_by_user_id
 FROM workflow_runs
 WHERE id = $1
 FOR UPDATE
@@ -509,6 +520,7 @@ func (q *Queries) GetRunByIDForUpdate(ctx context.Context, id int64) (WorkflowRu
 		&i.ErrorMessage,
 		&i.WorkerID,
 		&i.WorkspaceMode,
+		&i.TriggeredByUserID,
 	)
 	return i, err
 }
@@ -555,7 +567,7 @@ func (q *Queries) GetStepAttemptByRevisionAndAttempt(ctx context.Context, arg Ge
 }
 
 const getStepRun = `-- name: GetStepRun :one
-SELECT id, run_id, step_key, status, output, error_message, started_at, finished_at, created_at, step_type, revision, attempt, exit_code, cli_session_id
+SELECT id, run_id, step_key, status, output, error_message, started_at, finished_at, created_at, step_type, revision, attempt, exit_code, cli_session_id, approved_by_user_id, approved_by, approval_comment
 FROM workflow_step_runs
 WHERE run_id = $1 AND step_key = $2
 `
@@ -583,6 +595,9 @@ func (q *Queries) GetStepRun(ctx context.Context, arg GetStepRunParams) (Workflo
 		&i.Attempt,
 		&i.ExitCode,
 		&i.CliSessionID,
+		&i.ApprovedByUserID,
+		&i.ApprovedBy,
+		&i.ApprovalComment,
 	)
 	return i, err
 }
@@ -679,7 +694,7 @@ func (q *Queries) ListStepAttempts(ctx context.Context, arg ListStepAttemptsPara
 }
 
 const listStepRunsByRunID = `-- name: ListStepRunsByRunID :many
-SELECT id, run_id, step_key, status, output, error_message, started_at, finished_at, created_at, step_type, revision, attempt, exit_code, cli_session_id
+SELECT id, run_id, step_key, status, output, error_message, started_at, finished_at, created_at, step_type, revision, attempt, exit_code, cli_session_id, approved_by_user_id, approved_by, approval_comment
 FROM workflow_step_runs
 WHERE run_id = $1
 ORDER BY id ASC
@@ -709,6 +724,9 @@ func (q *Queries) ListStepRunsByRunID(ctx context.Context, runID int64) ([]Workf
 			&i.Attempt,
 			&i.ExitCode,
 			&i.CliSessionID,
+			&i.ApprovedByUserID,
+			&i.ApprovedBy,
+			&i.ApprovalComment,
 		); err != nil {
 			return nil, err
 		}
@@ -789,7 +807,7 @@ SET
     finished_at = COALESCE($6, finished_at)
 WHERE id = $1
   AND status NOT IN (4, 5, 6)
-RETURNING id, workflow_id, workflow_version, status, trigger_type, triggered_by, params, started_at, finished_at, created_at, definition_snapshot, workspace_dir, outputs, error_message, worker_id, workspace_mode
+RETURNING id, workflow_id, workflow_version, status, trigger_type, triggered_by, params, started_at, finished_at, created_at, definition_snapshot, workspace_dir, outputs, error_message, worker_id, workspace_mode, triggered_by_user_id
 `
 
 type UpdateRunStateParams struct {
@@ -828,6 +846,7 @@ func (q *Queries) UpdateRunState(ctx context.Context, arg UpdateRunStateParams) 
 		&i.ErrorMessage,
 		&i.WorkerID,
 		&i.WorkspaceMode,
+		&i.TriggeredByUserID,
 	)
 	return i, err
 }
@@ -846,6 +865,79 @@ type UpdateRunWorkspaceParams struct {
 func (q *Queries) UpdateRunWorkspace(ctx context.Context, arg UpdateRunWorkspaceParams) error {
 	_, err := q.db.Exec(ctx, updateRunWorkspace, arg.ID, arg.WorkspaceDir)
 	return err
+}
+
+const updateStepRunApproval = `-- name: UpdateStepRunApproval :one
+UPDATE workflow_step_runs
+SET
+    status = $3,
+    revision = $4,
+    attempt = $5,
+    exit_code = $6,
+    output = $7,
+    error_message = $8,
+    started_at = $9,
+    finished_at = $10,
+    approved_by_user_id = $11,
+    approved_by = $12,
+    approval_comment = $13
+WHERE run_id = $1 AND step_key = $2
+RETURNING id, run_id, step_key, status, output, error_message, started_at, finished_at, created_at, step_type, revision, attempt, exit_code, cli_session_id, approved_by_user_id, approved_by, approval_comment
+`
+
+type UpdateStepRunApprovalParams struct {
+	RunID            int64
+	StepKey          string
+	Status           int16
+	Revision         int32
+	Attempt          int32
+	ExitCode         *int32
+	Output           []byte
+	ErrorMessage     *string
+	StartedAt        *time.Time
+	FinishedAt       *time.Time
+	ApprovedByUserID *int64
+	ApprovedBy       string
+	ApprovalComment  string
+}
+
+func (q *Queries) UpdateStepRunApproval(ctx context.Context, arg UpdateStepRunApprovalParams) (WorkflowStepRun, error) {
+	row := q.db.QueryRow(ctx, updateStepRunApproval,
+		arg.RunID,
+		arg.StepKey,
+		arg.Status,
+		arg.Revision,
+		arg.Attempt,
+		arg.ExitCode,
+		arg.Output,
+		arg.ErrorMessage,
+		arg.StartedAt,
+		arg.FinishedAt,
+		arg.ApprovedByUserID,
+		arg.ApprovedBy,
+		arg.ApprovalComment,
+	)
+	var i WorkflowStepRun
+	err := row.Scan(
+		&i.ID,
+		&i.RunID,
+		&i.StepKey,
+		&i.Status,
+		&i.Output,
+		&i.ErrorMessage,
+		&i.StartedAt,
+		&i.FinishedAt,
+		&i.CreatedAt,
+		&i.StepType,
+		&i.Revision,
+		&i.Attempt,
+		&i.ExitCode,
+		&i.CliSessionID,
+		&i.ApprovedByUserID,
+		&i.ApprovedBy,
+		&i.ApprovalComment,
+	)
+	return i, err
 }
 
 const updateStepRunCLISessionID = `-- name: UpdateStepRunCLISessionID :exec
@@ -877,7 +969,7 @@ SET
     started_at = $9,
     finished_at = $10
 WHERE run_id = $1 AND step_key = $2
-RETURNING id, run_id, step_key, status, output, error_message, started_at, finished_at, created_at, step_type, revision, attempt, exit_code, cli_session_id
+RETURNING id, run_id, step_key, status, output, error_message, started_at, finished_at, created_at, step_type, revision, attempt, exit_code, cli_session_id, approved_by_user_id, approved_by, approval_comment
 `
 
 type UpdateStepRunStateParams struct {
@@ -922,6 +1014,9 @@ func (q *Queries) UpdateStepRunState(ctx context.Context, arg UpdateStepRunState
 		&i.Attempt,
 		&i.ExitCode,
 		&i.CliSessionID,
+		&i.ApprovedByUserID,
+		&i.ApprovedBy,
+		&i.ApprovalComment,
 	)
 	return i, err
 }
@@ -944,7 +1039,7 @@ WHERE workflow_step_runs.run_id = $1
       WHERE r.id = workflow_step_runs.run_id
         AND r.status NOT IN (4, 5, 6)
   )
-RETURNING workflow_step_runs.id, workflow_step_runs.run_id, workflow_step_runs.step_key, workflow_step_runs.status, workflow_step_runs.output, workflow_step_runs.error_message, workflow_step_runs.started_at, workflow_step_runs.finished_at, workflow_step_runs.created_at, workflow_step_runs.step_type, workflow_step_runs.revision, workflow_step_runs.attempt, workflow_step_runs.exit_code, workflow_step_runs.cli_session_id
+RETURNING workflow_step_runs.id, workflow_step_runs.run_id, workflow_step_runs.step_key, workflow_step_runs.status, workflow_step_runs.output, workflow_step_runs.error_message, workflow_step_runs.started_at, workflow_step_runs.finished_at, workflow_step_runs.created_at, workflow_step_runs.step_type, workflow_step_runs.revision, workflow_step_runs.attempt, workflow_step_runs.exit_code, workflow_step_runs.cli_session_id, workflow_step_runs.approved_by_user_id, workflow_step_runs.approved_by, workflow_step_runs.approval_comment
 `
 
 type UpdateStepRunStateIfActiveParams struct {
@@ -989,6 +1084,9 @@ func (q *Queries) UpdateStepRunStateIfActive(ctx context.Context, arg UpdateStep
 		&i.Attempt,
 		&i.ExitCode,
 		&i.CliSessionID,
+		&i.ApprovedByUserID,
+		&i.ApprovedBy,
+		&i.ApprovalComment,
 	)
 	return i, err
 }

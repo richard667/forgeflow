@@ -19,8 +19,8 @@ import (
 )
 
 const (
-	defaultListLimit = 20
-	maxListLimit     = 100
+	defaultPageSize  = 20
+	maxPageSize      = 100
 	pgUniqueViolCode = "23505"
 )
 
@@ -66,18 +66,20 @@ type UpdateInput struct {
 	ExpectedVersion *int32
 }
 
-// ListFilter 定义动态查询与游标分页条件。
+// ListFilter 定义动态查询与统一页码分页条件（RFC 004 / Spec 001 B5）。
 type ListFilter struct {
-	Status  *consts.WorkflowStatus
-	Keyword string
-	Cursor  string
-	Limit   int
+	Status   *consts.WorkflowStatus
+	Keyword  string
+	Page     int
+	PageSize int
 }
 
-// ListResult 定义分页列表结果。
+// ListResult 定义页码分页列表结果。
 type ListResult struct {
-	Items      []Workflow
-	NextCursor string
+	Items    []Workflow
+	Total    int
+	Page     int
+	PageSize int
 }
 
 // WorkflowService 定义 Workflow 模板领域服务接口。
@@ -153,22 +155,30 @@ func (s *workflowService) GetByID(ctx context.Context, id int64) (Workflow, erro
 	return toDomain(row), nil
 }
 
-// List 使用 squirrel 动态拼接可选过滤条件，并按 (created_at DESC, id DESC) 做 keyset 游标分页。
+// List 使用 squirrel 动态拼接可选过滤条件，并按 (created_at DESC, id DESC) 执行统一服务端页码分页（Spec 001 B5）。
 func (s *workflowService) List(ctx context.Context, filter ListFilter) (ListResult, error) {
 	pool := dal.Pool()
 	if pool == nil {
 		return ListResult{}, errcode.ServiceUnavailable("database pool not initialized", nil)
 	}
 
-	limit := filter.Limit
-	if limit <= 0 {
-		limit = defaultListLimit
+	page := filter.Page
+	if page == 0 {
+		page = 1
 	}
-	if limit > maxListLimit {
-		limit = maxListLimit
+	if page < 0 {
+		return ListResult{}, errcode.InvalidParam("page must be a positive integer")
+	}
+	pageSize := filter.PageSize
+	if pageSize == 0 {
+		pageSize = defaultPageSize
+	}
+	if pageSize < 1 || pageSize > maxPageSize {
+		return ListResult{}, errcode.InvalidParam("page_size must be between 1 and 100")
 	}
 
 	psql := sq.StatementBuilder.PlaceholderFormat(sq.Dollar)
+	countQB := psql.Select("COUNT(*)").From("workflows")
 	qb := psql.Select(
 		"id", "key", "name", "description", "status", "definition", "version",
 		"worker_id", "workspace_path", "workspace_mode",
@@ -176,24 +186,31 @@ func (s *workflowService) List(ctx context.Context, filter ListFilter) (ListResu
 	).From("workflows")
 
 	if filter.Status != nil {
-		qb = qb.Where(sq.Eq{"status": int16(*filter.Status)})
+		cond := sq.Eq{"status": int16(*filter.Status)}
+		countQB = countQB.Where(cond)
+		qb = qb.Where(cond)
 	}
 	if kw := strings.TrimSpace(filter.Keyword); kw != "" {
 		pattern := "%" + kw + "%"
-		qb = qb.Where(sq.Or{
+		cond := sq.Or{
 			sq.ILike{"key": pattern},
 			sq.ILike{"name": pattern},
-		})
-	}
-	if filter.Cursor != "" {
-		cur, err := utils.DecodeCursor(filter.Cursor)
-		if err != nil {
-			return ListResult{}, errcode.InvalidParam("invalid cursor")
 		}
-		qb = qb.Where("(created_at, id) < (?, ?)", cur.CreatedAt, cur.ID)
+		countQB = countQB.Where(cond)
+		qb = qb.Where(cond)
 	}
 
-	qb = qb.OrderBy("created_at DESC", "id DESC").Limit(uint64(limit + 1))
+	countSQL, countArgs, err := countQB.ToSql()
+	if err != nil {
+		return ListResult{}, fmt.Errorf("build count workflows sql: %w", err)
+	}
+	var total int
+	if err := pool.QueryRow(ctx, countSQL, countArgs...).Scan(&total); err != nil {
+		return ListResult{}, fmt.Errorf("count workflows: %w", err)
+	}
+
+	offset := uint64((page - 1) * pageSize)
+	qb = qb.OrderBy("created_at DESC", "id DESC").Limit(uint64(pageSize)).Offset(offset)
 
 	querySQL, args, err := qb.ToSql()
 	if err != nil {
@@ -206,7 +223,7 @@ func (s *workflowService) List(ctx context.Context, filter ListFilter) (ListResu
 	}
 	defer rows.Close()
 
-	items := make([]Workflow, 0, limit)
+	items := make([]Workflow, 0, pageSize)
 	for rows.Next() {
 		var r gen.Workflow
 		if err := rows.Scan(
@@ -222,19 +239,11 @@ func (s *workflowService) List(ctx context.Context, filter ListFilter) (ListResu
 		return ListResult{}, fmt.Errorf("iterate workflow rows: %w", err)
 	}
 
-	var nextCursor string
-	if len(items) > limit {
-		items = items[:limit]
-		last := items[len(items)-1]
-		nextCursor, err = utils.EncodeCursor(last.CreatedAt, last.ID)
-		if err != nil {
-			return ListResult{}, fmt.Errorf("encode workflow next cursor: %w", err)
-		}
-	}
-
 	return ListResult{
-		Items:      items,
-		NextCursor: nextCursor,
+		Items:    items,
+		Total:    total,
+		Page:     page,
+		PageSize: pageSize,
 	}, nil
 }
 

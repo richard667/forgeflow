@@ -54,6 +54,7 @@ func main() {
 		"worker_enroll_tokens",
 		"workers",
 		"skills",
+		"users",
 	}
 	for _, tbl := range tables {
 		var exists bool

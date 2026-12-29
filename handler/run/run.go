@@ -93,11 +93,12 @@ func CreateRun(c *gin.Context) {
 	}
 
 	detail, err := service.Get().Run.CreateRun(ctx, runsvc.CreateRunInput{
-		WorkflowID:      wfID,
-		TriggerType:     triggerType,
-		TriggeredBy:     middleware.UserIDFromContext(ctx),
-		Params:          req.Params,
-		ExpectedVersion: req.ExpectedVersion,
+		WorkflowID:        wfID,
+		TriggerType:       triggerType,
+		TriggeredBy:       middleware.UserIDFromContext(ctx),
+		TriggeredByUserID: middleware.AuthUserIDFromContext(ctx),
+		Params:            req.Params,
+		ExpectedVersion:   req.ExpectedVersion,
 	})
 	if err != nil {
 		writeError(c, err)
@@ -107,12 +108,22 @@ func CreateRun(c *gin.Context) {
 	c.JSON(http.StatusCreated, common.OK(reqID, detail))
 }
 
-// ListRuns 按创建时间倒序一次性返回全部运行历史记录（供前端本地分页，Spec 002 B13）。
+// ListRuns 按创建时间倒序执行统一服务端页码分页查询运行历史记录（Spec 002 B13 / RFC 004）。
 func ListRuns(c *gin.Context) {
 	ctx := c.Request.Context()
 	reqID := logger.RequestIDFromContext(ctx)
 
-	var filter runsvc.RunListFilter
+	if strings.TrimSpace(c.Query("limit")) != "" {
+		writeError(c, errcode.InvalidParam("limit is no longer supported; use page and page_size"))
+		return
+	}
+
+	filter := runsvc.RunListFilter{
+		TriggeredBy: strings.TrimSpace(c.Query("triggered_by")),
+		Keyword:     strings.TrimSpace(c.Query("keyword")),
+		Page:        1,
+		PageSize:    20,
+	}
 	if rawWFID := strings.TrimSpace(c.Query("workflow_id")); rawWFID != "" {
 		wfID, err := strconv.ParseInt(rawWFID, 10, 64)
 		if err != nil || wfID <= 0 {
@@ -129,13 +140,21 @@ func ListRuns(c *gin.Context) {
 		}
 		filter.Status = &st
 	}
-	if rawLimit := strings.TrimSpace(c.Query("limit")); rawLimit != "" {
-		limit, err := strconv.Atoi(rawLimit)
-		if err != nil || limit <= 0 {
-			writeError(c, errcode.InvalidParam("invalid limit"))
+	if rawPage := strings.TrimSpace(c.Query("page")); rawPage != "" {
+		p, err := strconv.Atoi(rawPage)
+		if err != nil || p <= 0 {
+			writeError(c, errcode.InvalidParam("page must be a positive integer"))
 			return
 		}
-		filter.Limit = limit
+		filter.Page = p
+	}
+	if rawPageSize := strings.TrimSpace(c.Query("page_size")); rawPageSize != "" {
+		ps, err := strconv.Atoi(rawPageSize)
+		if err != nil || ps < 1 || ps > 100 {
+			writeError(c, errcode.InvalidParam("page_size must be between 1 and 100"))
+			return
+		}
+		filter.PageSize = ps
 	}
 
 	res, err := service.Get().Run.ListRuns(ctx, filter)
@@ -277,7 +296,14 @@ func ApproveStep(c *gin.Context) {
 		return
 	}
 
-	detail, err := service.Get().Run.ApproveStep(ctx, runID, stepKey, *req.Approved, req.Comment)
+	detail, err := service.Get().Run.ApproveStep(ctx, runsvc.ApproveStepInput{
+		RunID:            runID,
+		StepKey:          stepKey,
+		Approved:         *req.Approved,
+		Comment:          req.Comment,
+		ApprovedByUserID: middleware.AuthUserIDFromContext(ctx),
+		ApprovedBy:       middleware.UserIDFromContext(ctx),
+	})
 	if err != nil {
 		writeError(c, err)
 		return

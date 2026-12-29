@@ -57,6 +57,8 @@ auth:
   jwt_secret: "e2e-test-jwt-secret"
   jwt_issuer: "forgeflow"
   jwt_ttl_hours: 4
+  login_rate_limit_rps: 500
+  login_rate_limit_burst: 500
 worker:
   builtin_local: true
   heartbeat_timeout_sec: 60

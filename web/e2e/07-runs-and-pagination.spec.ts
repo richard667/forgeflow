@@ -69,7 +69,7 @@ test.describe('Module 7: Run Detail, Approval Gate, Cancellation & Run History P
   test('TC-RUN-02: cancels an in-progress run waiting for approval', async ({ page }) => {
     await loginAsAdmin(page)
     const token = await page.evaluate(() => localStorage.getItem('forgeflow_token') || '')
-    const listResp = await page.request.get('/api/v1/workflows?limit=100', {
+    const listResp = await page.request.get('/api/v1/workflows?page=1&page_size=100', {
       headers: { Authorization: `Bearer ${token}` },
     })
     const listBody = (await listResp.json()) as { data: { items: Array<{ id: number; key: string }> } }

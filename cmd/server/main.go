@@ -19,6 +19,7 @@ import (
 	healthhandler "github.com/richard667/forgeflow/handler/health"
 	runhandler "github.com/richard667/forgeflow/handler/run"
 	skillhandler "github.com/richard667/forgeflow/handler/skill"
+	userhandler "github.com/richard667/forgeflow/handler/user"
 	webuihandler "github.com/richard667/forgeflow/handler/webui"
 	workerhandler "github.com/richard667/forgeflow/handler/worker"
 	wfhandler "github.com/richard667/forgeflow/handler/workflow"
@@ -55,6 +56,13 @@ func main() {
 	llm.Init()
 	service.Init()
 
+	// 启动期幂等初始化首个 admin 账号（DB 暂不可用时不阻塞 /healthz，由 /readyz 与首次登录懒重试）。
+	seedCtx, seedCancel := context.WithTimeout(ctx, 5*time.Second)
+	if err := service.Get().User.EnsureSeedAdmin(seedCtx); err != nil {
+		logger.Warn(ctx, "seed admin user on startup deferred until database is ready", zap.Error(err))
+	}
+	seedCancel()
+
 	// 服务启动恢复：在同一事务内清理重启瞬间滞留的孤儿任务、步骤与实例；若此时 DB 暂不可用，不阻塞 /healthz 启动，
 	// 但 runService 会在恢复成功前拒绝 Worker 领取新任务并在 DB 恢复后自动重试恢复（R04 / R40 / Spec 001 E1）。
 	recoverCtx, recoverCancel := context.WithTimeout(ctx, 5*time.Second)
@@ -79,6 +87,7 @@ func main() {
 
 	healthhandler.RegisterRoutes(router)
 	authhandler.RegisterRoutes(router)
+	userhandler.RegisterRoutes(router)
 	skillhandler.RegisterRoutes(router)
 	workerhandler.RegisterRoutes(router)
 	agenthandler.RegisterRoutes(router)

@@ -26,7 +26,7 @@ func platformSecretsFromConfig() []string {
 	if cfg == nil {
 		return nil
 	}
-	secrets := make([]string, 0, 4+len(cfg.Auth.Users))
+	secrets := make([]string, 0, 5)
 	if cfg.Database.DSN != "" {
 		secrets = append(secrets, cfg.Database.DSN)
 	}
@@ -36,10 +36,8 @@ func platformSecretsFromConfig() []string {
 	if cfg.Crypto.MasterKey != "" {
 		secrets = append(secrets, cfg.Crypto.MasterKey)
 	}
-	for _, pw := range cfg.Auth.Users {
-		if pw != "" {
-			secrets = append(secrets, pw)
-		}
+	if cfg.Auth.AdminPassword != "" {
+		secrets = append(secrets, cfg.Auth.AdminPassword)
 	}
 	return secrets
 }

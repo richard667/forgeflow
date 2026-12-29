@@ -13,7 +13,7 @@ import {
 } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { api, ApiError } from '../api/client'
+import { api, ApiError, getStoredUser } from '../api/client'
 import { Pagination } from '../components/Pagination'
 import type { EnrollTokenDTO, WorkerDTO } from '../types/workflow'
 
@@ -30,6 +30,7 @@ function workerStatusBadge(status: WorkerDTO['status']) {
 
 export function WorkerListPage() {
   const navigate = useNavigate()
+  const isAdmin = getStoredUser()?.role === 'admin'
   const [workers, setWorkers] = useState<WorkerDTO[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
@@ -154,19 +155,21 @@ export function WorkerListPage() {
             <RefreshCw className="h-4 w-4" />
             刷新
           </button>
-          <button
-            type="button"
-            onClick={() => {
-              setGenerated(null)
-              setEnrollNote('')
-              setEnrollError('')
-              setEnrollOpen(true)
-            }}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700"
-          >
-            <Plus className="h-4 w-4" />
-            接入远程节点
-          </button>
+          {isAdmin && (
+            <button
+              type="button"
+              onClick={() => {
+                setGenerated(null)
+                setEnrollNote('')
+                setEnrollError('')
+                setEnrollOpen(true)
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700"
+            >
+              <Plus className="h-4 w-4" />
+              接入远程节点
+            </button>
+          )}
         </div>
       </div>
 
@@ -243,28 +246,30 @@ export function WorkerListPage() {
                     )}
                   </div>
 
-                  <div className="flex items-center gap-2">
-                    {!w.revoked && !w.is_builtin && (
-                      <button
-                        type="button"
-                        onClick={() => void handleRevoke(w)}
-                        className="inline-flex items-center gap-1 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-xs font-medium text-amber-700 hover:bg-amber-100"
-                      >
-                        <ShieldOff className="h-3.5 w-3.5" />
-                        吊销凭证
-                      </button>
-                    )}
-                    {!w.is_builtin && (
-                      <button
-                        type="button"
-                        onClick={() => void handleDelete(w)}
-                        className="inline-flex items-center gap-1 rounded-lg border border-rose-200 px-2.5 py-1.5 text-xs font-medium text-rose-600 hover:bg-rose-50"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                        删除
-                      </button>
-                    )}
-                  </div>
+                  {isAdmin && (
+                    <div className="flex items-center gap-2">
+                      {!w.revoked && !w.is_builtin && (
+                        <button
+                          type="button"
+                          onClick={() => void handleRevoke(w)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-xs font-medium text-amber-700 hover:bg-amber-100"
+                        >
+                          <ShieldOff className="h-3.5 w-3.5" />
+                          吊销凭证
+                        </button>
+                      )}
+                      {!w.is_builtin && (
+                        <button
+                          type="button"
+                          onClick={() => void handleDelete(w)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-rose-200 px-2.5 py-1.5 text-xs font-medium text-rose-600 hover:bg-rose-50"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                          删除
+                        </button>
+                      )}
+                    </div>
+                  )}
                 </div>
 
                 {/* 发现的 CLI Runtime 清单 */}

@@ -5,6 +5,46 @@ export type HarnessProvider = 'claude' | 'codex' | 'opencode' | 'gemini'
 export type WorkspaceMode = 'in_place' | 'isolated_copy' | 'git_worktree'
 export type AgentBindingMode = 'pinned'
 export type AgentPermissionMode = 'readonly' | 'write_paths' | 'full_auto'
+export type UserRole = 'admin' | 'member'
+
+// === 团队成员与认证（RFC 004 / Spec 001） ===
+export interface AuthUserDTO {
+  id: number
+  username: string
+  display_name: string
+  role: UserRole
+}
+
+export interface UserDTO {
+  id: number
+  username: string
+  display_name: string
+  role: UserRole
+  disabled: boolean
+  created_at: string
+  updated_at: string
+}
+
+export interface UserCreatePayload {
+  username: string
+  display_name: string
+  password: string
+  role: UserRole
+}
+
+export interface UserUpdatePayload {
+  display_name: string
+  role: UserRole
+  disabled: boolean
+  password?: string
+}
+
+export interface PaginatedResult<T> {
+  items: T[]
+  total: number
+  page: number
+  page_size: number
+}
 
 // === Skill 管理（Spec 005） ===
 export interface SkillFileDTO {

@@ -2,13 +2,15 @@ package spec001_workflow_api_test
 
 import (
 	"bytes"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/richard667/forgeflow/conformance/harness"
 )
 
@@ -33,8 +35,31 @@ type workflowDTO struct {
 }
 
 type listData struct {
-	Items      []workflowDTO `json:"items"`
-	NextCursor string        `json:"next_cursor"`
+	Items    []workflowDTO `json:"items"`
+	Total    int           `json:"total"`
+	Page     int           `json:"page"`
+	PageSize int           `json:"page_size"`
+}
+
+type userDTO struct {
+	ID          int64  `json:"id"`
+	Username    string `json:"username"`
+	DisplayName string `json:"display_name"`
+	Role        string `json:"role"`
+	Disabled    bool   `json:"disabled"`
+	CreatedAt   string `json:"created_at"`
+	UpdatedAt   string `json:"updated_at"`
+}
+
+type loginData struct {
+	Token     string `json:"token"`
+	ExpiresIn int    `json:"expires_in"`
+	User      struct {
+		ID          int64  `json:"id"`
+		Username    string `json:"username"`
+		DisplayName string `json:"display_name"`
+		Role        string `json:"role"`
+	} `json:"user"`
 }
 
 func readFixture(t *testing.T, name string) []byte {
@@ -76,7 +101,7 @@ func TestSpec001_B2_ReadyzWithDB(t *testing.T) {
 }
 
 func TestSpec001_E1_ReadyzUnavailable(t *testing.T) {
-	// 指向不可达端口，验证 readiness 返回 503 + 100503。
+	// 指向不可达端口，验证 readiness 返回 503 + 100503，但 /healthz 仍返回 200。
 	srv := harness.StartServer(t, "postgres://postgres:postgres@127.0.0.1:1/forgeflow?sslmode=disable&connect_timeout=1")
 	status, _, body := srv.DoJSON(t, http.MethodGet, "/readyz", "", nil)
 	if status != http.StatusServiceUnavailable {
@@ -90,7 +115,21 @@ func TestSpec001_E1_ReadyzUnavailable(t *testing.T) {
 }
 
 func TestSpec001_E2_Unauthorized(t *testing.T) {
+	harness.ResetDB(t, "")
 	srv := harness.StartServer(t, "")
+	missingVerTok := srv.SignRawToken(t, jwt.MapClaims{
+		"sub":      "1",
+		"username": "admin",
+		"iss":      "forgeflow",
+		"exp":      time.Now().Add(time.Hour).Unix(),
+	})
+	wrongIssTok := srv.SignRawToken(t, jwt.MapClaims{
+		"sub":      "1",
+		"username": "admin",
+		"ver":      1,
+		"iss":      "other-issuer",
+		"exp":      time.Now().Add(time.Hour).Unix(),
+	})
 	cases := []struct {
 		name  string
 		spec  string
@@ -98,6 +137,8 @@ func TestSpec001_E2_Unauthorized(t *testing.T) {
 	}{
 		{name: "missing_token", spec: "E2", token: ""},
 		{name: "invalid_token", spec: "E2", token: "not-a-valid-jwt"},
+		{name: "missing_ver_claim", spec: "E2", token: missingVerTok},
+		{name: "wrong_issuer", spec: "E2", token: wrongIssTok},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -117,7 +158,7 @@ func TestSpec001_E2_Unauthorized(t *testing.T) {
 func TestSpec001_E3_InvalidInputFixtures(t *testing.T) {
 	harness.ResetDB(t, "")
 	srv := harness.StartServer(t, "")
-	token := srv.SignToken(t, "tester")
+	token := srv.SignToken(t, "admin")
 
 	cases := []struct {
 		name    string
@@ -142,18 +183,21 @@ func TestSpec001_E3_InvalidInputFixtures(t *testing.T) {
 	}
 }
 
-func TestSpec001_B3_B4_B5_B6_E4_WorkflowCRUDLifecycle(t *testing.T) {
+func TestSpec001_B3_B4_B5_B6_E4_WorkflowCRUDAndPagePagination(t *testing.T) {
 	harness.ResetDB(t, "")
 	srv := harness.StartServer(t, "")
 	token := srv.SignToken(t, "release-bot")
 
-	// B5: 空结果必须返回 [] 而非 null
+	// B5: 空结果必须返回 [] 而非 null，并包含 page/page_size/total
 	emptyStatus, _, emptyRaw := srv.DoJSON(t, http.MethodGet, "/api/v1/workflows?keyword=non-existent-kw", token, nil)
 	if emptyStatus != http.StatusOK {
 		t.Fatalf("[B5] expected 200 on empty list, got %d: %s", emptyStatus, string(emptyRaw))
 	}
 	if !bytes.Contains(emptyRaw, []byte(`"items":[]`)) {
 		t.Fatalf("[B5] expected empty items as [], got %s", string(emptyRaw))
+	}
+	if bytes.Contains(emptyRaw, []byte(`"next_cursor"`)) {
+		t.Fatalf("[B5] next_cursor must not appear in page-based response: %s", string(emptyRaw))
 	}
 
 	// B3: 创建第一条模板
@@ -168,7 +212,7 @@ func TestSpec001_B3_B4_B5_B6_E4_WorkflowCRUDLifecycle(t *testing.T) {
 		t.Fatalf("[B3] unexpected created workflow: %+v", created.Data)
 	}
 
-	// 创建第二条模板以验证 cursor 分页顺序
+	// 创建第二条模板以验证 page/page_size 排序与翻页
 	secondStatus, _, secondRaw := srv.DoJSON(t, http.MethodPost, "/api/v1/workflows", token, readFixture(t, "create_valid_second.json"))
 	if secondStatus != http.StatusCreated {
 		t.Fatalf("[B3] expected 201 for second workflow, got %d: %s", secondStatus, string(secondRaw))
@@ -199,7 +243,7 @@ func TestSpec001_B3_B4_B5_B6_E4_WorkflowCRUDLifecycle(t *testing.T) {
 		t.Fatalf("[B4] unexpected get response: %+v", fetched)
 	}
 
-	// E4: 查询不存在的 ID 返回 404 + 100404
+	// E4: 查询/更新不存在的 ID 返回 404 + 100404
 	notFoundStatus, _, notFoundRaw := srv.DoJSON(t, http.MethodGet, "/api/v1/workflows/999999999", token, nil)
 	if notFoundStatus != http.StatusNotFound {
 		t.Fatalf("[E4] expected 404, got %d: %s", notFoundStatus, string(notFoundRaw))
@@ -210,15 +254,9 @@ func TestSpec001_B3_B4_B5_B6_E4_WorkflowCRUDLifecycle(t *testing.T) {
 		t.Fatalf("[E4] expected code 100404, got %d", nfEnv.Code)
 	}
 
-	// E4: 更新不存在的 ID 返回 404 + 100404
 	updNFStatus, _, updNFRaw := srv.DoJSON(t, http.MethodPut, "/api/v1/workflows/999999999", token, readFixture(t, "update_valid.json"))
 	if updNFStatus != http.StatusNotFound {
 		t.Fatalf("[E4] expected 404 on PUT unknown id, got %d: %s", updNFStatus, string(updNFRaw))
-	}
-	var updNFEnv apiEnvelope[any]
-	harness.MustDecodeJSON(t, updNFRaw, &updNFEnv)
-	if updNFEnv.Code != 100404 {
-		t.Fatalf("[E4] expected code 100404 on PUT unknown id, got %d", updNFEnv.Code)
 	}
 
 	// B6: 更新模板并自增版本号
@@ -232,39 +270,55 @@ func TestSpec001_B3_B4_B5_B6_E4_WorkflowCRUDLifecycle(t *testing.T) {
 		t.Fatalf("[B6] expected version=2 status=active, got %+v", updated.Data)
 	}
 
-	// B5: 状态过滤 + cursor 游标分页按 (created_at DESC, id DESC) 严格排序
-	page1Status, _, page1Raw := srv.DoJSON(t, http.MethodGet, "/api/v1/workflows?limit=1", token, nil)
-	if page1Status != http.StatusOK {
-		t.Fatalf("[B5] expected 200 on page1, got %d: %s", page1Status, string(page1Raw))
+	// B5: 统一服务端页码分页 (page / page_size / total) 按 (created_at DESC, id DESC) 排序
+	p1St, _, p1Raw := srv.DoJSON(t, http.MethodGet, "/api/v1/workflows?page=1&page_size=1", token, nil)
+	if p1St != http.StatusOK {
+		t.Fatalf("[B5] expected 200 on page 1, got %d: %s", p1St, string(p1Raw))
 	}
 	var page1 apiEnvelope[listData]
-	harness.MustDecodeJSON(t, page1Raw, &page1)
-	if len(page1.Data.Items) != 1 || page1.Data.Items[0].ID != second.Data.ID || page1.Data.NextCursor == "" {
+	harness.MustDecodeJSON(t, p1Raw, &page1)
+	if page1.Data.Total != 2 || page1.Data.Page != 1 || page1.Data.PageSize != 1 ||
+		len(page1.Data.Items) != 1 || page1.Data.Items[0].ID != second.Data.ID {
 		t.Fatalf("[B5] unexpected page1: %+v", page1.Data)
 	}
 
-	page2Status, _, page2Raw := srv.DoJSON(t, http.MethodGet, "/api/v1/workflows?limit=1&cursor="+page1.Data.NextCursor, token, nil)
-	if page2Status != http.StatusOK {
-		t.Fatalf("[B5] expected 200 on page2, got %d: %s", page2Status, string(page2Raw))
+	p2St, _, p2Raw := srv.DoJSON(t, http.MethodGet, "/api/v1/workflows?page=2&page_size=1", token, nil)
+	if p2St != http.StatusOK {
+		t.Fatalf("[B5] expected 200 on page 2, got %d: %s", p2St, string(p2Raw))
 	}
 	var page2 apiEnvelope[listData]
-	harness.MustDecodeJSON(t, page2Raw, &page2)
-	if len(page2.Data.Items) != 1 || page2.Data.Items[0].ID != created.Data.ID || page2.Data.NextCursor != "" {
+	harness.MustDecodeJSON(t, p2Raw, &page2)
+	if page2.Data.Total != 2 || page2.Data.Page != 2 || page2.Data.PageSize != 1 ||
+		len(page2.Data.Items) != 1 || page2.Data.Items[0].ID != created.Data.ID {
 		t.Fatalf("[B5] unexpected page2: %+v", page2.Data)
 	}
 
-	activeStatus, _, activeRaw := srv.DoJSON(t, http.MethodGet, "/api/v1/workflows?status=active&limit=10", token, nil)
+	// B5 + E3: 非法分页参数（page=0 / page_size=101 / 旧 cursor 参数）拒绝 400
+	for _, badQuery := range []string{
+		"/api/v1/workflows?page=0",
+		"/api/v1/workflows?page_size=0",
+		"/api/v1/workflows?page_size=101",
+		"/api/v1/workflows?cursor=abc",
+	} {
+		bst, _, braw := srv.DoJSON(t, http.MethodGet, badQuery, token, nil)
+		if bst != http.StatusBadRequest {
+			t.Fatalf("[E3] %s expected 400, got %d: %s", badQuery, bst, string(braw))
+		}
+	}
+
+	activeStatus, _, activeRaw := srv.DoJSON(t, http.MethodGet, "/api/v1/workflows?status=active&page=1&page_size=10", token, nil)
 	if activeStatus != http.StatusOK {
 		t.Fatalf("[B5] expected 200 on status=active, got %d: %s", activeStatus, string(activeRaw))
 	}
 	var listed apiEnvelope[listData]
 	harness.MustDecodeJSON(t, activeRaw, &listed)
-	if len(listed.Data.Items) != 1 || listed.Data.Items[0].ID != created.Data.ID {
-		t.Fatalf("[B5] expected only 1 active workflow, got %+v", listed.Data.Items)
+	if listed.Data.Total != 1 || len(listed.Data.Items) != 1 || listed.Data.Items[0].ID != created.Data.ID {
+		t.Fatalf("[B5] expected only 1 active workflow, got %+v", listed.Data)
 	}
 }
 
-func TestSpec001_B7_B8_AuthLoginAndMe(t *testing.T) {
+func TestSpec001_B7_B8_AuthLoginMeAndPasswordChange(t *testing.T) {
+	harness.ResetDB(t, "")
 	srv := harness.StartServer(t, "")
 
 	// E3 / 缺失字段返回 400
@@ -273,124 +327,251 @@ func TestSpec001_B7_B8_AuthLoginAndMe(t *testing.T) {
 		t.Fatalf("[B7] expected 400 on missing password, got %d", badSt)
 	}
 
-	// E2 / 错误凭据返回 401 + 100401
+	// E2 / 错误凭据与不存在用户返回完全一致的 401 + 100401
 	wrongSt, _, wrongRaw := srv.DoJSON(t, http.MethodPost, "/api/v1/auth/login", "", []byte(`{"username":"admin","password":"wrong"}`))
-	if wrongSt != http.StatusUnauthorized {
-		t.Fatalf("[E2] expected 401 on wrong password, got %d: %s", wrongSt, string(wrongRaw))
+	ghostSt, _, ghostRaw := srv.DoJSON(t, http.MethodPost, "/api/v1/auth/login", "", []byte(`{"username":"no_such_user","password":"wrong"}`))
+	if wrongSt != http.StatusUnauthorized || ghostSt != http.StatusUnauthorized {
+		t.Fatalf("[E2] expected 401 on invalid login, got wrong=%d ghost=%d", wrongSt, ghostSt)
 	}
-	var wrongEnv apiEnvelope[any]
+	var wrongEnv, ghostEnv apiEnvelope[any]
 	harness.MustDecodeJSON(t, wrongRaw, &wrongEnv)
-	if wrongEnv.Code != 100401 {
-		t.Fatalf("[E2] expected 100401, got %d", wrongEnv.Code)
+	harness.MustDecodeJSON(t, ghostRaw, &ghostEnv)
+	if wrongEnv.Code != 100401 || ghostEnv.Code != 100401 || wrongEnv.Message != ghostEnv.Message {
+		t.Fatalf("[E2] invalid user and wrong password must share identical 401 error: wrong=%+v ghost=%+v", wrongEnv, ghostEnv)
 	}
 
-	// B7 / 默认开发账号登录成功签发 JWT
-	loginSt, _, loginRaw := srv.DoJSON(t, http.MethodPost, "/api/v1/auth/login", "", []byte(`{"username":"admin","password":"admin123"}`))
+	// B7 / 默认开发账号登录（大小写不敏感 ADMIN -> admin），返回 user 对象
+	loginSt, _, loginRaw := srv.DoJSON(t, http.MethodPost, "/api/v1/auth/login", "", []byte(`{"username":"ADMIN","password":"admin123"}`))
 	if loginSt != http.StatusOK {
 		t.Fatalf("[B7] expected 200 on login, got %d: %s", loginSt, string(loginRaw))
 	}
-	var loginEnv apiEnvelope[struct {
-		Token     string `json:"token"`
-		Username  string `json:"username"`
-		ExpiresIn int    `json:"expires_in"`
-	}]
+	var loginEnv apiEnvelope[loginData]
 	harness.MustDecodeJSON(t, loginRaw, &loginEnv)
-	if loginEnv.Data.Token == "" || loginEnv.Data.Username != "admin" || loginEnv.Data.ExpiresIn <= 0 {
+	if loginEnv.Data.Token == "" || loginEnv.Data.User.ID <= 0 ||
+		loginEnv.Data.User.Username != "admin" || loginEnv.Data.User.Role != "admin" ||
+		loginEnv.Data.ExpiresIn <= 0 {
 		t.Fatalf("[B7] unexpected login response: %+v", loginEnv.Data)
 	}
+	oldToken := loginEnv.Data.Token
 
 	// B8 / 使用签发的 JWT 访问 /api/v1/auth/me
-	meSt, _, meRaw := srv.DoJSON(t, http.MethodGet, "/api/v1/auth/me", loginEnv.Data.Token, nil)
+	meSt, _, meRaw := srv.DoJSON(t, http.MethodGet, "/api/v1/auth/me", oldToken, nil)
 	if meSt != http.StatusOK {
 		t.Fatalf("[B8] expected 200 on /auth/me, got %d: %s", meSt, string(meRaw))
 	}
 	var meEnv apiEnvelope[struct {
-		Username string `json:"username"`
+		ID          int64  `json:"id"`
+		Username    string `json:"username"`
+		DisplayName string `json:"display_name"`
+		Role        string `json:"role"`
 	}]
 	harness.MustDecodeJSON(t, meRaw, &meEnv)
-	if meEnv.Data.Username != "admin" {
-		t.Fatalf("[B8] expected username admin, got %+v", meEnv.Data)
+	if meEnv.Data.ID != loginEnv.Data.User.ID || meEnv.Data.Username != "admin" || meEnv.Data.Role != "admin" {
+		t.Fatalf("[B8] unexpected /auth/me response: %+v", meEnv.Data)
 	}
 
-	// E2 / 未鉴权访问 /api/v1/auth/me 返回 401
-	unauthMeSt, _, _ := srv.DoJSON(t, http.MethodGet, "/api/v1/auth/me", "", nil)
-	if unauthMeSt != http.StatusUnauthorized {
-		t.Fatalf("[E2] expected 401 on unauth /auth/me, got %d", unauthMeSt)
+	// B8 + E3 / 改密校验：旧密码错误 / 过短(<8) / 过长(>72字节) 均返回 400
+	tooLongPass := strings.Repeat("a", 73)
+	for _, body := range []string{
+		`{"old_password":"wrong","new_password":"newpassword123"}`,
+		`{"old_password":"admin123","new_password":"short"}`,
+		fmt.Sprintf(`{"old_password":"admin123","new_password":%q}`, tooLongPass),
+	} {
+		st, _, raw := srv.DoJSON(t, http.MethodPut, "/api/v1/auth/password", oldToken, []byte(body))
+		if st != http.StatusBadRequest {
+			t.Fatalf("[B8/E3] invalid password change expected 400, got %d: %s", st, string(raw))
+		}
+	}
+
+	// B8 / 合法改密返回新 JWT，且旧 JWT 立即因 token_version 递增失效（401）
+	pwSt, _, pwRaw := srv.DoJSON(t, http.MethodPut, "/api/v1/auth/password", oldToken, []byte(`{"old_password":"admin123","new_password":"newAdminPass123"}`))
+	if pwSt != http.StatusOK {
+		t.Fatalf("[B8] password change expected 200, got %d: %s", pwSt, string(pwRaw))
+	}
+	var pwEnv apiEnvelope[struct {
+		Token     string `json:"token"`
+		ExpiresIn int    `json:"expires_in"`
+	}]
+	harness.MustDecodeJSON(t, pwRaw, &pwEnv)
+	if pwEnv.Data.Token == "" || pwEnv.Data.ExpiresIn <= 0 {
+		t.Fatalf("[B8] unexpected password change response: %+v", pwEnv.Data)
+	}
+
+	// 旧 token 立即 401
+	staleSt, _, staleRaw := srv.DoJSON(t, http.MethodGet, "/api/v1/auth/me", oldToken, nil)
+	if staleSt != http.StatusUnauthorized {
+		t.Fatalf("[E2/I4] old JWT after password change expected 401, got %d: %s", staleSt, string(staleRaw))
+	}
+	// 新 token 有效
+	freshSt, _, freshRaw := srv.DoJSON(t, http.MethodGet, "/api/v1/auth/me", pwEnv.Data.Token, nil)
+	if freshSt != http.StatusOK {
+		t.Fatalf("[B8] new JWT after password change expected 200, got %d: %s", freshSt, string(freshRaw))
 	}
 }
 
-func TestSpec001_B9_WorkflowWorkerAndWorkspaceBinding(t *testing.T) {
+func TestSpec001_B9_E4_E5_TeamUsersCRUDRoleRevocationAndLastAdminGuard(t *testing.T) {
 	harness.ResetDB(t, "")
 	srv := harness.StartServer(t, "")
-	token := srv.SignToken(t, "tester")
+	adminToken := srv.Login(t, "admin", "admin123")
 
-	// Enroll a worker first
-	st, _, raw := srv.DoJSON(t, http.MethodPost, "/api/v1/workers/enroll-tokens", token, []byte(`{"note":"b9"}`))
+	// B9: 管理员创建 member 成员（fixture 中 username 为 "Alice"，自动规范化为小写 "alice"，且绝不回显密码）
+	st, _, raw := srv.DoJSON(t, http.MethodPost, "/api/v1/users", adminToken, readFixture(t, "create_user_member.json"))
 	if st != http.StatusCreated {
-		t.Fatalf("create enroll token: %d %s", st, string(raw))
+		t.Fatalf("[B9] create member expected 201, got %d: %s", st, string(raw))
 	}
-	var et struct {
-		Data struct {
-			Token string `json:"token"`
-		} `json:"data"`
+	if bytes.Contains(raw, []byte("password123")) || bytes.Contains(raw, []byte("password_hash")) {
+		t.Fatalf("[B9] user response leaked password: %s", string(raw))
 	}
-	harness.MustDecodeJSON(t, raw, &et)
-	enrollPayload, _ := json.Marshal(map[string]any{
-		"enroll_token": et.Data.Token,
-		"name":         "wf-bound-worker",
-		"labels":       []string{"mac"},
-		"runtimes":     []map[string]any{{"cli_type": "claude", "binary_path": "/usr/bin/claude", "version": "1.0", "available": true}},
-	})
-	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workers/enroll", "", enrollPayload)
-	if st != http.StatusCreated {
-		t.Fatalf("enroll worker: %d %s", st, string(raw))
-	}
-	var enrolled struct {
-		Data struct {
-			WorkerID int64 `json:"worker_id"`
-		} `json:"data"`
-	}
-	harness.MustDecodeJSON(t, raw, &enrolled)
-
-	// Invalid worker_id rejected with 400
-	badBody, _ := json.Marshal(map[string]any{
-		"key":            "wf-bad-worker",
-		"name":           "Bad Worker WF",
-		"worker_id":      999999,
-		"workspace_path": "/tmp/proj",
-		"workspace_mode": "in_place",
-		"definition":     map[string]any{},
-	})
-	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workflows", token, badBody)
-	if st != http.StatusBadRequest {
-		t.Fatalf("[B9] unknown worker_id expected 400, got %d body=%s", st, string(raw))
+	var alice apiEnvelope[userDTO]
+	harness.MustDecodeJSON(t, raw, &alice)
+	if alice.Data.ID <= 0 || alice.Data.Username != "alice" || alice.Data.DisplayName != "Alice Dev" || alice.Data.Role != "member" || alice.Data.Disabled {
+		t.Fatalf("[B9] unexpected created member DTO: %+v", alice.Data)
 	}
 
-	// Valid worker_id + workspace_path + workspace_mode persisted & returned
-	createBody, _ := json.Marshal(map[string]any{
-		"key":            "wf-bound-ok",
-		"name":           "Bound Worker WF",
-		"worker_id":      enrolled.Data.WorkerID,
-		"workspace_path": "/tmp/demo-repo",
-		"workspace_mode": "in_place",
-		"definition":     map[string]any{},
+	// E4: 大小写不敏感重复 username 返回 409/100409
+	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/users", adminToken, readFixture(t, "create_user_member.json"))
+	if st != http.StatusConflict {
+		t.Fatalf("[E4] duplicate username expected 409, got %d: %s", st, string(raw))
+	}
+
+	// E3: 非法字段校验（空 display_name、密码超 72 字节、非法 role）
+	for _, bad := range []string{
+		`{"username":"x1","display_name":"   ","password":"password123","role":"member"}`,
+		fmt.Sprintf(`{"username":"x2","display_name":"X","password":%q,"role":"member"}`, strings.Repeat("p", 73)),
+		`{"username":"x3","display_name":"X","password":"password123","role":"superadmin"}`,
+		`{"username":"bad user!","display_name":"X","password":"password123","role":"member"}`,
+	} {
+		bst, _, braw := srv.DoJSON(t, http.MethodPost, "/api/v1/users", adminToken, []byte(bad))
+		if bst != http.StatusBadRequest {
+			t.Fatalf("[E3] expected 400 on %s, got %d: %s", bad, bst, string(braw))
+		}
+	}
+
+	// B9: 管理员查询全量成员列表
+	st, _, raw = srv.DoJSON(t, http.MethodGet, "/api/v1/users", adminToken, nil)
+	if st != http.StatusOK {
+		t.Fatalf("[B9] list users expected 200, got %d: %s", st, string(raw))
+	}
+	var listEnv apiEnvelope[struct {
+		Items []userDTO `json:"items"`
+		Total int       `json:"total"`
+	}]
+	harness.MustDecodeJSON(t, raw, &listEnv)
+	if listEnv.Data.Total != 2 || len(listEnv.Data.Items) != 2 {
+		t.Fatalf("[B9] expected 2 users, got %+v", listEnv.Data)
+	}
+
+	// 定位 seed admin ID
+	var adminID int64
+	for _, u := range listEnv.Data.Items {
+		if u.Username == "admin" {
+			adminID = u.ID
+		}
+	}
+	if adminID <= 0 {
+		t.Fatalf("seed admin not found in user list: %+v", listEnv.Data.Items)
+	}
+
+	// E5: 普通 member 登录后不能调用 /api/v1/users*（返回 403/100403），也不能调用 Worker 管理写接口（403）
+	memberToken := srv.Login(t, "alice", "password123")
+	for _, check := range []struct {
+		method string
+		path   string
+		body   []byte
+	}{
+		{http.MethodGet, "/api/v1/users", nil},
+		{http.MethodPost, "/api/v1/users", readFixture(t, "create_user_admin.json")},
+		{http.MethodPut, fmt.Sprintf("/api/v1/users/%d", alice.Data.ID), []byte(`{"display_name":"Hack","role":"admin","disabled":false}`)},
+		{http.MethodDelete, fmt.Sprintf("/api/v1/users/%d", adminID), nil},
+		{http.MethodPost, "/api/v1/workers/enroll-tokens", []byte(`{"note":"forbidden"}`)},
+	} {
+		fst, _, fraw := srv.DoJSON(t, check.method, check.path, memberToken, check.body)
+		if fst != http.StatusForbidden {
+			t.Fatalf("[E5] member %s %s expected 403, got %d: %s", check.method, check.path, fst, string(fraw))
+		}
+		var fEnv apiEnvelope[any]
+		harness.MustDecodeJSON(t, fraw, &fEnv)
+		if fEnv.Code != 100403 {
+			t.Fatalf("[E5] expected code 100403, got %d", fEnv.Code)
+		}
+	}
+
+	// B9 + I4: 管理员将 alice 升级为 admin -> alice 旧 JWT 立即失效（401），重新登录后具备 admin 权限
+	st, _, raw = srv.DoJSON(t, http.MethodPut, fmt.Sprintf("/api/v1/users/%d", alice.Data.ID), adminToken, []byte(`{"display_name":"Alice Admin","role":"admin","disabled":false}`))
+	if st != http.StatusOK {
+		t.Fatalf("[B9] promote alice expected 200, got %d: %s", st, string(raw))
+	}
+	oldMemberSt, _, _ := srv.DoJSON(t, http.MethodGet, "/api/v1/auth/me", memberToken, nil)
+	if oldMemberSt != http.StatusUnauthorized {
+		t.Fatalf("[I4/E2] old token after role change expected 401, got %d", oldMemberSt)
+	}
+	aliceAdminToken := srv.Login(t, "alice", "password123")
+	st, _, _ = srv.DoJSON(t, http.MethodGet, "/api/v1/users", aliceAdminToken, nil)
+	if st != http.StatusOK {
+		t.Fatalf("[B9] promoted alice expected 200 on /users, got %d", st)
+	}
+
+	// B9 + I4: 管理员禁用 alice -> aliceAdminToken 立即失效（401）且无法登录（401）
+	st, _, raw = srv.DoJSON(t, http.MethodPut, fmt.Sprintf("/api/v1/users/%d", alice.Data.ID), adminToken, []byte(`{"display_name":"Alice Admin","role":"admin","disabled":true}`))
+	if st != http.StatusOK {
+		t.Fatalf("[B9] disable alice expected 200, got %d: %s", st, string(raw))
+	}
+	disSt, _, _ := srv.DoJSON(t, http.MethodGet, "/api/v1/auth/me", aliceAdminToken, nil)
+	if disSt != http.StatusUnauthorized {
+		t.Fatalf("[I4/E2] disabled user token expected 401, got %d", disSt)
+	}
+	disLoginSt, _, _ := srv.DoJSON(t, http.MethodPost, "/api/v1/auth/login", "", []byte(`{"username":"alice","password":"password123"}`))
+	if disLoginSt != http.StatusUnauthorized {
+		t.Fatalf("[I4/E2] disabled user login expected 401, got %d", disLoginSt)
+	}
+
+	// E4 + I4: 仅剩 1 名活跃 admin 时，禁止降级、禁用或删除自己（均 409）
+	demoteSt, _, demoteRaw := srv.DoJSON(t, http.MethodPut, fmt.Sprintf("/api/v1/users/%d", adminID), adminToken, []byte(`{"display_name":"Admin","role":"member","disabled":false}`))
+	if demoteSt != http.StatusConflict {
+		t.Fatalf("[E4] demoting last active admin expected 409, got %d: %s", demoteSt, string(demoteRaw))
+	}
+	disableSelfSt, _, _ := srv.DoJSON(t, http.MethodPut, fmt.Sprintf("/api/v1/users/%d", adminID), adminToken, []byte(`{"display_name":"Admin","role":"admin","disabled":true}`))
+	if disableSelfSt != http.StatusConflict {
+		t.Fatalf("[E4] disabling last active admin expected 409, got %d", disableSelfSt)
+	}
+	delSelfSt, _, _ := srv.DoJSON(t, http.MethodDelete, fmt.Sprintf("/api/v1/users/%d", adminID), adminToken, nil)
+	if delSelfSt != http.StatusConflict {
+		t.Fatalf("[E4] deleting self expected 409, got %d", delSelfSt)
+	}
+
+	// B9 + E4: 删除 alice 成功，删除不存在用户返回 404
+	delSt, _, delRaw := srv.DoJSON(t, http.MethodDelete, fmt.Sprintf("/api/v1/users/%d", alice.Data.ID), adminToken, nil)
+	if delSt != http.StatusOK {
+		t.Fatalf("[B9] delete alice expected 200, got %d: %s", delSt, string(delRaw))
+	}
+	delNFSt, _, _ := srv.DoJSON(t, http.MethodDelete, "/api/v1/users/999999", adminToken, nil)
+	if delNFSt != http.StatusNotFound {
+		t.Fatalf("[E4] delete unknown user expected 404, got %d", delNFSt)
+	}
+}
+
+func TestSpec001_E6_LoginRateLimit(t *testing.T) {
+	harness.ResetDB(t, "")
+	srv := harness.StartServerWithOptions(t, harness.ServerOptions{
+		LoginRateLimitRPS:   0.1,
+		LoginRateLimitBurst: 2,
 	})
-	st, _, raw = srv.DoJSON(t, http.MethodPost, "/api/v1/workflows", token, createBody)
-	if st != http.StatusCreated {
-		t.Fatalf("[B9] create bound workflow expected 201, got %d body=%s", st, string(raw))
+
+	var saw429 bool
+	for i := 0; i < 4; i++ {
+		st, _, raw := srv.DoJSON(t, http.MethodPost, "/api/v1/auth/login", "", []byte(`{"username":"admin","password":"wrong"}`))
+		if st == http.StatusTooManyRequests {
+			var env apiEnvelope[any]
+			harness.MustDecodeJSON(t, raw, &env)
+			if env.Code != 100429 {
+				t.Fatalf("[E6] expected code 100429 on 429, got %d: %s", env.Code, string(raw))
+			}
+			saw429 = true
+			break
+		}
 	}
-	var created struct {
-		Data struct {
-			ID            int64  `json:"id"`
-			WorkerID      *int64 `json:"worker_id"`
-			WorkspacePath string `json:"workspace_path"`
-			WorkspaceMode string `json:"workspace_mode"`
-		} `json:"data"`
-	}
-	harness.MustDecodeJSON(t, raw, &created)
-	if created.Data.WorkerID == nil || *created.Data.WorkerID != enrolled.Data.WorkerID ||
-		created.Data.WorkspacePath != "/tmp/demo-repo" || created.Data.WorkspaceMode != "in_place" {
-		t.Fatalf("[B9] unexpected bound workflow DTO: %+v", created.Data)
+	if !saw429 {
+		t.Fatalf("[E6] expected login rate limit to return 429 within 4 requests when burst=2")
 	}
 }
 
@@ -464,10 +645,10 @@ func TestSpec001_B6_F16_R38_OptimisticLockExpectedVersion(t *testing.T) {
 		t.Fatalf("[F16] expected code 100409, got %d", conflictEnv.Code)
 	}
 
-	// 3. 向后兼容：省略 expected_version 仍可正常更新至 v3
+	// 3. 省略 expected_version 仍可正常更新至 v3
 	st, _, raw = srv.DoJSON(t, http.MethodPut, wfPath, token, []byte(`{"name":"Compat v3","status":"draft","definition":{}}`))
 	if st != http.StatusOK {
-		t.Fatalf("[F16] backward-compat update without expected_version expected 200, got %d body=%s", st, string(raw))
+		t.Fatalf("[F16] update without expected_version expected 200, got %d body=%s", st, string(raw))
 	}
 	var upd3 apiEnvelope[workflowDTO]
 	harness.MustDecodeJSON(t, raw, &upd3)

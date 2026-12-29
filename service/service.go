@@ -8,6 +8,7 @@ import (
 	"github.com/richard667/forgeflow/service/health"
 	"github.com/richard667/forgeflow/service/run"
 	"github.com/richard667/forgeflow/service/skill"
+	"github.com/richard667/forgeflow/service/user"
 	"github.com/richard667/forgeflow/service/worker"
 	"github.com/richard667/forgeflow/service/workflow"
 )
@@ -15,6 +16,7 @@ import (
 // Registry 聚合所有业务领域服务接口。
 type Registry struct {
 	Health    health.HealthService
+	User      user.UserService
 	Workflow  workflow.WorkflowService
 	Run       run.RunService
 	Skill     skill.SkillService
@@ -31,9 +33,11 @@ var (
 // Init 在 main 中初始化所有领域服务单例（子服务内部通过 config.Get() 读取配置）。
 func Init() {
 	once.Do(func() {
+		userSvc := user.NewUserService()
 		runSvc := run.NewRunService()
 		s = &Registry{
-			Health:    health.NewHealthService(runSvc.EnsureRecovered),
+			Health:    health.NewHealthService(runSvc.EnsureRecovered, userSvc.EnsureSeedAdmin),
+			User:      userSvc,
 			Workflow:  workflow.NewWorkflowService(),
 			Run:       runSvc,
 			Skill:     skill.NewSkillService(),

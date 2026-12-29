@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"runtime/debug"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -101,6 +102,56 @@ func RateLimit(rps float64, burst int) gin.HandlerFunc {
 			logger.Warn(c.Request.Context(), "rate limit exceeded", zap.String("path", c.Request.URL.Path))
 			c.AbortWithStatusJSON(http.StatusTooManyRequests,
 				common.Fail(reqID, errcode.CodeTooManyRequests, "too many requests"))
+			return
+		}
+		c.Next()
+	}
+}
+
+// LoginRateLimit 为登录接口提供按客户端 IP 隔离的专项令牌桶限流（Spec 001 B7/E6）。
+func LoginRateLimit(rps float64, burst int) gin.HandlerFunc {
+	if rps <= 0 {
+		rps = 5
+	}
+	if burst <= 0 {
+		burst = 10
+	}
+	type ipBucket struct {
+		limiter  *rate.Limiter
+		lastSeen time.Time
+	}
+	var (
+		mu      sync.Mutex
+		buckets = make(map[string]*ipBucket)
+	)
+	return func(c *gin.Context) {
+		ip := c.ClientIP()
+		if ip == "" {
+			ip = "unknown"
+		}
+		now := time.Now()
+		mu.Lock()
+		if len(buckets) > 1024 {
+			for k, b := range buckets {
+				if now.Sub(b.lastSeen) > 10*time.Minute {
+					delete(buckets, k)
+				}
+			}
+		}
+		b, ok := buckets[ip]
+		if !ok {
+			b = &ipBucket{limiter: rate.NewLimiter(rate.Limit(rps), burst)}
+			buckets[ip] = b
+		}
+		b.lastSeen = now
+		allowed := b.limiter.Allow()
+		mu.Unlock()
+
+		if !allowed {
+			reqID := logger.RequestIDFromContext(c.Request.Context())
+			logger.Warn(c.Request.Context(), "login rate limit exceeded", zap.String("client_ip", ip))
+			c.AbortWithStatusJSON(http.StatusTooManyRequests,
+				common.Fail(reqID, errcode.CodeTooManyRequests, "too many login attempts, please retry later"))
 			return
 		}
 		c.Next()

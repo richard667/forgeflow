@@ -334,10 +334,10 @@ func TestSpec002_B3_B4_B5_B6_B7_B8_B9_B10_B11_B13_E4_ParallelApprovalRestartAndA
 		t.Fatalf("[B6/B11] expected gate=failed & final=skipped, got %+v", rejected.Steps)
 	}
 
-	// B13: 全量查询运行历史列表（不走游标分页，倒序返回全部记录）
+	// B13: 统一服务端页码分页查询运行历史列表（page/page_size/total，倒序返回）
 	st, _, listAllRaw := srv.DoJSON(t, http.MethodGet, "/api/v1/runs", token, nil)
 	if st != http.StatusOK {
-		t.Fatalf("[B13] list all runs failed: %d %s", st, string(listAllRaw))
+		t.Fatalf("[B13] list runs failed: %d %s", st, string(listAllRaw))
 	}
 	var listAll apiEnvelope[struct {
 		Items []struct {
@@ -346,12 +346,15 @@ func TestSpec002_B3_B4_B5_B6_B7_B8_B9_B10_B11_B13_E4_ParallelApprovalRestartAndA
 			WorkflowKey  string `json:"workflow_key"`
 			WorkflowName string `json:"workflow_name"`
 			Status       string `json:"status"`
+			TriggeredBy  string `json:"triggered_by"`
 		} `json:"items"`
-		Total int `json:"total"`
+		Total    int `json:"total"`
+		Page     int `json:"page"`
+		PageSize int `json:"page_size"`
 	}]
 	harness.MustDecodeJSON(t, listAllRaw, &listAll)
-	if listAll.Data.Total != 2 || len(listAll.Data.Items) != 2 {
-		t.Fatalf("[B13] expected 2 runs in full history, got %+v", listAll.Data)
+	if listAll.Data.Total != 2 || len(listAll.Data.Items) != 2 || listAll.Data.Page != 1 || listAll.Data.PageSize != 20 {
+		t.Fatalf("[B13] expected 2 runs with page=1 page_size=20, got %+v", listAll.Data)
 	}
 	if listAll.Data.Items[0].ID != run2.Data.ID || listAll.Data.Items[1].ID != runID {
 		t.Fatalf("[B13] expected newest-first ordering (%d then %d), got %+v", run2.Data.ID, runID, listAll.Data.Items)
@@ -360,23 +363,45 @@ func TestSpec002_B3_B4_B5_B6_B7_B8_B9_B10_B11_B13_E4_ParallelApprovalRestartAndA
 		t.Fatalf("[B13] expected workflow metadata populated, got %+v", listAll.Data.Items[0])
 	}
 
-	// B13 + E1: 按状态过滤与非法过滤参数校验
-	st, _, failedOnlyRaw := srv.DoJSON(t, http.MethodGet, fmt.Sprintf("/api/v1/runs?workflow_id=%d&status=failed", wf.Data.ID), token, nil)
+	// B13 + E1: 按状态过滤、triggered_by 过滤与非法参数校验
+	st, _, failedOnlyRaw := srv.DoJSON(t, http.MethodGet, fmt.Sprintf("/api/v1/runs?workflow_id=%d&status=failed&triggered_by=release-manager", wf.Data.ID), token, nil)
 	if st != http.StatusOK {
 		t.Fatalf("[B13] filter failed runs got %d: %s", st, string(failedOnlyRaw))
 	}
 	var failedOnly apiEnvelope[struct {
-		Items []map[string]any `json:"items"`
-		Total int              `json:"total"`
+		Items    []map[string]any `json:"items"`
+		Total    int              `json:"total"`
+		Page     int              `json:"page"`
+		PageSize int              `json:"page_size"`
 	}]
 	harness.MustDecodeJSON(t, failedOnlyRaw, &failedOnly)
 	if failedOnly.Data.Total != 1 {
 		t.Fatalf("[B13] expected 1 failed run, got %+v", failedOnly.Data)
 	}
 
-	st, _, badFilterRaw := srv.DoJSON(t, http.MethodGet, "/api/v1/runs?status=not_a_status", token, nil)
-	if st != http.StatusBadRequest {
-		t.Fatalf("[E1] expected 400 on invalid status filter, got %d: %s", st, string(badFilterRaw))
+	st, _, kwRaw := srv.DoJSON(t, http.MethodGet, fmt.Sprintf("/api/v1/runs?keyword=%s&page=1&page_size=10", listAll.Data.Items[0].WorkflowKey), token, nil)
+	if st != http.StatusOK {
+		t.Fatalf("[B13] keyword filter runs got %d: %s", st, string(kwRaw))
+	}
+	var kwResp apiEnvelope[struct {
+		Items []map[string]any `json:"items"`
+		Total int              `json:"total"`
+	}]
+	harness.MustDecodeJSON(t, kwRaw, &kwResp)
+	if kwResp.Data.Total != 2 || len(kwResp.Data.Items) != 2 {
+		t.Fatalf("[B13] expected 2 runs matching workflow_key keyword, got %+v", kwResp.Data)
+	}
+
+	for _, badURL := range []string{
+		"/api/v1/runs?status=not_a_status",
+		"/api/v1/runs?page=0",
+		"/api/v1/runs?page_size=101",
+		"/api/v1/runs?limit=10",
+	} {
+		st, _, badFilterRaw := srv.DoJSON(t, http.MethodGet, badURL, token, nil)
+		if st != http.StatusBadRequest {
+			t.Fatalf("[E1] %s expected 400, got %d: %s", badURL, st, string(badFilterRaw))
+		}
 	}
 }
 
@@ -1771,31 +1796,35 @@ func TestSpec002_B4_B13_F15_R38_TriggerExpectedVersionAndOptionalListLimit(t *te
 	pollRunStatus(t, srv, token, run1.Data.ID, "succeeded")
 	pollRunStatus(t, srv, token, run2.Data.ID, "succeeded")
 
-	// Default list returns both runs (B13), while ?limit=1 returns 1 run (F15)
-	st, _, raw = srv.DoJSON(t, http.MethodGet, "/api/v1/runs", token, nil)
+	// Default list returns both runs (B13), while ?page=1&page_size=1 and ?page=2&page_size=1 paginate cleanly
+	st, _, raw = srv.DoJSON(t, http.MethodGet, "/api/v1/runs?page=1&page_size=1", token, nil)
 	if st != http.StatusOK {
-		t.Fatalf("list runs: %d %s", st, string(raw))
+		t.Fatalf("list runs page 1: %d %s", st, string(raw))
 	}
-	var allRuns apiEnvelope[struct {
-		Items []map[string]any `json:"items"`
-		Total int              `json:"total"`
+	var page1 apiEnvelope[struct {
+		Items    []map[string]any `json:"items"`
+		Total    int              `json:"total"`
+		Page     int              `json:"page"`
+		PageSize int              `json:"page_size"`
 	}]
-	harness.MustDecodeJSON(t, raw, &allRuns)
-	if allRuns.Data.Total != 2 {
-		t.Fatalf("[B13] expected 2 total runs, got %+v", allRuns.Data)
+	harness.MustDecodeJSON(t, raw, &page1)
+	if len(page1.Data.Items) != 1 || page1.Data.Total != 2 || page1.Data.Page != 1 || page1.Data.PageSize != 1 {
+		t.Fatalf("[B13] expected page=1 page_size=1 total=2, got %+v", page1.Data)
 	}
 
-	st, _, raw = srv.DoJSON(t, http.MethodGet, "/api/v1/runs?limit=1", token, nil)
+	st, _, raw = srv.DoJSON(t, http.MethodGet, "/api/v1/runs?page=2&page_size=1", token, nil)
 	if st != http.StatusOK {
-		t.Fatalf("list runs with limit=1: %d %s", st, string(raw))
+		t.Fatalf("list runs page 2: %d %s", st, string(raw))
 	}
-	var limited apiEnvelope[struct {
-		Items []map[string]any `json:"items"`
-		Total int              `json:"total"`
+	var page2 apiEnvelope[struct {
+		Items    []map[string]any `json:"items"`
+		Total    int              `json:"total"`
+		Page     int              `json:"page"`
+		PageSize int              `json:"page_size"`
 	}]
-	harness.MustDecodeJSON(t, raw, &limited)
-	if len(limited.Data.Items) != 1 || limited.Data.Total != 2 {
-		t.Fatalf("[F15] expected 1 limited item with true Total=2, got %+v", limited.Data)
+	harness.MustDecodeJSON(t, raw, &page2)
+	if len(page2.Data.Items) != 1 || page2.Data.Total != 2 || page2.Data.Page != 2 || page2.Data.PageSize != 1 {
+		t.Fatalf("[B13] expected page=2 page_size=1 total=2, got %+v", page2.Data)
 	}
 }
 

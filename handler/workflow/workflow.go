@@ -57,10 +57,12 @@ type WorkflowDTO struct {
 	UpdatedAt     time.Time       `json:"updated_at"`
 }
 
-// ListWorkflowsResponse 定义游标分页响应体。
+// ListWorkflowsResponse 定义统一服务端页码分页响应体（RFC 004 / Spec 001 B5）。
 type ListWorkflowsResponse struct {
-	Items      []WorkflowDTO `json:"items"`
-	NextCursor string        `json:"next_cursor,omitempty"`
+	Items    []WorkflowDTO `json:"items"`
+	Total    int           `json:"total"`
+	Page     int           `json:"page"`
+	PageSize int           `json:"page_size"`
 }
 
 // RegisterRoutes 注册 Workflow 模板相关 HTTP 路由（受 Bearer JWT 保护）。
@@ -121,14 +123,20 @@ func GetByID(c *gin.Context) {
 	c.JSON(http.StatusOK, common.OK(reqID, toDTO(wf)))
 }
 
-// List 分页查询 Workflow 模板列表。
+// List 分页查询 Workflow 模板列表（统一 page / page_size / total，不再支持旧 cursor 参数）。
 func List(c *gin.Context) {
 	ctx := c.Request.Context()
 	reqID := logger.RequestIDFromContext(ctx)
 
+	if c.Query("cursor") != "" {
+		writeError(c, errcode.InvalidParam("cursor pagination is no longer supported; use page and page_size"))
+		return
+	}
+
 	filter := wfsvc.ListFilter{
-		Keyword: c.Query("keyword"),
-		Cursor:  c.Query("cursor"),
+		Keyword:  c.Query("keyword"),
+		Page:     1,
+		PageSize: 20,
 	}
 
 	if rawStatus := c.Query("status"); rawStatus != "" {
@@ -139,13 +147,21 @@ func List(c *gin.Context) {
 		}
 		filter.Status = &st
 	}
-	if rawLimit := c.Query("limit"); rawLimit != "" {
-		limit, err := strconv.Atoi(rawLimit)
-		if err != nil || limit <= 0 {
-			writeError(c, errcode.InvalidParam("invalid limit"))
+	if rawPage := c.Query("page"); rawPage != "" {
+		p, err := strconv.Atoi(rawPage)
+		if err != nil || p <= 0 {
+			writeError(c, errcode.InvalidParam("page must be a positive integer"))
 			return
 		}
-		filter.Limit = limit
+		filter.Page = p
+	}
+	if rawPageSize := c.Query("page_size"); rawPageSize != "" {
+		ps, err := strconv.Atoi(rawPageSize)
+		if err != nil || ps < 1 || ps > 100 {
+			writeError(c, errcode.InvalidParam("page_size must be between 1 and 100"))
+			return
+		}
+		filter.PageSize = ps
 	}
 
 	res, err := service.Get().Workflow.List(ctx, filter)
@@ -160,8 +176,10 @@ func List(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, common.OK(reqID, ListWorkflowsResponse{
-		Items:      dtos,
-		NextCursor: res.NextCursor,
+		Items:    dtos,
+		Total:    res.Total,
+		Page:     res.Page,
+		PageSize: res.PageSize,
 	}))
 }
 

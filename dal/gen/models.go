@@ -112,6 +112,18 @@ type Skill struct {
 	UpdatedAt   time.Time
 }
 
+type User struct {
+	ID           int64
+	Username     string
+	DisplayName  string
+	PasswordHash string
+	Role         string
+	Disabled     bool
+	TokenVersion int64
+	CreatedAt    time.Time
+	UpdatedAt    time.Time
+}
+
 type Worker struct {
 	ID              int64
 	Name            string
@@ -204,6 +216,7 @@ type WorkflowRun struct {
 	ErrorMessage       *string
 	WorkerID           *int64
 	WorkspaceMode      string
+	TriggeredByUserID  *int64
 }
 
 type WorkflowStepAttempt struct {
@@ -225,18 +238,21 @@ type WorkflowStepAttempt struct {
 }
 
 type WorkflowStepRun struct {
-	ID           int64
-	RunID        int64
-	StepKey      string
-	Status       int16
-	Output       []byte
-	ErrorMessage *string
-	StartedAt    *time.Time
-	FinishedAt   *time.Time
-	CreatedAt    time.Time
-	StepType     string
-	Revision     int32
-	Attempt      int32
-	ExitCode     *int32
-	CliSessionID string
+	ID               int64
+	RunID            int64
+	StepKey          string
+	Status           int16
+	Output           []byte
+	ErrorMessage     *string
+	StartedAt        *time.Time
+	FinishedAt       *time.Time
+	CreatedAt        time.Time
+	StepType         string
+	Revision         int32
+	Attempt          int32
+	ExitCode         *int32
+	CliSessionID     string
+	ApprovedByUserID *int64
+	ApprovedBy       string
+	ApprovalComment  string
 }
