@@ -23,13 +23,23 @@
 - 单一资源的常规 CRUD 接口。
 - 边界清晰、无跨组件协议变化的小型能力或局部校验收紧。
 
+## 需求改动时怎么处理（RFC 与 Spec 的对应关系）
+
+| 需求改动类型 | RFC 怎么做 | Spec 怎么做 |
+|---|---|---|
+| **常规/局部改动**（增删字段、调校验、改错误码、修 bug） | **不新建、不改旧 RFC**（直接跳过） | **原地修改**归属 `docs/specs/NNN-slug.md` |
+| **RFC 尚未落完（`Proposed` / `Accepted`）期间微调** | **原地修改当前 RFC**，不递增开新号 | 同步更新对应的 1 份或多份 `docs/specs/*.md` |
+| **已落地功能做架构大改 / 推翻旧设计** | **递增新建新 RFC**（如 `005-xxx.md`），旧 RFC 标 `Superseded by RFC 005`（叠加能力标 `Builds on`） | 新 RFC `Accepted` 后，**原地修改受影响的既有 Spec**；仅在出现全新独立契约面时才递增建新 Spec |
+
+> **多对多原则**：RFC 与 Spec 不是 1:1 对应——常见 0 份 RFC 对应 1 份 Spec，也常见 1 份大 RFC 同时修改多份已有 Spec。**严禁**为同一模块的多次需求变更拆分 `v1`/`v2` 重复 Spec；Spec 永远只保留当下生效的唯一真相。
+
 ## 目录、命名与状态
 
 ```text
 docs/rfcs/
   README.md          # 本文件（规则与索引）
   TEMPLATE.md        # RFC 标准模板
-  001-xxx.md         # 按三位编号递增，只增不改
+  001-xxx.md         # 按三位编号递增（编号只增不复用、不重排）
 ```
 
 状态枚举：
@@ -44,7 +54,8 @@ docs/rfcs/
 
 | 编号 | 标题 | 状态 | 关联 Spec |
 |---|---|---|---|
-| [001](001-project-and-agent-decoupling.md) | Project 仓库抽象、Worker 目录安全边界与 Agent 跨节点解耦 | Accepted | [001](../specs/001-workflow-api.md), [004](../specs/004-agent-management.md), [007](../specs/007-project-management.md) |
-| [002](002-cli-spec-assistant.md) | 基于 Worker CLI 的仓库级单实例 Spec 需求小助手 | Accepted | [005](../specs/005-skill-management.md), [006](../specs/006-ai-assistant.md), [007](../specs/007-project-management.md) |
-| [003](003-workflow-simplification-and-git-delivery.md) | Workflow 三节点收敛、线性可写编排、事件流与 Git Worktree 交付闭环 | Accepted | [002](../specs/002-workflow-execution.md), [003](../specs/003-ai-dev-workflow.md) |
-| [004](004-team-users-and-pagination.md) | 小团队轻量多用户体系与统一页码分页规范 | Accepted | [001](../specs/001-workflow-api.md), [002](../specs/002-workflow-execution.md), [006](../specs/006-ai-assistant.md) |
+| [001](001-project-and-agent-decoupling.md) | Project 仓库抽象、Worker 目录安全边界与 Agent 跨节点解耦 | Implemented（部分由 RFC 005 替代） | [001](../specs/001-workflow-api.md), [004](../specs/004-agent-management.md), [007](../specs/007-project-management.md) |
+| [002](002-cli-spec-assistant.md) | 基于 Worker CLI 的仓库级单实例 Spec 需求小助手 | Implemented（部分由 RFC 005 替代） | [005](../specs/005-skill-management.md), [006](../specs/006-ai-assistant.md), [007](../specs/007-project-management.md) |
+| [003](003-workflow-simplification-and-git-delivery.md) | Workflow 三节点收敛、线性可写编排、事件流与 Git Worktree 交付闭环 | Implemented（部分由 RFC 005 替代） | [002](../specs/002-workflow-execution.md), [003](../specs/003-ai-dev-workflow.md) |
+| [004](004-team-users-and-pagination.md) | 小团队轻量多用户体系与统一页码分页规范 | Implemented（部分由 RFC 005 替代） | [001](../specs/001-workflow-api.md), [002](../specs/002-workflow-execution.md), [006](../specs/006-ai-assistant.md) |
+| [005](005-managed-git-repos-and-user-isolation.md) | 托管 Git 仓库、全资源个人隔离与一键 PR/MR 交付闭环 | Accepted | [001](../specs/001-workflow-api.md), [002](../specs/002-workflow-execution.md), [003](../specs/003-ai-dev-workflow.md), [004](../specs/004-agent-management.md), [006](../specs/006-ai-assistant.md), [007](../specs/007-project-management.md) |
