@@ -62,6 +62,11 @@ type listSkillsResp struct {
 	Total int         `json:"total"`
 }
 
+type deleteSkillResp struct {
+	Deleted bool  `json:"deleted"`
+	ID      int64 `json:"id"`
+}
+
 // Create 创建 Skill（Spec 005 B1）。
 func Create(c *gin.Context) {
 	ctx := c.Request.Context()
@@ -175,7 +180,7 @@ func Delete(c *gin.Context) {
 		writeError(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, common.OK(reqID, gin.H{"deleted": true, "id": id}))
+	c.JSON(http.StatusOK, common.OK(reqID, deleteSkillResp{Deleted: true, ID: id}))
 }
 
 func toResp(sk skillsvc.Skill) skillResp {

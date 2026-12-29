@@ -273,7 +273,7 @@ func Delete(c *gin.Context) {
 		writeError(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, common.OK(reqID, gin.H{"deleted": true, "id": id}))
+	c.JSON(http.StatusOK, common.OK(reqID, deleteWorkerResp{Deleted: true, ID: id}))
 }
 
 type pollTaskReq struct {
@@ -283,6 +283,27 @@ type pollTaskReq struct {
 type appendTaskLogsReq struct {
 	Stdout string `json:"stdout"`
 	Stderr string `json:"stderr"`
+}
+
+type deleteWorkerResp struct {
+	Deleted bool  `json:"deleted"`
+	ID      int64 `json:"id"`
+}
+
+type pollTaskResp struct {
+	Task *runsvc.WorkerTaskDTO `json:"task"`
+}
+
+type appendTaskLogsResp struct {
+	Appended bool `json:"appended"`
+}
+
+type taskStatusResp struct {
+	Status string `json:"status"`
+}
+
+type completeTaskResp struct {
+	Completed bool `json:"completed"`
 }
 
 // PollTask 供 Worker 通过长轮询领取分配给自己的待执行步骤任务（Spec 002 B14）。
@@ -312,7 +333,7 @@ func PollTask(c *gin.Context) {
 		writeError(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, common.OK(reqID, gin.H{"task": task}))
+	c.JSON(http.StatusOK, common.OK(reqID, pollTaskResp{Task: task}))
 }
 
 // AppendTaskLogs 接收 Worker 流式/分批上传的任务日志（Spec 002 B14）。
@@ -343,7 +364,7 @@ func AppendTaskLogs(c *gin.Context) {
 		writeError(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, common.OK(reqID, gin.H{"appended": true}))
+	c.JSON(http.StatusOK, common.OK(reqID, appendTaskLogsResp{Appended: true}))
 }
 
 // GetTaskStatus 供 Worker 检查任务是否已被取消（Spec 002 B14）。
@@ -370,7 +391,7 @@ func GetTaskStatus(c *gin.Context) {
 		writeError(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, common.OK(reqID, gin.H{"status": st}))
+	c.JSON(http.StatusOK, common.OK(reqID, taskStatusResp{Status: st}))
 }
 
 // CompleteTask 接收 Worker 上报的任务终态结果与产物（Spec 002 B14）。
@@ -401,7 +422,7 @@ func CompleteTask(c *gin.Context) {
 		writeError(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, common.OK(reqID, gin.H{"completed": true}))
+	c.JSON(http.StatusOK, common.OK(reqID, completeTaskResp{Completed: true}))
 }
 
 // ExtractBearerToken 从 Authorization 头提取 Bearer Token（供 Worker 调度路由复用）。

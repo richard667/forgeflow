@@ -110,6 +110,53 @@ type specFileResp struct {
 	UpdatedAt    time.Time `json:"updated_at"`
 }
 
+type listAssistantsResp struct {
+	Items []assistantResp `json:"items"`
+	Total int             `json:"total"`
+}
+
+type deleteResp struct {
+	Deleted bool  `json:"deleted"`
+	ID      int64 `json:"id"`
+}
+
+type listSessionsResp struct {
+	Items []sessionResp `json:"items"`
+	Total int           `json:"total"`
+}
+
+type listMessagesResp struct {
+	Items []messageResp `json:"items"`
+	Total int           `json:"total"`
+}
+
+type sendMessageResp struct {
+	UserMessage      messageResp `json:"user_message"`
+	AssistantMessage messageResp `json:"assistant_message"`
+	Session          sessionResp `json:"session"`
+}
+
+type sseContentPayload struct {
+	Content string `json:"content"`
+}
+
+type sseErrorPayload struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+type listSpecsResp struct {
+	WorkspacePath string         `json:"workspace_path"`
+	SpecDir       string         `json:"spec_dir"`
+	Items         []specFileResp `json:"items"`
+}
+
+type writeSpecResp struct {
+	RelativePath string `json:"relative_path"`
+	AbsolutePath string `json:"absolute_path"`
+	BytesWritten int    `json:"bytes_written"`
+}
+
 type sessionResp struct {
 	ID            int64     `json:"id"`
 	AssistantID   int64     `json:"assistant_id"`
@@ -194,7 +241,7 @@ func List(c *gin.Context) {
 	for _, item := range res.Items {
 		items = append(items, toAssistantResp(item))
 	}
-	c.JSON(http.StatusOK, common.OK(reqID, gin.H{"items": items, "total": res.Total}))
+	c.JSON(http.StatusOK, common.OK(reqID, listAssistantsResp{Items: items, Total: res.Total}))
 }
 
 // GetByID 按 ID 查询 AI 小助手（Spec 006 B3）。
@@ -268,7 +315,7 @@ func Delete(c *gin.Context) {
 		writeError(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, common.OK(reqID, gin.H{"deleted": true, "id": id}))
+	c.JSON(http.StatusOK, common.OK(reqID, deleteResp{Deleted: true, ID: id}))
 }
 
 // CreateSession 创建独立聊天会话（Spec 006 B4）。
@@ -391,7 +438,7 @@ func ListSessions(c *gin.Context) {
 	for _, s := range sessions {
 		items = append(items, toSessionResp(s))
 	}
-	c.JSON(http.StatusOK, common.OK(reqID, gin.H{"items": items, "total": len(items)}))
+	c.JSON(http.StatusOK, common.OK(reqID, listSessionsResp{Items: items, Total: len(items)}))
 }
 
 // DeleteSession 删除独立聊天会话（Spec 006 B4）。
@@ -413,7 +460,7 @@ func DeleteSession(c *gin.Context) {
 		writeError(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, common.OK(reqID, gin.H{"deleted": true, "id": sid}))
+	c.JSON(http.StatusOK, common.OK(reqID, deleteResp{Deleted: true, ID: sid}))
 }
 
 // ListMessages 查询会话消息历史（Spec 006 B4）。
@@ -440,7 +487,7 @@ func ListMessages(c *gin.Context) {
 	for _, m := range msgs {
 		items = append(items, toMessageResp(m))
 	}
-	c.JSON(http.StatusOK, common.OK(reqID, gin.H{"items": items, "total": len(items)}))
+	c.JSON(http.StatusOK, common.OK(reqID, listMessagesResp{Items: items, Total: len(items)}))
 }
 
 // SendMessage 发送消息（支持标准 JSON 与 SSE 流式响应，Spec 006 B5）。
@@ -479,10 +526,10 @@ func SendMessage(c *gin.Context) {
 			writeError(c, err)
 			return
 		}
-		c.JSON(http.StatusOK, common.OK(reqID, gin.H{
-			"user_message":      toMessageResp(res.UserMessage),
-			"assistant_message": toMessageResp(res.AssistantMessage),
-			"session":           toSessionResp(res.Session),
+		c.JSON(http.StatusOK, common.OK(reqID, sendMessageResp{
+			UserMessage:      toMessageResp(res.UserMessage),
+			AssistantMessage: toMessageResp(res.AssistantMessage),
+			Session:          toSessionResp(res.Session),
 		}))
 		return
 	}
@@ -514,7 +561,7 @@ func SendMessage(c *gin.Context) {
 		ensureSSEHeaders()
 		switch ev.Type {
 		case "thinking":
-			payload, _ := json.Marshal(gin.H{"content": ev.Content})
+			payload, _ := json.Marshal(sseContentPayload{Content: ev.Content})
 			_, _ = fmt.Fprintf(c.Writer, "event: thinking\ndata: %s\n\n", payload)
 		case "tool_call":
 			if ev.ToolCall != nil {
@@ -522,7 +569,7 @@ func SendMessage(c *gin.Context) {
 				_, _ = fmt.Fprintf(c.Writer, "event: tool_call\ndata: %s\n\n", payload)
 			}
 		case "delta":
-			payload, _ := json.Marshal(gin.H{"content": ev.Content})
+			payload, _ := json.Marshal(sseContentPayload{Content: ev.Content})
 			_, _ = fmt.Fprintf(c.Writer, "event: delta\ndata: %s\n\n", payload)
 		}
 		if canFlush {
@@ -535,7 +582,7 @@ func SendMessage(c *gin.Context) {
 			return
 		}
 		bizErr := errcode.FromError(err)
-		errPayload, _ := json.Marshal(gin.H{"code": bizErr.Code, "message": bizErr.Message})
+		errPayload, _ := json.Marshal(sseErrorPayload{Code: bizErr.Code, Message: bizErr.Message})
 		_, _ = fmt.Fprintf(c.Writer, "event: error\ndata: %s\n\n", errPayload)
 		if canFlush {
 			flusher.Flush()
@@ -544,10 +591,10 @@ func SendMessage(c *gin.Context) {
 	}
 
 	ensureSSEHeaders()
-	donePayload, _ := json.Marshal(gin.H{
-		"user_message":      toMessageResp(res.UserMessage),
-		"assistant_message": toMessageResp(res.AssistantMessage),
-		"session":           toSessionResp(res.Session),
+	donePayload, _ := json.Marshal(sendMessageResp{
+		UserMessage:      toMessageResp(res.UserMessage),
+		AssistantMessage: toMessageResp(res.AssistantMessage),
+		Session:          toSessionResp(res.Session),
 	})
 	_, _ = fmt.Fprintf(c.Writer, "event: done\ndata: %s\n\n", donePayload)
 	if canFlush {
@@ -603,10 +650,10 @@ func ListSpecs(c *gin.Context) {
 			UpdatedAt:    it.UpdatedAt,
 		})
 	}
-	c.JSON(http.StatusOK, common.OK(reqID, gin.H{
-		"workspace_path": res.WorkspacePath,
-		"spec_dir":       res.SpecDir,
-		"items":          items,
+	c.JSON(http.StatusOK, common.OK(reqID, listSpecsResp{
+		WorkspacePath: res.WorkspacePath,
+		SpecDir:       res.SpecDir,
+		Items:         items,
 	}))
 }
 
@@ -638,10 +685,10 @@ func WriteSpec(c *gin.Context) {
 		writeError(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, common.OK(reqID, gin.H{
-		"relative_path": res.RelativePath,
-		"absolute_path": res.AbsolutePath,
-		"bytes_written": res.BytesWritten,
+	c.JSON(http.StatusOK, common.OK(reqID, writeSpecResp{
+		RelativePath: res.RelativePath,
+		AbsolutePath: res.AbsolutePath,
+		BytesWritten: res.BytesWritten,
 	}))
 }
 

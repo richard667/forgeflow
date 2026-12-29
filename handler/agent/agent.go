@@ -82,6 +82,11 @@ type listAgentsResp struct {
 	Total int         `json:"total"`
 }
 
+type deleteAgentResp struct {
+	Deleted bool  `json:"deleted"`
+	ID      int64 `json:"id"`
+}
+
 // maxAgentBodyBytes 限制 CLI Agent 创建/更新请求体上限（2 MiB，F17）。
 const maxAgentBodyBytes = 2 << 20
 
@@ -234,7 +239,7 @@ func Delete(c *gin.Context) {
 		writeError(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, common.OK(reqID, gin.H{"deleted": true, "id": id}))
+	c.JSON(http.StatusOK, common.OK(reqID, deleteAgentResp{Deleted: true, ID: id}))
 }
 
 func readBoundedBody(r io.Reader) ([]byte, error) {

@@ -266,8 +266,15 @@ func (r *Runner) executeAndReport(parentCtx context.Context, task *TaskPayload) 
 		defer tCancel()
 	}
 
-	// 后台轮询取消状态，感知 Server 侧 CancelRun 信号。
+	// 后台轮询取消状态，感知 Server 侧 CancelRun 信号，退出前先 cancel 再 Wait 确保协程收敛。
+	var cancelPollWG sync.WaitGroup
+	cancelPollWG.Add(1)
+	defer func() {
+		cancel()
+		cancelPollWG.Wait()
+	}()
 	go func() {
+		defer cancelPollWG.Done()
 		ticker := time.NewTicker(1500 * time.Millisecond)
 		defer ticker.Stop()
 		for {
@@ -284,6 +291,8 @@ func (r *Runner) executeAndReport(parentCtx context.Context, task *TaskPayload) 
 	}()
 
 	comp := r.ExecuteTask(execCtx, task)
+	cancel()
+	cancelPollWG.Wait()
 	// F07: 即使 Worker 收到 SIGTERM 取消了 parentCtx，也使用独立的短超时上下文完成日志与终态上报。
 	reportCtx, reportCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer reportCancel()
